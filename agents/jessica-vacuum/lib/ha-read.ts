@@ -185,3 +185,20 @@ export function verifyJessicaCompletionProof(raw: unknown, event: ReturnType<typ
     Date.parse(identity.observedThrough) !== Date.parse(event.timeFired)) return null;
   return freeze(proof);
 }
+
+// An independent device read after the terminal hint. A terminal event, cached
+// docked state or successful history row cannot provide this release evidence.
+export const JessicaCompletionReadinessSchema = object({
+  deviceEntity: Nonempty, observedAt: Nonempty, sourceReadAt: Nonempty,
+  state: Type.Literal('docked'), task: Type.Literal(0),
+  charging: Type.Enum(['charging', 'charging_completed']),
+  hasError: Type.Literal(false), pendingTask: Type.Literal(false), stationIdle: Type.Literal(true),
+});
+export type JessicaCompletionReadiness = Static<typeof JessicaCompletionReadinessSchema>;
+export function completionReadinessCurrent(value: JessicaCompletionReadiness, deviceEntity: string, terminalAt: string, now: number): boolean {
+  return value.deviceEntity === deviceEntity && Number.isSafeInteger(now) &&
+    [terminalAt, value.observedAt, value.sourceReadAt].every(timestamp) &&
+    Date.parse(terminalAt) < Date.parse(value.sourceReadAt) &&
+    Date.parse(value.sourceReadAt) <= Date.parse(value.observedAt) && Date.parse(value.observedAt) <= now &&
+    now - Date.parse(value.sourceReadAt) <= WARNING_EVENT_MAX_AGE_MS;
+}

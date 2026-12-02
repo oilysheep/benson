@@ -173,6 +173,15 @@ test('TS03 adapter preserves the legacy native namespace and all four key famili
   for (const { key, value } of seeded.sync) assert.deepEqual(await b.call({ action: 'adapterLookup', key }), value);
 });
 
+test('G5 archive readback observes the committed revision from a different process', async t => {
+  const f = fixture(t), reader = await f.open(), writer = await f.open(), key = 'operation:archive-readback';
+  assert.equal(await reader.call({ action: 'adapterLookup', key }), undefined);
+  await writer.call({ action: 'adapterObserve', id: 'before', key });
+  const archive = { retained: 'delivery-receipt' };
+  assert.equal(await writer.call({ action: 'adapterCas', id: 'before', key, value: archive }), 'applied');
+  assert.deepEqual(await reader.call({ action: 'adapterLookup', key }), archive);
+});
+
 test('TS03 actual adapter CAS and atomic claims admit one of two processes', async t => {
   const f = fixture(t), a = await f.open(), b = await f.open();
   // Native bootstrap remains host-owned; this races records, not cold migrations.

@@ -91,6 +91,7 @@ generate(join(overlay, 'tsconfig.json'), JSON.stringify({
   extends: '../../tsconfig.json',
   compilerOptions: {
     paths: {
+      'openclaw/plugin-sdk/channel-outbound': ['./dist/plugin-sdk/channel-outbound.d.ts'],
       'openclaw/plugin-sdk/plugin-entry': ['./dist/plugin-sdk/plugin-entry.d.ts'],
       'openclaw/plugin-sdk/plugin-runtime': ['./dist/plugin-sdk/plugin-runtime.d.ts'],
       'openclaw/plugin-sdk/reply-runtime': ['./dist/plugin-sdk/reply-runtime.d.ts'],

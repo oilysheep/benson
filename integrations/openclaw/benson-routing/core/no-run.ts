@@ -9,6 +9,21 @@ export function assertNoRunObservation(outcome: NoRunOutcome, admission: Admissi
       !['read', 'reconcile'].includes(admission.scope) || outcome.effects.status !== 'none' ||
       outcome.reconciliation.required || outcome.notification !== null) fail('no_run_observation_required');
 }
+/** Separate post-turn notification; never a read response or late Main final. */
+export function assertNoRunNotification(outcome: NoRunOutcome, admission: Admission): void {
+  if (admission.schemaVersion !== 1 || admission.source.type !== 'ha' || admission.scope !== 'notify' ||
+      outcome.schemaVersion !== 1) fail('no_run_notification_required');
+  if (outcome.notification !== null) {
+    if (outcome.disposition !== 'handled' || outcome.effects.status !== 'none' || outcome.error !== null ||
+        outcome.reconciliation.required || outcome.evidence.freshness !== 'fresh') fail('no_run_notification_required');
+  } else if (outcome.effects.status === 'none') {
+    if (!['unresolved', 'suppressed'].includes(outcome.disposition) || outcome.reconciliation.required) fail('no_run_notification_required');
+  } else if (!['handled', 'suppressed'].includes(outcome.disposition) || outcome.effects.refs.length !== 1 ||
+      outcome.evidence.freshness !== 'fresh' || outcome.error !== null ||
+      (outcome.effects.status === 'possible' && (outcome.disposition !== 'suppressed' || !outcome.reconciliation.required))) {
+    fail('no_run_notification_settlement_invalid');
+  }
+}
 
 /** Correlation only. The admission controller supplies identity and live custody. */
 export function validateNoRunOutcome(raw: unknown, rawAdmission: unknown): NoRunOutcome {

@@ -1,7 +1,7 @@
 import Type, { type Static } from 'typebox';
 import type { WebSocket as NativeSocket } from 'openclaw/plugin-sdk/websocket-runtime';
 import { HA_URL, readHaCredential } from '../../../../../agents/jessica-vacuum/lib/adapters/ha-transport.js';
-import { GrantSchema } from '../../core/contracts.js';
+import { GrantSchema, type SourceInput, type SourceAdmission } from '../../core/contracts.js';
 import { fail, freeze, identifier, read, synchronous } from '../../core/value.js';
 import { createHaEventConnector, type HaEventSocket } from './ha-event-connection.js';
 import { MAX_HA_EVENT_BYTES, reportHaEventDiagnostic, type HaEventConnection,
@@ -58,17 +58,23 @@ function adaptSocket(socket: NativeSocket, diagnose: HaEventDiagnostics | undefi
  * Default callbacks are production-capable and require separate live approval. */
 export function createHaEventHostBinding(deps: {
   endpoint: string; grant: MonitoringGrant; revoked: AbortSignal; now(): number;
+  reconciliation?: { grant: MonitoringGrant; revoked: AbortSignal };
   subscriptionId: number; handshakeTimeoutMs: number;
   loadSocket?: () => Promise<typeof NativeSocket>;
   readCredential?: (signal: AbortSignal) => Promise<string>;
   diagnose?: HaEventDiagnostics;
-}) {
+}, scope: 'read' | 'notify' = 'read') {
   const { endpoint, revoked, now, subscriptionId, handshakeTimeoutMs,
     loadSocket = async () => (await import('openclaw/plugin-sdk/websocket-runtime')).WebSocket,
     readCredential = readHaCredential } = deps;
   const grant = freeze(read(MonitoringGrantSchema, deps.grant, 'ha_host_grant_invalid'));
-  if (endpoint !== ENDPOINT || grant.sourceType !== 'ha' || grant.scopes.length !== 1 || grant.scopes[0] !== 'read' ||
+  if (endpoint !== ENDPOINT || grant.sourceType !== 'ha' || grant.scopes.length !== 1 || grant.scopes[0] !== scope || (scope === 'notify' && grant.domain !== 'jessica-vacuum') ||
       ![grant.sourceRef, grant.subject, grant.authorityRef, grant.authorityRevision].every(identifier)) fail('ha_host_binding_invalid');
+  const release = deps.reconciliation;
+  const releaseGrant = release && freeze(read(MonitoringGrantSchema, release.grant, 'ha_reconciliation_grant_invalid'));
+  if (releaseGrant && (scope !== 'notify' || releaseGrant.sourceType !== 'ha' || releaseGrant.sourceRef !== grant.sourceRef ||
+      releaseGrant.domain !== grant.domain || releaseGrant.subject !== grant.subject || releaseGrant.authorityRef === grant.authorityRef ||
+      releaseGrant.scopes.length !== 1 || releaseGrant.scopes[0] !== 'reconcile')) fail('ha_reconciliation_grant_invalid');
   const clock = () => {
     const value = synchronous(now(), 'ha_host_clock_invalid');
     if (!Number.isSafeInteger(value) || value < 0) fail('ha_host_clock_invalid');
@@ -93,7 +99,7 @@ export function createHaEventHostBinding(deps: {
       fail('ha_host_authority_retired');
     }
   };
-  const connector = createHaEventConnector({ sourceRef: grant.sourceRef, domain: grant.domain, subscriptionId, handshakeTimeoutMs,
+  const connector = createHaEventConnector({ sourceRef: grant.sourceRef, domain: grant.domain, scope, subscriptionId, handshakeTimeoutMs,
     ...(deps.diagnose ? { diagnose: deps.diagnose } : {}),
     createSocket(signal) {
       current();
@@ -112,6 +118,12 @@ export function createHaEventHostBinding(deps: {
   });
   return Object.freeze({
     readAuthority: connector.readAuthority,
+    ...(release && releaseGrant ? { readReconciliationAuthority(input: SourceInput | SourceAdmission) {
+      current(); release.revoked.throwIfAborted();
+      if (input.scope !== 'reconcile' || input.source.ref !== releaseGrant.sourceRef || input.domain !== releaseGrant.domain)
+        fail('ha_reconciliation_grant_invalid');
+      return { ...releaseGrant, inputId: input.source.inputId };
+    } } : {}),
     async connect(signal: AbortSignal): Promise<HaEventConnection> {
       if (used) fail('ha_host_already_used');
       used = true; caller = signal;

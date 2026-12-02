@@ -39,6 +39,7 @@ export interface HaEventConnection {
 }
 interface EventEntry {
   domain: SourceInput['domain'];
+  scope?: 'read' | 'notify';
   entityIds: readonly string[];
   /** Domain-owned, versioned request projection. No raw-frame fallback. */
   prepareRequest(frame: unknown): string;
@@ -107,7 +108,7 @@ export function createHaEventService(deps: {
             failure = 'service_domain_failed';
             const request = synchronous(entry.prepareRequest(freeze(raw)), 'ha_event_projection_must_be_synchronous');
             failure = 'service_current_failed'; current();
-            const input: SourceInput = { schemaVersion: 1, kind: 'benson.source-input', domain: entry.domain, scope: 'read',
+            const input: SourceInput = { schemaVersion: 1, kind: 'benson.source-input', domain: entry.domain, scope: entry.scope ?? 'read',
               source: { type: 'ha', ref: deps.sourceRef, inputId: `ha-${createHash('sha256').update(frame).digest('hex')}` }, request };
             failure = 'service_domain_failed';
             const result = entry.execute(input, current);

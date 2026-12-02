@@ -188,7 +188,7 @@ test('v1 Response and DomainResult reject effects, notification, other sources a
   for (const f of cases) {
     assert.throws(() => controlReadResponse(f.outcome, { ...f, renderOutcome: () => ({ schemaVersion: 2, message: 'observation' }) }), /observation_required/);
     assert.throws(() => createNoRunDomainResult({ mode: 'deterministic', outcome: f.outcome, rendered: { schemaVersion: 2, message: 'observation' } },
-      { ...f, language: 'en' }), /observation_required/);
+      { ...f, language: 'en' }), f.admission.scope === 'notify' ? /notification_required/ : /observation_required/);
   }
 });
 

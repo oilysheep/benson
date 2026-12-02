@@ -20,6 +20,7 @@ export function createHaEventConnector(deps: {
   createSocket(signal: AbortSignal): HaEventSocket;
   readCredential(signal: AbortSignal): Promise<string>;
   readAuthority: GrantedSourceDependencies['readAuthority'];
+  scope?: 'read' | 'notify';
   diagnose?: HaEventDiagnostics;
 }) {
   const { sourceRef, domain, subscriptionId, handshakeTimeoutMs, createSocket, readCredential, readAuthority } = deps;
@@ -32,7 +33,7 @@ export function createHaEventConnector(deps: {
         if (!active) fail('ha_connection_retired');
         active.subscribed();
         if (input.schemaVersion !== 1 || input.source.type !== 'ha' || input.source.ref !== sourceRef ||
-            input.domain !== domain || input.scope !== 'read') fail('ha_connection_grant_binding_invalid');
+            input.domain !== domain || input.scope !== (deps.scope ?? 'read')) fail('ha_connection_grant_binding_invalid');
         // The existing Request Controller validates the returned GrantSchema,
         // input ID, scope, identity/revision, expiry and live revocation state.
         return synchronous(readAuthority(input), 'source_authority_must_be_synchronous');

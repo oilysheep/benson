@@ -50,9 +50,13 @@ export const NONEMPTY_STRING_SCHEMA = Nonempty;
 export function schemaErrors(schema: TSchema, value: unknown): string[] {
   return [...Compile(schema).Errors(value)].map(error => `${error.instancePath}: ${error.message}`);
 }
-export const PolicySchema = object({ version: Type.Literal('1'), defaultDecision: Type.Literal('deny'),
+const PolicyV1Schema = object({ version: Type.Literal('1'), defaultDecision: Type.Literal('deny'),
   rules: Type.Array(object({ subject: Nonempty, actionClass: Type.Enum(['read', 'control']),
     deviceScope: Type.Literal('jessica-vacuum'), decision: Type.Enum(['allow', 'deny']) })) });
+export const PolicySchema = Type.Union([PolicyV1Schema,
+  object({ version: Type.Literal('2'), defaultDecision: Type.Literal('deny'),
+    rules: Type.Array(object({ subject: Nonempty, actionClass: Type.Enum(['read', 'control', 'notify']),
+      deviceScope: Type.Literal('jessica-vacuum'), decision: Type.Enum(['allow', 'deny']) })) })]);
 export const IdentitySchema = Type.Object({ source: Type.Literal('trusted_runtime'), senderId: Nonempty,
   channelKind: Type.Enum(['direct', 'group']), perSenderVerified: Type.Optional(Type.Boolean()) });
 export type TrustedIdentity = Static<typeof IdentitySchema>;
@@ -101,7 +105,7 @@ export type MapEvidence = Static<typeof MapSchema>;
 export const PlanSchema = object({ operation: Type.Enum(EXECUTE_OPERATIONS), targetKind: nullable(Type.Enum(['home', 'rooms'])),
   rooms: Type.Array(object({ slug: Nonempty, segmentId: Positive })), workflowId: Type.Null(), settings: nullable(SettingsSchema),
   mapFingerprint: nullable(Nonempty), mapGeneration: nullable(Nonempty), registryVersion: Type.Literal('1'),
-  policyVersion: Type.Literal('1'), requesterSubject: Nonempty, underTestId: nullable(Nonempty), roomTaskSignal: Type.Boolean(),
+  policyVersion: Type.Enum(['1', '2']), requesterSubject: Nonempty, underTestId: nullable(Nonempty), roomTaskSignal: Type.Boolean(),
   homeGeometrySha256: Type.Optional(Type.String({ pattern: '^[a-f0-9]{64}$' })) });
 export type ExecutePlan = Static<typeof PlanSchema>;
 freeze(READ_REQUEST_SCHEMA); freeze(EXECUTE_REQUEST_SCHEMA);
