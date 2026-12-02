@@ -28,6 +28,16 @@ assert.equal(json(join(root, 'package.json')).type, 'module');
 assert.equal(json(join(root, 'node_modules/typescript/package.json')).version, '7.0.2');
 assert.equal(json(join(root, 'node_modules/@types/ws/package.json')).version, '8.18.1');
 const options = json(join(root, 'tsconfig.json')).compilerOptions;
+const output = join(root, options.outDir);
+const routingDirectory = 'integrations/openclaw/benson-routing';
+const supervisedEntry = './src/supervised-completion.mjs';
+if (!process.argv.includes('--noEmit')) {
+  for (const path of ['supervised', supervisedEntry]) {
+    const existing = join(output, routingDirectory, path);
+    assert(!lstatSync(existing, { throwIfNoEntry: false }),
+      'Ordinary build found supervised output at ' + existing + '. Move the generated output aside before building.');
+  }
+}
 for (const flag of ['strict', 'noUncheckedIndexedAccess', 'exactOptionalPropertyTypes', 'noImplicitReturns',
   'noFallthroughCasesInSwitch', 'useUnknownInCatchVariables', 'verbatimModuleSyntax', 'noEmitOnError']) {
   assert.equal(options[flag], true, `Required compiler flag: ${flag}`);

@@ -104,6 +104,9 @@ export const NativeRequestAdmissionSchema = object({ schemaVersion: Type.Literal
 export const ReconciliationSchema = object({ required: Type.Boolean(), reason: nullable(Id) });
 export const HandlingErrorSchema = object({ code: Id, message: TextSchema, retryable: Type.Boolean() });
 export const EffectStatusSchema = Type.Enum(['none', 'known', 'possible']);
+export const DomainNotificationSchema = object({ identity: Id, policyRevision: Id, evidenceRef: Id,
+  route: object({ recipient: Id, channel: Id, accountId: Id, target: Id }), content: TextSchema });
+export type DomainNotification = Static<typeof DomainNotificationSchema>;
 const NoRunCommon = {
   kind: Type.Literal('benson.no-run'), disposition: DispositionSchema,
   evidence: object({ ref: nullable(Id), observedAt: nullable(TimestampSchema),
@@ -111,8 +114,7 @@ const NoRunCommon = {
   effects: object({ status: EffectStatusSchema,
     refs: Type.Array(Id, { maxItems: MAX_RESPONSE_RESULTS, uniqueItems: true }) }),
   reconciliation: ReconciliationSchema,
-  notification: nullable(object({ identity: Id, policyRevision: Id, evidenceRef: Id,
-    route: object({ recipient: Id, channel: Id, accountId: Id, target: Id }), content: TextSchema })),
+  notification: nullable(DomainNotificationSchema),
   error: nullable(HandlingErrorSchema),
 };
 export const NoRunV1Schema = object({ schemaVersion: Type.Literal(1), ...NoRunCommon,

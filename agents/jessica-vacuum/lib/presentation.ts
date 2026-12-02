@@ -3,6 +3,8 @@ import type { Presentation } from '../../../integrations/openclaw/benson-routing
 import type { AnyDomainResult } from '../../../integrations/openclaw/benson-routing/core/contracts.js';
 import { validateDomainResultEnvelope, readDomainFactsData } from '../../../integrations/openclaw/benson-routing/core/domain-result.js';
 import { validateResult, ResultSchema } from './results.js';
+import type { Registry } from './registry.js';
+import type { ExecutePlan } from './schemas.js';
 import { formatUserDatetime } from '../../../shared/benson-datetime.js';
 /** Shared status wording derives only from validated domain facts, never model prose. */
 export function renderJessicaStatusText(raw: unknown, now: Date): string {
@@ -80,6 +82,19 @@ export function renderJessicaStartText(value: import('./results.js').Result): st
   return value.error?.sideEffects === 'none'
     ? 'לא אומתה תחילת ניקוי. לא אבצע ניסיון נוסף אוטומטית.'
     : 'לא הצלחתי לאמת את תחילת הניקוי. ייתכן שהפעולה בוצעה; לא אבצע אותה שוב אוטומטית.';
+}
+/** Format the reviewed map label for the exact room in the verified completion. */
+export function renderJessicaCompletionText(registry: Registry, target: ExecutePlan['rooms'][number],
+  level: 'authenticated' | 'simulated'): string {
+  const room = registry.rooms.find(item => item.enabled && item.slug === target.slug && item.segmentId === target.segmentId);
+  if (!room || room.label.trim() !== room.label || !/^[א-ת][א-ת ׳״-]*$/u.test(room.label))
+    throw new Error('jessica_completion_room_label_invalid');
+  // In a Hebrew construct phrase the article belongs on the last word. Use
+  // that spelling only if the registry lists it for this very label.
+  const definite = room.label.replace(/[^ ]+$/u, 'ה$&');
+  const name = room.aliases.includes(definite) ? definite : room.label;
+  const message = `ג׳סיקה סיימה לנקות את ${name}.`;
+  return level === 'simulated' ? `הדמיה בלבד. ${message}` : message;
 }
 export function renderJessicaPresentation(raw: unknown, language: 'en' | 'he'): Presentation {
   if (!plain(raw) || Object.keys(raw).sort().join(',') !== 'data,domain,error,operation,pendingContext,schemaVersion,status,verified,warnings') return unsupported('unsupported_result_shape');
