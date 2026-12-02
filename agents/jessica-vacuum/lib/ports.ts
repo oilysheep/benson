@@ -13,6 +13,11 @@ export interface AtomicKeyedState<Records extends object> {
   observe<Key extends keyof Records & string>(key: Key): Promise<StateObservation<unknown>>;
   lookup<Key extends keyof Records & string>(key: Key): Promise<unknown>;
   compareAndSet<Key extends keyof Records & string>(key: Key, observed: StateObservation<unknown>, value: Records[Key]): Promise<StateWrite>;
+  /** Optional on legacy hosts. A guarded maintenance write or authorization grant MUST refuse if absent.
+   * The host checks the complete assertion at transaction/final commit admission,
+   * not just before or after awaiting the write. */
+  compareAndSetAuthorized?<Key extends keyof Records & string>(key: Key, observed: StateObservation<unknown>,
+    value: Records[Key], assertCurrent: () => void): Promise<StateWrite>;
   registerIfAbsent<Key extends keyof Records & string>(key: Key, value: Records[Key]): Promise<boolean>;
 }
 export const SignalTimeSchema = object({ observedAt: Nonempty, sourceUpdatedAt: Nonempty });

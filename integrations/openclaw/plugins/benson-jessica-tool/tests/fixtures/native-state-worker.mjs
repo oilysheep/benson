@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createPluginStateKeyedStore, createPluginStateSyncKeyedStore } from 'openclaw/plugin-sdk/plugin-state-store-runtime';
 import { createOperationState, JESSICA_STATE_OPTIONS } from '../../dist/operation-state.js';
 import { createNativeJessicaState } from '../../../../../../output/typescript/integrations/openclaw/plugins/benson-jessica-tool/src/state.js';
-import { createOperationState as createCandidateOperationState } from '../../../../../../output/typescript/agents/jessica-vacuum/lib/operation-state.js';
+import { createOperationState as createCandidateOperationState, migrateLegacyJessicaIdle } from '../../../../../../output/typescript/agents/jessica-vacuum/lib/operation-state.js';
 import { validateResult } from '../../../../../../output/typescript/agents/jessica-vacuum/lib/results.js';
 import { fixture as domainFixture } from '../../../../../../output/typescript/integrations/openclaw/plugins/benson-jessica-tool/tests/fixtures/domain-state.js';
 
@@ -43,6 +43,41 @@ const state = () => createOperationState(sync, { verifyRelease: (owner, evidence
 
 async function execute(command) {
   switch (command.action) {
+    case 'legacyIdleMigration': {
+      let idle = true, refused = 0, attempts = 0;
+      const migrationAuthority = { ...authority, purpose: 'jessica-legacy-idle-v1-to-v2',
+        namespace: options.namespace, key: DEVICE, assertIdleCurrent() {
+          if (!idle) { refused++; throw new Error('fixture-idle-revoked-at-native-admission'); }
+        } };
+      const fenced = createNativeJessicaState({ openKeyedStore(opts) {
+        const native = nativeState.openKeyedStore(opts);
+        return new Proxy(native, { get(target, key) {
+          if (key !== 'withCurrent') { const value = Reflect.get(target, key); return typeof value === 'function' ? value.bind(target) : value; }
+          return grant => {
+            const action = target.withCurrent(grant);
+            return new Proxy(action, { get(bound, method) {
+              if (method !== 'compareAndApply') { const value = Reflect.get(bound, method); return typeof value === 'function' ? value.bind(bound) : value; }
+              return (...args) => {
+                attempts++;
+                const pending = bound.compareAndApply(...args);
+                if (command.revoke) idle = false;
+                return pending;
+              };
+            } });
+          };
+        } });
+      } }, authority);
+      if (command.revoke) {
+        await assert.rejects(migrateLegacyJessicaIdle(fenced, migrationAuthority));
+        assert.ok(refused > 0, 'native admission invokes complete idle guard');
+        assert.deepEqual(await store.lookup(DEVICE), { version: '1', active: null });
+      } else {
+        await migrateLegacyJessicaIdle(fenced, migrationAuthority);
+        assert.equal((await candidate().resource()).generation, 0);
+      }
+      assert.equal(attempts, 1);
+      return { attempts, refused, value: await store.lookup(DEVICE) };
+    }
     case 'adapterLookup': return adapter.lookup(command.key);
     case 'adapterObserve': {
       const observed = await adapter.observe(command.key);
