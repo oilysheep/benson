@@ -242,3 +242,24 @@ for (const writes of [1, 2, 3, 4]) {
     assert.deepEqual(recovered.sync, recovered.async);
   });
 }
+
+test('legacy idle migration uses pinned native admission, preserves history and survives restart', async t => {
+  const f = fixture(t), worker = await f.open();
+  const other = ['request:retained', 'operation:retained', 'under-test:retained'];
+  await worker.call({ action: 'claim', key: DEVICE, value: { version: '1', active: null } });
+  for (const key of other) await worker.call({ action: 'claim', key, value: { audit: key } });
+  const migrated = await worker.call({ action: 'legacyIdleMigration' });
+  assert.equal(migrated.attempts, 1); assert.equal(migrated.value.version, '2');
+  await worker.stop(); const restarted = await f.open();
+  assert.deepEqual(await restarted.call({ action: 'lookup', key: DEVICE }), migrated.value);
+  for (const key of other) assert.deepEqual(await restarted.call({ action: 'lookup', key }), { audit: key });
+  assert.equal((await restarted.call({ action: 'candidateReserve' })).active.resourceGeneration, 1);
+});
+test('legacy idle migration revocation at pinned native admission leaves exact preimage', async t => {
+  const f = fixture(t), worker = await f.open();
+  await worker.call({ action: 'claim', key: DEVICE, value: { version: '1', active: null } });
+  const result = await worker.call({ action: 'legacyIdleMigration', revoke: true });
+  assert.equal(result.attempts, 1); assert.ok(result.refused > 0);
+  await worker.stop(); const restarted = await f.open();
+  assert.deepEqual(await restarted.call({ action: 'lookup', key: DEVICE }), { version: '1', active: null });
+});

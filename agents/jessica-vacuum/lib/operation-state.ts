@@ -1,5 +1,7 @@
 import Type, { type Static } from 'typebox';
 import { isDeepStrictEqual } from 'node:util';
+import { assertInvocationCurrent, type InvocationAuthority } from '../../../integrations/openclaw/benson-routing/core/invocation.js';
+import { assertion } from '../../../integrations/openclaw/benson-routing/core/value.js';
 import { object, nullable, decode } from '../../../integrations/openclaw/benson-routing/core/value.js';
 import { ConversationBindingSchema, ConversationCutoffSchema, IngressOriginSchema, ingressInputId } from '../../../integrations/openclaw/benson-routing/core/conversation-context.js';
 import { PlanSchema, Nonempty, SettingsSchema } from './schemas.js';
@@ -69,6 +71,36 @@ export interface StateRecords {
 }
 const DEVICE_KEY = 'device:jessica-vacuum';
 export const JESSICA_STATE_OPTIONS = Object.freeze({ namespace: 'jessica-operations-v1', maxEntries: 10_000, overflowPolicy: 'reject-new' });
+// BEGIN explicit legacy-idle migration (maintenance only; never startup fallback).
+/** Trusted maintenance owner supplies effect-time operator and independent
+ * physical/Dreame/HA idle assertions. Persisted active:null is not idle proof.
+ * This capability is intentionally unregistered; no runtime caller is enabled. */
+export interface LegacyIdleMigrationAuthority extends InvocationAuthority {
+  readonly purpose: 'jessica-legacy-idle-v1-to-v2';
+  readonly namespace: 'jessica-operations-v1';
+  readonly key: 'device:jessica-vacuum';
+  assertIdleCurrent(): unknown;
+}
+export async function migrateLegacyJessicaIdle(store: AtomicKeyedState<StateRecords>, authority: LegacyIdleMigrationAuthority): Promise<void> {
+  const current = () => {
+    if (authority?.purpose !== 'jessica-legacy-idle-v1-to-v2' ||
+      authority.namespace !== JESSICA_STATE_OPTIONS.namespace || authority.key !== DEVICE_KEY ||
+      typeof authority.assertIdleCurrent !== 'function') throw new Error('Jessica migration authority invalid');
+    assertInvocationCurrent(authority);
+    assertion(authority.assertIdleCurrent(), 'jessica_migration_idle_must_be_current_and_synchronous');
+    assertInvocationCurrent(authority);
+  };
+  current();
+  if (typeof store.compareAndSetAuthorized !== 'function') throw new Error('Jessica migration commit guard unavailable');
+  const observed = await store.observe(DEVICE_KEY);
+  current();
+  decode(object({ version: Type.Literal('1'), active: Type.Null() }), observed.value, 'jessica_legacy_idle_invalid');
+  // Exactly one native CAS. Conflict/unknown outcome requires reconciliation,
+  // never replay. No operation/history row, receipt or physical effect is made.
+  const result = await store.compareAndSetAuthorized(DEVICE_KEY, observed, device(undefined), current);
+  if (result !== 'applied') throw new Error('Jessica migration not applied; reconcile without retry');
+}
+// END explicit legacy-idle migration.
 export function matchesOperation(a: Active, b: Active | null): boolean {
   return b !== null && a.requestKey === b.requestKey && a.operationId === b.operationId && a.requestEpoch === b.requestEpoch &&
     a.requesterId === b.requesterId && a.resourceGeneration === b.resourceGeneration && a.requestHash === b.requestHash && a.planHash === b.planHash;

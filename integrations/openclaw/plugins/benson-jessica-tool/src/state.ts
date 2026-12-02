@@ -45,6 +45,21 @@ export function createNativeJessicaState(native: NativeState, authority: Invocat
         default: { const unsupported: never = result; throw new Error(`Unsupported native state result: ${String(unsupported)}`); }
       }
     },
+    async compareAndSetAuthorized(key, observed, value, assertGrantCurrent) {
+      const current = () => { assertCurrent(); assertGrantCurrent(); };
+      current();
+      const comparison = observations.get(observed.token);
+      if (!comparison || comparison.key !== key) throw new Error('Foreign native state observation');
+      const grantAction = store.withCurrent!({ assertCurrent: current });
+      const result = await grantAction.compareAndApply(key, comparison.comparison, { operation: 'update', action: 'set', value });
+      // The native commit grant is the authorization cutoff. A later revocation
+      // cannot reinterpret an applied durable grant as a rolled-back write.
+      switch (result.status) {
+        case 'applied': case 'unchanged': return result.status;
+        case 'conflict': current(); return result.status;
+        default: { const unsupported: never = result; throw new Error(`Unsupported native state result: ${String(unsupported)}`); }
+      }
+    },
     async registerIfAbsent(key, value) {
       assertCurrent();
       const claimed = await action.registerIfAbsent(key, value);

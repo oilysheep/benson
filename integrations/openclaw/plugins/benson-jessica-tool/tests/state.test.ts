@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fixture } from './fixtures/domain-state.js';
-import { createOperationState, type Active, type OperationOrigin } from '../../../../../agents/jessica-vacuum/lib/operation-state.js';
+import { createOperationState, migrateLegacyJessicaIdle, type LegacyIdleMigrationAuthority, type StateRecords, type Active, type OperationOrigin } from '../../../../../agents/jessica-vacuum/lib/operation-state.js';
+import type { AtomicKeyedState } from '../../../../../agents/jessica-vacuum/lib/ports.js';
 import { validateResult } from '../../../../../agents/jessica-vacuum/lib/results.js';
 async function reserved(f: ReturnType<typeof fixture>): Promise<Active> {
   const value = await f.state.reserve(f.intent); assert.equal(value.kind, 'reserved'); assert.ok(value.active); return value.active;
@@ -137,4 +138,79 @@ test('correlated finalization retains original binding across every write outage
   }
   const f = fixture(), active = await reserved(f); await f.state.finish(active, failed(f));
   assert.equal(await f.state.correlation(f.intent.operationId), null);
+});
+
+// Explicit maintenance qualification; synthetic idle assertions are not live proof.
+function migrationFixture() {
+  const f = fixture(), controller = new AbortController();
+  let authorized = true, idle = true, calls = 0;
+  let beforeCommit: () => void = () => {};
+  const authority: LegacyIdleMigrationAuthority = {
+    purpose: 'jessica-legacy-idle-v1-to-v2', namespace: 'jessica-operations-v1', key: 'device:jessica-vacuum',
+    signal: controller.signal,
+    assertCurrent: () => { if (!authorized) throw new Error('operator-revoked'); },
+    assertIdleCurrent: () => { if (!idle) throw new Error('idle-stale'); },
+  };
+  const guarded: NonNullable<AtomicKeyedState<StateRecords>['compareAndSetAuthorized']> = async (key, observed, value, current) => {
+    calls++; beforeCommit(); current(); return f.store.compareAndSet(key, observed, value);
+  };
+  // Class methods are not enumerable: explicitly retain the production port.
+  const port = { observe: f.store.observe.bind(f.store), lookup: f.store.lookup.bind(f.store),
+    registerIfAbsent: f.store.registerIfAbsent.bind(f.store), compareAndSet: f.store.compareAndSet.bind(f.store),
+    compareAndSetAuthorized: guarded };
+  f.store.data.set('device:jessica-vacuum', { version: '1', active: null });
+  return { f, port, authority, controller, revoke: () => { authorized = false; }, stale: () => { idle = false; },
+    before: (fn: () => void) => { beforeCommit = fn; }, calls: () => calls };
+}
+test('legacy idle migration preserves every other entry, restarts, and admits one normal fenced generation', async () => {
+  const m = migrationFixture();
+  for (const key of ['request:old', 'operation:old', 'under-test:old']) m.f.store.data.set(key, { retained: key });
+  const original = structuredClone(m.f.store.data), legacy = original.get('device:jessica-vacuum');
+  await migrateLegacyJessicaIdle(m.port, m.authority);
+  assert.equal(m.calls(), 1); assert.equal(m.f.store.writes, 1);
+  assert.deepEqual(m.f.store.data.get('device:jessica-vacuum'), { version: '2', active: null,
+    resource: { generation: 0, owner: null, inFlight: null, uncertain: false } });
+  for (const [key, value] of original) if (key !== 'device:jessica-vacuum') assert.deepEqual(m.f.store.data.get(key), value);
+  await assert.rejects(migrateLegacyJessicaIdle(m.port, m.authority), /legacy_idle/); assert.equal(m.calls(), 1);
+  // Fixture-only pre-effect restore verifies the checkpoint; never restore over a new reservation/effect.
+  m.f.store.data.set('device:jessica-vacuum', structuredClone(legacy));
+  await assert.rejects(createOperationState(m.port).active(), /state_invalid/);
+  m.f.store.data.set('device:jessica-vacuum', { version: '2', active: null,
+    resource: { generation: 0, owner: null, inFlight: null, uncertain: false } });
+  const owner = createOperationState(m.port), reservation = await owner.reserve(m.f.intent);
+  assert.equal(reservation.kind, 'reserved'); assert.equal(reservation.active?.resourceGeneration, 1);
+  assert.equal((await owner.claimMutation(reservation.active!, m.f.clock())).changed, true);
+});
+test('legacy idle migration rejects nonexact state and unavailable commit guard with zero writes', async () => {
+  for (const raw of [undefined, { version: '1', active: {} }, { version: '1', active: null, extra: true },
+    { version: '999', active: null }, { version: '2', active: null }]) {
+    const m = migrationFixture(); m.f.store.data.set('device:jessica-vacuum', raw);
+    await assert.rejects(migrateLegacyJessicaIdle(m.port, m.authority));
+    assert.equal(m.f.store.writes, 0); assert.equal(m.calls(), 0);
+  }
+  const m = migrationFixture(), { compareAndSetAuthorized: _, ...unguarded } = m.port;
+  await assert.rejects(migrateLegacyJessicaIdle(unguarded, m.authority), /commit guard/);
+  assert.equal(m.f.store.writes, 0);
+});
+test('legacy idle migration checks exact synchronous authority and idle at commit; conflicts never retry', async () => {
+  for (const boundary of ['entry', 'commit'] as const) for (const invalidate of ['revoke', 'stale', 'abort'] as const) {
+    const m = migrationFixture(), invalidateNow = () => invalidate === 'abort' ? m.controller.abort() : m[invalidate]();
+    if (boundary === 'entry') invalidateNow(); else m.before(invalidateNow);
+    await assert.rejects(migrateLegacyJessicaIdle(m.port, m.authority)); assert.equal(m.f.store.writes, 0);
+  }
+  for (const edit of [
+    (a: LegacyIdleMigrationAuthority) => ({ ...a, purpose: 'foreign' }),
+    (a: LegacyIdleMigrationAuthority) => ({ ...a, namespace: 'foreign' }),
+    (a: LegacyIdleMigrationAuthority) => ({ ...a, key: 'foreign' }),
+    (a: LegacyIdleMigrationAuthority) => ({ ...a, assertCurrent: () => false }),
+    (a: LegacyIdleMigrationAuthority) => ({ ...a, assertIdleCurrent: () => false }),
+    (a: LegacyIdleMigrationAuthority) => ({ ...a, assertIdleCurrent: async () => true }),
+  ]) {
+    const m = migrationFixture(); await assert.rejects(migrateLegacyJessicaIdle(m.port, edit(m.authority) as LegacyIdleMigrationAuthority));
+    assert.equal(m.f.store.writes, 0);
+  }
+  const m = migrationFixture(); let attempts = 0;
+  m.port.compareAndSetAuthorized = async () => { attempts++; return 'conflict'; };
+  await assert.rejects(migrateLegacyJessicaIdle(m.port, m.authority), /reconcile without retry/);
+  assert.equal(m.f.store.writes, 0); assert.equal(attempts, 1);
 });
