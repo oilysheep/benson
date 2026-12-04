@@ -269,6 +269,7 @@ export function createJessicaCompletionEventEntry(deps: JessicaCompletionEntryDe
           witness = await deps.readEvidence(input, operation, at); current();
           if (witness && at) verifiedProof = verifyJessicaCompletionProof(witness.proof, event, operation, input.source, at, deps.registry);
           current();
+          if (verifiedProof?.version === '2' && !deps.notification) verifiedProof = null;
           if (verifiedProof) {
             if (deps.notification) {
               if (verifiedProof.level !== 'authenticated' || operation.version !== '2' ||
@@ -289,13 +290,15 @@ export function createJessicaCompletionEventEntry(deps: JessicaCompletionEntryDe
       const notification = disposition === 'handled' && deps.notification && operation && verifiedProof ? freeze({
         identity: completionNotificationIdentity(operation), policyRevision, evidenceRef: admission.source.inputId,
         route: { recipient: operation.owner.requesterId, channel: 'whatsapp', accountId: operation.origin.binding.accountId,
-          target: operation.origin.binding.peerId }, content: renderJessicaCompletionText(deps.registry, operation.plan.rooms[0]!, verifiedProof.level),
+          target: operation.origin.binding.peerId }, content: renderJessicaCompletionText(deps.registry, operation.plan.rooms[0]!,
+          verifiedProof.version === '2' ? 'inferred' : verifiedProof.level),
       }) : null;
       function responseFor(settlement: Awaited<ReturnType<OperationState['releaseDelivered']>>) {
         const restored = settlement?.binding;
         const binding = restored ?? operation;
         const known = !!restored || disposition === 'handled';
         const proofLevel = restored ? 'authenticated' : level;
+        const inferred = settlement ? settlement.inferred : verifiedProof?.version === '2';
         const reconcile = settlement?.delivery === 'unknown' ? 'JESSICA_DELIVERY_UNKNOWN' :
           settlement?.release === 'conflict' ? 'JESSICA_CUSTODY_CHANGED' : null;
         // The observer can report settlement; its result never issues a second grant.
@@ -304,9 +307,10 @@ export function createJessicaCompletionEventEntry(deps: JessicaCompletionEntryDe
         const facts = freeze({ status: known ? 'success' : outcome === 'suppressed' ? 'not_applicable' : 'unknown',
           domain: admission.domain, domainSchemaVersion: '1', operation: 'clean_completion',
           verified: known ? true : outcome === 'suppressed' ? 'not_applicable' : false,
-          verificationScope: known ? [proofLevel === 'simulated' ? 'simulated_room_cleaning_completion' : 'room_cleaning_completion'] : [],
+          verificationScope: known ? [inferred ? 'inferred_room_cleaning_completion' : proofLevel === 'simulated' ? 'simulated_room_cleaning_completion' : 'room_cleaning_completion'] : [],
           data: { operationId: binding?.owner.operationId ?? null, room: binding?.plan.rooms[0]?.slug ?? null,
-            completion: known ? 'verified' : 'unknown', proofLevel, originalReturnRoute: known ? binding!.origin.binding : null,
+            completion: known ? (inferred ? 'inferred' : 'verified') : 'unknown', proofLevel,
+            ...(known && inferred ? { successDependentActions: false } : {}), originalReturnRoute: known ? binding!.origin.binding : null,
             ...(settlement ? { delivery: settlement.delivery, release: settlement.release, physicalCustodyReleased: settlement.release === 'released' } :
               !deps.notification ? { physicalCustodyReleased: false } : {}) },
           warnings: [], error: null, effects: [], uncertainty: reconcile ? [{ code: reconcile }] :
@@ -322,7 +326,7 @@ export function createJessicaCompletionEventEntry(deps: JessicaCompletionEntryDe
           effects: settlement ? { status: settlement.delivery === 'unknown' ? 'possible' : 'known',
             refs: [completionNotificationIdentity(settlement.binding)] } : { status: 'none', refs: [] },
           reconciliation: { required: reconcile !== null, reason: reconcile }, notification: eligible,
-          error: known || outcome === 'suppressed' ? null : { code: reason, message: 'Exact room-cleaning completion is not independently proven.', retryable: false } });
+          error: known || outcome === 'suppressed' ? null : { code: reason, message: 'Available evidence does not establish a unique room-cleaning completion.', retryable: false } });
         return (deps.notification ? controlNotificationResponse : controlReadResponse)(expected, { controller, admission,
           renderOutcome: () => ({ schemaVersion: 2, message: content }) });
       }

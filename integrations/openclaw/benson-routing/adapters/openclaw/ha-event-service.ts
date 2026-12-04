@@ -5,6 +5,7 @@ import { assertion, boundedCopy, fail, freeze, identifier, MAX_BYTES, plain, syn
 
 // Raw transport budget, independent of the Controller's 8KiB request budget.
 export const MAX_HA_EVENT_BYTES = MAX_BYTES;
+export const HA_DREAME_TASK_EVENT = 'dreame_vacuum_task_status';
 /** Closed, payload-free categories. Diagnostics never confer custody or alter
  * retirement; callers may retain elapsed time alongside these codes. */
 export type HaEventDiagnosticCode =
@@ -33,6 +34,7 @@ export function reportHaEventDiagnostic(report: HaEventDiagnostics | undefined, 
 export interface HaEventConnection {
   readonly sourceRef: string;
   readonly subscriptionId: number;
+  readonly completionSubscriptionId?: number;
   assertCurrent(): void;
   subscribe(eventType: 'state_changed', receive: (frame: string) => void, gap: () => void): Promise<() => void>;
   close(): void;
@@ -42,23 +44,28 @@ interface EventEntry {
   scope?: 'read' | 'notify';
   entityIds: readonly string[];
   /** Domain-owned, versioned request projection. No raw-frame fallback. */
-  prepareRequest(frame: unknown): string;
+  prepareRequest(frame: unknown): string | null;
+  /** Evidence is consumed synchronously even while the previous admission settles. */
+  composite?: true;
   execute(input: SourceInput, assertCurrent: () => void): DomainResult | Promise<DomainResult>;
 }
 interface ServiceState { abort: AbortController; connection?: HaEventConnection; unsubscribe?: () => void; accepting: boolean; closed: boolean; pending: boolean }
-/** Unregistered native service boundary. Synchronous intake has no queue or
- * coalescing. A gap/error latches admission closed; no reconnect/replay occurs. */
+/** Unregistered native service boundary. Synchronous intake retains evidence before dispatch. A gap/error latches admission closed; no reconnect/replay occurs. */
 export function createHaEventService(deps: {
   sourceRef: string; entries: readonly EventEntry[];
   connect(signal: AbortSignal): Promise<HaEventConnection>;
   observe(result: DomainResult): void;
+  onSubscribed?(signal: AbortSignal, assertCurrent: () => void): Promise<void>;
   diagnose?: HaEventDiagnostics;
 }): OpenClawPluginService {
   if (!identifier(deps.sourceRef)) fail('ha_source_binding_invalid');
   const routes = new Map<string, EventEntry>();
-  for (const entry of deps.entries) for (const entity of entry.entityIds) {
-    if (!identifier(entity) || routes.has(entity)) fail('ha_route_binding_invalid');
-    routes.set(entity, Object.freeze({ ...entry, entityIds: Object.freeze([...entry.entityIds]) }));
+  for (const entry of deps.entries) {
+    const bound = Object.freeze({ ...entry, entityIds: Object.freeze([...entry.entityIds]) });
+    for (const entity of bound.entityIds) {
+      if (!identifier(entity) || routes.has(entity)) fail('ha_route_binding_invalid');
+      routes.set(entity, bound);
+    }
   }
   let active: ServiceState | undefined;
   const close = (state: ServiceState) => {
@@ -87,7 +94,11 @@ export function createHaEventService(deps: {
         if (active !== state || state.abort.signal.aborted) { connection.close(); return; }
         state.connection = connection;
         if (connection.sourceRef !== deps.sourceRef || !Number.isSafeInteger(connection.subscriptionId) || connection.subscriptionId < 1) fail('ha_source_binding_invalid');
+        const composite = deps.entries.some(entry => entry.composite);
+        if (composite !== (connection.completionSubscriptionId !== undefined) || (composite && connection.completionSubscriptionId !== connection.subscriptionId + 1)) fail('ha_source_binding_invalid');
         state.accepting = true; current();
+        let latest: (() => void) | undefined;
+        let pendingEntry: EventEntry | undefined;
         const unsubscribe = await connection.subscribe('state_changed', frame => {
           let failure: HaEventDiagnosticCode = 'service_current_failed';
           try {
@@ -99,31 +110,39 @@ export function createHaEventService(deps: {
             failure = 'service_frame_bounds';
             const raw = boundedCopy(parsed);
             failure = 'service_frame_shape';
-            if (!plain(raw) || raw.type !== 'event' || raw.id !== connection.subscriptionId || !plain(raw.event) ||
-                raw.event.event_type !== 'state_changed' || !plain(raw.event.data) || typeof raw.event.data.entity_id !== 'string') fail('ha_event_frame_invalid');
+            if (!plain(raw) || raw.type !== 'event' || !plain(raw.event) ||
+                !((raw.id === connection.subscriptionId && raw.event.event_type === 'state_changed') ||
+                  (composite && raw.id === connection.completionSubscriptionId && raw.event.event_type === HA_DREAME_TASK_EVENT)) || !plain(raw.event.data) || typeof raw.event.data.entity_id !== 'string') fail('ha_event_frame_invalid');
             const entry = routes.get(raw.event.data.entity_id);
             if (!entry) return; // Unsubscribed domain/entity: never guess a route.
-            // No queue/coalescing: overlapping async intake retires this source.
-            if (state.pending) fail('ha_event_overlap_reconciliation_required');
+            if (state.pending && (!entry.composite || pendingEntry !== entry)) fail('ha_event_overlap_reconciliation_required');
             failure = 'service_domain_failed';
             const request = synchronous(entry.prepareRequest(freeze(raw)), 'ha_event_projection_must_be_synchronous');
             failure = 'service_current_failed'; current();
+            if (request === null) return;
             const input: SourceInput = { schemaVersion: 1, kind: 'benson.source-input', domain: entry.domain, scope: entry.scope ?? 'read',
               source: { type: 'ha', ref: deps.sourceRef, inputId: `ha-${createHash('sha256').update(frame).digest('hex')}` }, request };
-            failure = 'service_domain_failed';
-            const result = entry.execute(input, current);
-            const observe = (value: DomainResult) => {
-              failure = 'service_current_failed'; current();
-              failure = 'service_observer_failed'; deps.observe(value);
+            const run = () => {
+              failure = 'service_domain_failed'; current();
+              const result = entry.execute(input, current);
+              const observe = (value: DomainResult) => {
+                failure = 'service_current_failed'; current();
+                failure = 'service_observer_failed'; deps.observe(value);
+              };
+              if (!(result instanceof Promise)) { observe(result); return; }
+              state.pending = true; pendingEntry = entry;
+              void result.then(value => {
+                observe(value); state.pending = false; pendingEntry = undefined;
+                const next = latest; latest = undefined; next?.();
+              }).catch(() => gap(failure));
             };
-            if (result instanceof Promise) {
-              state.pending = true;
-              void result.then(value => { observe(value); state.pending = false; }).catch(() => gap(failure));
-            } else observe(result);
+            // Every domain observation above was processed. Only redundant wakeups coalesce.
+            if (state.pending) latest = run;
+            else run();
           } catch { gap(failure); }
         }, () => gap());
         if (active !== state || state.abort.signal.aborted) unsubscribe();
-        else state.unsubscribe = unsubscribe;
+        else { state.unsubscribe = unsubscribe; await deps.onSubscribed?.(state.abort.signal, current); current(); }
       } catch {
         gap('service_start_failed'); state.abort.abort();
         close(state);

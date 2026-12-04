@@ -1,7 +1,7 @@
 import type { SourceInput } from '../../core/contracts.js';
 import type { GrantedSourceDependencies } from '../../core/request-control.js';
 import { boundedCopy, fail, identifier, plain, synchronous } from '../../core/value.js';
-import { MAX_HA_EVENT_BYTES, reportHaEventDiagnostic, type HaEventConnection,
+import { HA_DREAME_TASK_EVENT, MAX_HA_EVENT_BYTES, reportHaEventDiagnostic, type HaEventConnection,
   type HaEventDiagnosticCode, type HaEventDiagnostics } from './ha-event-service.js';
 
 /** Fresh socket; install listeners synchronously before delivering protocol
@@ -13,19 +13,29 @@ export interface HaEventSocket {
 }
 type Custody = { current(): void; subscribed(): void; close(): void };
 
-/** Unregistered, single-subscription protocol adapter. All I/O and authority
+/** Unregistered, single-connection protocol adapter. All I/O and authority
  * acquisition are injected; authentication never manufactures a Benson grant. */
 export function createHaEventConnector(deps: {
   sourceRef: string; domain: SourceInput['domain']; subscriptionId: number; handshakeTimeoutMs: number;
+  scope?: 'read' | 'notify';
+  includeJessicaCompletion?: true;
+  observeServiceCall?: (event: unknown) => void;
   createSocket(signal: AbortSignal): HaEventSocket;
   readCredential(signal: AbortSignal): Promise<string>;
   readAuthority: GrantedSourceDependencies['readAuthority'];
-  scope?: 'read' | 'notify';
   diagnose?: HaEventDiagnostics;
 }) {
   const { sourceRef, domain, subscriptionId, handshakeTimeoutMs, createSocket, readCredential, readAuthority } = deps;
+  const scope = deps.scope ?? 'read'; // Existing read-only assembly stays read-only.
+  const completionId = deps.includeJessicaCompletion ? subscriptionId + 1 : undefined;
+  const serviceId = deps.observeServiceCall ? subscriptionId + 2 : undefined;
   if (!identifier(sourceRef) || !Number.isSafeInteger(subscriptionId) || subscriptionId < 1 ||
-      !Number.isSafeInteger(handshakeTimeoutMs) || handshakeTimeoutMs < 1 || handshakeTimeoutMs > 2_147_483_647) fail('ha_connection_binding_invalid');
+      (completionId !== undefined && (domain !== 'jessica-vacuum' || scope !== 'notify' || !Number.isSafeInteger(completionId))) ||
+      (serviceId !== undefined && (completionId === undefined || !Number.isSafeInteger(serviceId))) ||
+      !['read', 'notify'].includes(scope) || !Number.isSafeInteger(handshakeTimeoutMs) || handshakeTimeoutMs < 1 || handshakeTimeoutMs > 2_147_483_647) fail('ha_connection_binding_invalid');
+  const subscriptions = [{ id: subscriptionId, event: 'state_changed' }];
+  if (completionId !== undefined) subscriptions.push({ id: completionId, event: HA_DREAME_TASK_EVENT });
+  if (serviceId !== undefined) subscriptions.push({ id: serviceId, event: 'call_service' });
   let active: Custody | undefined;
   return Object.freeze({
     readAuthority(input: Parameters<GrantedSourceDependencies['readAuthority']>[0]) {
@@ -33,7 +43,7 @@ export function createHaEventConnector(deps: {
         if (!active) fail('ha_connection_retired');
         active.subscribed();
         if (input.schemaVersion !== 1 || input.source.type !== 'ha' || input.source.ref !== sourceRef ||
-            input.domain !== domain || input.scope !== (deps.scope ?? 'read')) fail('ha_connection_grant_binding_invalid');
+            input.domain !== domain || input.scope !== scope) fail('ha_connection_grant_binding_invalid');
         // The existing Request Controller validates the returned GrantSchema,
         // input ID, scope, identity/revision, expiry and live revocation state.
         return synchronous(readAuthority(input), 'source_authority_must_be_synchronous');
@@ -48,6 +58,7 @@ export function createHaEventConnector(deps: {
       const abort = new AbortController();
       let socket: HaEventSocket | undefined, detach: (() => void) | undefined;
       let receive: ((frame: string) => void) | undefined, gap: (() => void) | undefined;
+      let acknowledged = 0;
       let resolveReady!: (connection: HaEventConnection) => void, rejectReady!: (error: Error) => void;
       let resolveSubscription: ((unsubscribe: () => void) => void) | undefined, rejectSubscription: ((error: Error) => void) | undefined;
       const ready = new Promise<HaEventConnection>((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
@@ -74,7 +85,7 @@ export function createHaEventConnector(deps: {
       const onAbort = () => retire(true, 'connector_signal_abort');
       const timer = setTimeout(() => retire(true, 'connector_handshake_timeout'), handshakeTimeoutMs);
       const connection = Object.freeze<HaEventConnection>({
-        sourceRef: sourceRef, subscriptionId: subscriptionId,
+        sourceRef, subscriptionId, ...(completionId === undefined ? {} : { completionSubscriptionId: completionId }),
         assertCurrent: custody.current,
         subscribe(eventType, onEvent, onGap) {
           custody.current();
@@ -112,11 +123,27 @@ export function createHaEventConnector(deps: {
               }).catch(() => retire(true, 'connector_credential_failed'));
             } else if (phase === 'auth' && frame.type === 'auth_ok') {
               phase = 'authenticated'; reportHaEventDiagnostic(deps.diagnose, 'connector_authenticated'); resolveReady(connection);
-            } else if (phase === 'subscribing' && frame.type === 'result' && frame.id === subscriptionId && frame.success === true && frame.result === null) {
-              phase = 'subscribed'; clearTimeout(timer); reportHaEventDiagnostic(deps.diagnose, 'connector_subscribed'); resolveSubscription!(custody.close);
-            } else if (phase === 'subscribed' && frame.type === 'event' && frame.id === subscriptionId) {
-              failure = 'connector_receive_failed';
-              receive!(data);
+            } else if (phase === 'subscribing' && frame.type === 'result' &&
+                frame.id === subscriptions[acknowledged]?.id && frame.success === true && frame.result === null) {
+              const next = subscriptions[++acknowledged];
+              if (next) {
+                failure = 'connector_send_failed';
+                socket!.send(JSON.stringify({ id: next.id, type: 'subscribe_events', event_type: next.event }));
+              } else {
+                phase = 'subscribed'; clearTimeout(timer); reportHaEventDiagnostic(deps.diagnose, 'connector_subscribed'); resolveSubscription!(custody.close);
+              }
+            } else if ((phase === 'subscribing' || phase === 'subscribed') && frame.type === 'event') {
+              const bound = subscriptions.slice(0, acknowledged).find(subscription => subscription.id === frame.id);
+              if (!bound) fail('ha_protocol_sequence_invalid');
+              if (phase === 'subscribing' || bound.id === serviceId) {
+                if (!plain(frame.event) || frame.event.event_type !== bound.event) fail('ha_protocol_sequence_invalid');
+                if (phase === 'subscribed') {
+                  failure = 'connector_receive_failed';
+                  synchronous(deps.observeServiceCall!(frame.event), 'ha_service_observer_async');
+                }
+                return;
+              }
+              failure = 'connector_receive_failed'; receive!(data);
             } else fail('ha_protocol_sequence_invalid');
           } catch { retire(true, failure); }
         } });

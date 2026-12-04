@@ -60,6 +60,7 @@ export function createHaEventHostBinding(deps: {
   endpoint: string; grant: MonitoringGrant; revoked: AbortSignal; now(): number;
   reconciliation?: { grant: MonitoringGrant; revoked: AbortSignal };
   subscriptionId: number; handshakeTimeoutMs: number;
+  observeServiceCall?: (event: unknown) => void;
   loadSocket?: () => Promise<typeof NativeSocket>;
   readCredential?: (signal: AbortSignal) => Promise<string>;
   diagnose?: HaEventDiagnostics;
@@ -100,6 +101,7 @@ export function createHaEventHostBinding(deps: {
     }
   };
   const connector = createHaEventConnector({ sourceRef: grant.sourceRef, domain: grant.domain, scope, subscriptionId, handshakeTimeoutMs,
+    ...(deps.observeServiceCall ? { includeJessicaCompletion: true, observeServiceCall: deps.observeServiceCall } : {}),
     ...(deps.diagnose ? { diagnose: deps.diagnose } : {}),
     createSocket(signal) {
       current();

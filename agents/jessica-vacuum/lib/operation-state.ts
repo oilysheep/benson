@@ -2,7 +2,7 @@ import Type, { type Static } from 'typebox';
 import { isDeepStrictEqual } from 'node:util';
 import { createHash } from 'node:crypto';
 import { DomainNotificationSchema } from '../../../integrations/openclaw/benson-routing/core/contracts.js';
-import { JessicaCompletionProofSchema, JessicaCompletionReadinessSchema, type JessicaCompletionReadiness, completionReadinessCurrent } from './ha-read.js';
+import { JessicaCompletionProofSchema, completionIdentityValid, JessicaCompletionReadinessSchema, type JessicaCompletionReadiness, completionReadinessCurrent } from './ha-read.js';
 import { assertInvocationCurrent, type InvocationAuthority } from '../../../integrations/openclaw/benson-routing/core/invocation.js';
 import { assertion } from '../../../integrations/openclaw/benson-routing/core/value.js';
 import { object, nullable, decode } from '../../../integrations/openclaw/benson-routing/core/value.js';
@@ -168,7 +168,7 @@ function device(raw: unknown): Device {
       grant.notification.route.recipient !== correlation.owner.requesterId || grant.notification.route.channel !== 'whatsapp' ||
       grant.notification.route.accountId !== correlation.origin.binding.accountId || grant.notification.route.target !== correlation.origin.binding.peerId ||
       grant.notification.evidenceRef !== completion.evidenceRef || grant.proof.inputId !== completion.evidenceRef ||
-      grant.proof.sourceRef !== completion.sourceRef || grant.proof.operationId !== correlation.owner.operationId ||
+      !completionIdentityValid(grant.proof, correlation.createdAt) || grant.proof.sourceRef !== completion.sourceRef || grant.proof.operationId !== correlation.owner.operationId ||
       grant.proof.ownerGeneration !== correlation.owner.generation || grant.proof.requestHash !== correlation.requestHash ||
       grant.proof.planHash !== correlation.planHash || grant.proof.terminal.observedAt !== completion.observedAt) throw new Error('Jessica notification binding invalid');
   }
@@ -211,7 +211,6 @@ function operationIndex(id: string, raw: unknown) {
     if (!isDeepStrictEqual(archive.correlation, correlation) || sent.identity !== notification.identity ||
       (preparation.contract !== 'openclaw.2026.10.10.public-durable-trial-v1' && preparation.contract !== DURABLE_COMPLETION_CONTRACT) || authority.subject !== correlation.owner.requesterId ||
       proof.level !== 'authenticated' || !proof.terminal.successful || proof.terminal.interrupted ||
-      proof.identity.gap || proof.identity.rebooted || proof.identity.replaced ||
       proof.mapFingerprint !== correlation.plan.mapFingerprint || proof.mapGeneration !== correlation.plan.mapGeneration ||
       proof.terminal.mapId !== proof.mapId || !isDeepStrictEqual(proof.segments, correlation.plan.rooms.map(room => room.segmentId)) ||
       !isDeepStrictEqual(proof.terminal.segments, proof.segments) ||
@@ -344,7 +343,8 @@ export function createOperationState(store: AtomicKeyedState<StateRecords>, { ve
     if (!candidate || candidate.claimed || !isDeepStrictEqual(candidate.correlation, binding) ||
         !isDeepStrictEqual(history, { version: '1', requestHash: binding.requestHash, planHash: binding.planHash, result: candidate.start }))
       throw new Error('Jessica completion start history changed');
-    if (grant.preparation.contract !== DURABLE_COMPLETION_CONTRACT || grant.proof.level !== 'authenticated' ||
+    if (grant.preparation.contract !== DURABLE_COMPLETION_CONTRACT || grant.proof.version !== '2' ||
+        !completionIdentityValid(grant.proof, binding.createdAt) ||
         grant.authority.subject !== binding.owner.requesterId) throw new Error('Jessica notification authority invalid');
     const next = device({ ...held, version: '8', completion: claim, notification: grant });
     return await store.compareAndSetAuthorized(DEVICE_KEY, before, next, guard) === 'applied';
@@ -371,7 +371,7 @@ export function createOperationState(store: AtomicKeyedState<StateRecords>, { ve
     const raw = await store.lookup(`operation:${binding.owner.operationId}`);
     const index = operationIndex(binding.owner.operationId, raw);
     const status = (delivery: 'confirmed' | 'unknown', release: 'released' | 'awaiting_readiness' | 'awaiting_authority' | 'awaiting_receipt' | 'conflict') =>
-      ({ binding, delivery, release });
+      ({ binding, delivery, release, inferred: held.notification.proof.version === '2' });
     if (index.version !== '6') {
       if (index.version !== '3' || !isDeepStrictEqual(index.correlation, binding)) throw new Error('Jessica completion archive preimage changed');
       return status('unknown', 'awaiting_receipt');
@@ -387,11 +387,14 @@ export function createOperationState(store: AtomicKeyedState<StateRecords>, { ve
     const witness = await readReadiness(binding);
     if (!witness) return status('confirmed', 'awaiting_readiness');
     const observation = Object.freeze(decode(JessicaCompletionReadinessSchema, structuredClone(witness.observation), 'jessica_release_evidence_invalid'));
-    if (!completionReadinessCurrent(observation, deviceEntity, held.completion.observedAt, now())) return status('confirmed', 'awaiting_readiness');
+    const proof = held.notification.proof;
+    const terminalAt = proof.version === '2' && Date.parse(proof.identity.nativeTerminalAt) > Date.parse(held.completion.observedAt)
+      ? proof.identity.nativeTerminalAt : held.completion.observedAt;
+    if (!completionReadinessCurrent(observation, deviceEntity, terminalAt, now())) return status('confirmed', 'awaiting_readiness');
     const current = () => {
       assertion(guard(), 'jessica_release_authority_async');
       assertion(witness.assertCurrent(observation), 'jessica_release_witness_async');
-      if (!completionReadinessCurrent(observation, deviceEntity, held.completion.observedAt, now()))
+      if (!completionReadinessCurrent(observation, deviceEntity, terminalAt, now()))
         throw new Error('Jessica release observation is not current');
     };
     current();
