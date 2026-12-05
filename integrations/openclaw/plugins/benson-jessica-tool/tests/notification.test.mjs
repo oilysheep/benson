@@ -135,7 +135,7 @@ async function setup(t, { allowRelease = true, configure, startService = true, u
     return { entity_id: historyEntity, state: new Date(Math.max(...historyRows.keys()) * 1000).toISOString(), last_updated: published, attributes: attrs };
   }
   function idleState(at) {
-    return { entity_id: entity, state: 'docked', last_updated: at, attributes: { selected_map_id: 1, has_error: false,
+    return { entity_id: entity, state: controls.ready === false ? 'cleaning' : 'docked', last_updated: at, attributes: { selected_map_id: 1, has_error: false,
       error: 'No error', docked: true, task_status_device_observation: { value: 0, source_read_at: at }, active_segments: null,
       cleaning_paused: 0, schedule: [], started: false, paused: false, running: false, returning: false,
       washing: !controls.ready, washing_paused: false, drying: false, returning_to_wash: false, returning_to_wash_paused: false,
@@ -161,11 +161,11 @@ async function setup(t, { allowRelease = true, configure, startService = true, u
       t.mock.timers.tick(10);
       sessions.push({ correlation: held.correlation, segment, dispatchedAt: iso() });
       serviceFrame('vacuum_clean_segment', { entity_id: entity, segments: segment });
-      // Retained HA shape: the optimistic cleaning state precedes the hardware task sample.
-      stateFrame({ entity_id: entity, state: 'cleaning', last_updated: iso(), attributes: { has_error: false, selected_map_id: 1,
-        active_segments: [segment], cleaned_area: 0, cleaning_time: 0,
-        task_status_device_observation: { value: 0, source_read_at: new Date(Date.now() - 1000).toISOString() } } });
       taskFrame('SEGMENT_CLEANING', false, segment);
+      // HA reported a pause with the previous idle sample while entering room cleaning.
+      stateFrame({ entity_id: entity, state: 'cleaning', last_updated: iso(), attributes: { has_error: false, selected_map_id: 1,
+        active_segments: [segment], paused: true, cleaning_paused: 0, started: true, running: false, cleaned_area: 0, cleaning_time: 0,
+        task_status_device_observation: { value: 0, source_read_at: new Date(Date.now() - 1000).toISOString() } } });
       device.status = { observedAt: iso(), sourceUpdatedAt: iso(), state: 'cleaning', activeSegments: [segment], currentSegment: null };
       device.taskStatus = { state: 'room_cleaning', observedAt: iso(), sourceUpdatedAt: iso() }; return { accepted: true };
     } });
@@ -199,10 +199,16 @@ async function setup(t, { allowRelease = true, configure, startService = true, u
     return selected;
   }
   function terminal() {
-    t.mock.timers.tick(60_000);
     const progress = extra => stateFrame({ entity_id: entity, state: 'cleaning', last_updated: iso(), attributes: { has_error: false, selected_map_id: 1,
       active_segments: [selected.segment], cleaned_area: 1, cleaning_time: 1, task_status_device_observation: { value: 3, source_read_at: iso() }, ...extra } });
-    progress();
+    if (controls.regressRoomSample) {
+      progress({ cleaned_area: 0, cleaning_time: 0 });
+      t.mock.timers.tick(1);
+      progress({ paused: true, cleaning_paused: 0, cleaned_area: 0, cleaning_time: 0,
+        task_status_device_observation: { value: 0, source_read_at: new Date(Date.parse(selected.dispatchedAt) - 1000).toISOString() } });
+    }
+    t.mock.timers.tick(60_000);
+    progress(controls.progressFields);
     if (controls.resetProgress) { t.mock.timers.tick(1); progress({ cleaned_area: 0, cleaning_time: 0 }); t.mock.timers.tick(1); progress(); }
     if (controls.remapRoom) {
       const rooms = device.map.rooms.map(room => room.id === selected.segment ? { ...room, name: 'Changed room' } : room);
@@ -402,13 +408,15 @@ test('an expired reconciliation grant preserves the delivered archive and owners
   assert.deepEqual(f.messages.map(m => m.text), [startText, endText]);
 });
 
-for (const fault of ['two-new-rows', 'changed-room', 'interruption', 'metric-mismatch', 'rewritten-history', 'duration-exceeds-window', 'late-history-start', 'republished-impossible-duration', 'reset-progress', 'room-map-change', 'same-room-replacement', 'restart-before-terminal']) {
+for (const fault of ['two-new-rows', 'changed-room', 'interruption', 'current-room-pause', 'regressed-room-sample', 'metric-mismatch', 'rewritten-history', 'duration-exceeds-window', 'late-history-start', 'republished-impossible-duration', 'reset-progress', 'room-map-change', 'same-room-replacement', 'restart-before-terminal']) {
   test('composite retains custody on ' + fault, { timeout: 20_000 }, async t => {
     const f = await setup(t), run = await f.start('contradiction');
     if (fault === 'same-room-replacement') f.serviceFrame('vacuum_clean_segment', { entity_id: entity, segments: run.segment });
     if (fault === 'restart-before-terminal') await f.restart();
     if (fault === 'rewritten-history') f.controls.rewriteRow = true;
     if (fault === 'reset-progress') f.controls.resetProgress = true;
+    if (fault === 'current-room-pause') f.controls.progressFields = { paused: true, cleaning_paused: 0 };
+    if (fault === 'regressed-room-sample') f.controls.regressRoomSample = true;
     if (fault === 'room-map-change') f.controls.remapRoom = true;
     if (fault === 'republished-impossible-duration') {
       f.controls.republish = true; f.controls.terminalFields = { cleaning_time: 5 }; f.controls.rowFields = { cleaning_time: '5 min' };

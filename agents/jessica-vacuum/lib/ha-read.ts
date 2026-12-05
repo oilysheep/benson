@@ -258,7 +258,7 @@ interface ObservedCleaning {
   mapId: number; dispatch: Dispatch; at: string; segment: number; baseline: CleaningHistory;
   candidate?: readonly [number, Readonly<Record<string, unknown>>];
   candidatePublishedAt?: number;
-  invalid: boolean; leaving: boolean; firstProgressAt?: string; serviceAt?: string; start?: TaskEvent; end?: TaskEvent;
+  invalid: boolean; leaving: boolean; lastRoomReadAt?: number; firstProgressAt?: string; serviceAt?: string; start?: TaskEvent; end?: TaskEvent;
   progress?: { sourceReadAt: string; observedAt: string; area: number; minutes: number };
 }
 const taskAlias = 'vacuum.jesica';
@@ -354,8 +354,8 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
     const active = run;
     const task = a.task_status_device_observation;
     idle = undefined; readinessRevision++;
-    if (active && (state.state === 'unavailable' || state.state === 'unknown' || a.has_error !== false ||
-        a.paused === true || a.scheduled_clean === true || otherScope(a) ||
+    if (active && (state.state === 'unavailable' || state.state === 'unknown' || state.state === 'paused' || a.has_error !== false ||
+        a.scheduled_clean === true || otherScope(a) ||
         (a.selected_map_id != null && a.selected_map_id !== registry.mapBinding.mapId) ||
         (a.selected_map != null && a.selected_map !== registry.mapBinding.mapName) ||
         (!emptyScope(a.active_segments) && !oneSegment(a.active_segments, active.segment)))) active.invalid = true;
@@ -363,29 +363,36 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
       try { assertFreshMap(registry, projectMap(state, at), new Date(at)); }
       catch { active.invalid = true; }
     }
-    if (!plain(task) || !timestamp(task.source_read_at) || !timestamp(state.last_updated) ||
-        Date.parse(task.source_read_at) > Date.parse(state.last_updated) || Date.parse(state.last_updated) > Date.parse(at) ||
-        now() - Date.parse(task.source_read_at) > WARNING_EVENT_MAX_AGE_MS) return;
-    if (state.state === 'docked' && task.value === 0 && a.has_error === false) {
+    const sourceReadAt = plain(task) ? task.source_read_at : undefined;
+    const freshTask = plain(task) && timestamp(sourceReadAt) && timestamp(state.last_updated) &&
+      Date.parse(sourceReadAt) <= Date.parse(state.last_updated) && Date.parse(state.last_updated) <= Date.parse(at) &&
+      now() - Date.parse(sourceReadAt) <= WARNING_EVENT_MAX_AGE_MS;
+    if (active && state.state === 'cleaning' && freshTask && Date.parse(sourceReadAt) < Date.parse(active.at)) {
+      // At room launch HA can report a pause alongside the previous idle device sample.
+      const previousIdle = task.value === 0 && a.cleaning_paused === 0 && oneSegment(a.active_segments, active.segment);
+      if (active.lastRoomReadAt !== undefined || active.end || (a.paused === true && !previousIdle)) active.invalid = true;
+      return;
+    }
+    if (active && a.paused === true) active.invalid = true;
+    if (!freshTask) return;
+    const stationMaintenance = state.state === 'cleaning' && active?.end && Date.parse(sourceReadAt) >= Date.parse(active.end.at) &&
+      a.docked === true && a.started === false && a.running === false && emptyScope(a.active_segments) && (a.washing === true || a.drying === true);
+    if ((state.state === 'docked' || stationMaintenance) && task.value === 0 && a.has_error === false) {
       if (active?.progress) active.leaving = true;
       idle = projectJessicaCompletionEvent(JSON.parse(prepareJessicaCompletionEvent(frame)), registry, now()); return;
     }
     if (!active) return;
     if (state.state === 'returning' && active.progress) active.leaving = true;
     if (state.state !== 'cleaning') return;
-    // HA can publish optimistic room state while its device sample still predates dispatch.
-    if (Date.parse(task.source_read_at) < Date.parse(active.at)) {
-      if (active.progress) active.invalid = true;
-      return;
-    }
-    if (active.leaving || active.end || a.selected_map_id !== registry.mapBinding.mapId ||
+    const sampledAt = Date.parse(sourceReadAt);
+    if (active.leaving || active.end || (active.lastRoomReadAt !== undefined && sampledAt < active.lastRoomReadAt) || a.selected_map_id !== registry.mapBinding.mapId ||
         !oneSegment(a.active_segments, active.segment) || task.value !== 3) { active.invalid = true; return; }
+    active.lastRoomReadAt = sampledAt;
     if (!nonnegative(a.cleaned_area) || !nonnegative(a.cleaning_time)) return;
-    if (active.progress && (a.cleaned_area < active.progress.area || a.cleaning_time < active.progress.minutes ||
-        Date.parse(task.source_read_at) < Date.parse(active.progress.sourceReadAt))) { active.invalid = true; return; }
+    if (active.progress && (a.cleaned_area < active.progress.area || a.cleaning_time < active.progress.minutes)) { active.invalid = true; return; }
     if (a.cleaned_area === 0 && a.cleaning_time === 0) return;
-    active.firstProgressAt ??= task.source_read_at;
-    active.progress = { sourceReadAt: task.source_read_at, observedAt: at, area: a.cleaned_area, minutes: a.cleaning_time };
+    active.firstProgressAt ??= sourceReadAt;
+    active.progress = { sourceReadAt, observedAt: at, area: a.cleaned_area, minutes: a.cleaning_time };
   }
   return {
     entityIds: [device, taskAlias, COMPLETION_HISTORY_ENTITY, SENSOR_FIELDS.chargingStatus],
