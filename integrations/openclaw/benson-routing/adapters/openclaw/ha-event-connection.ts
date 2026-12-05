@@ -18,6 +18,7 @@ type Custody = { current(): void; subscribed(): void; close(): void };
 export function createHaEventConnector(deps: {
   sourceRef: string; domain: SourceInput['domain']; subscriptionId: number; handshakeTimeoutMs: number;
   scope?: 'read' | 'notify';
+  assertAuthorityCurrent?: () => void;
   includeJessicaCompletion?: true;
   observeServiceCall?: (event: unknown) => void;
   createSocket(signal: AbortSignal): HaEventSocket;
@@ -65,6 +66,7 @@ export function createHaEventConnector(deps: {
       const custody: Custody = {
         current() {
           if (active !== custody || abort.signal.aborted || signal.aborted || phase === 'retired') fail('ha_connection_retired');
+          synchronous(deps.assertAuthorityCurrent?.(), 'ha_connection_authority_async');
         },
         subscribed() { custody.current(); if (phase !== 'subscribed') fail('ha_subscription_unavailable'); },
         close() { retire(false); },

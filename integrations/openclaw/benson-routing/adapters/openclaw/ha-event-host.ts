@@ -10,7 +10,7 @@ import { MAX_HA_EVENT_BYTES, reportHaEventDiagnostic, type HaEventConnection,
 // Same canonical grant; inputId is supplied only by the actual admitted event.
 const MonitoringGrantSchema = Type.Omit(GrantSchema, ['inputId']);
 type MonitoringGrant = Static<typeof MonitoringGrantSchema>;
-const ENDPOINT = `${HA_URL.replace(/^http:/, 'ws:')}/api/websocket`;
+export const HA_EVENT_ENDPOINT = `${HA_URL.replace(/^http:/, 'ws:')}/api/websocket`;
 // Preserve the existing outbound auth/command bound as raw intake grows.
 const MAX_HA_COMMAND_BYTES = 8192;
 
@@ -59,6 +59,7 @@ function adaptSocket(socket: NativeSocket, diagnose: HaEventDiagnostics | undefi
 export function createHaEventHostBinding(deps: {
   endpoint: string; grant: MonitoringGrant; revoked: AbortSignal; now(): number;
   reconciliation?: { grant: MonitoringGrant; revoked: AbortSignal };
+  assertGrantCurrent?(scope: 'read' | 'notify' | 'reconcile'): void;
   subscriptionId: number; handshakeTimeoutMs: number;
   observeServiceCall?: (event: unknown) => void;
   loadSocket?: () => Promise<typeof NativeSocket>;
@@ -69,7 +70,7 @@ export function createHaEventHostBinding(deps: {
     loadSocket = async () => (await import('openclaw/plugin-sdk/websocket-runtime')).WebSocket,
     readCredential = readHaCredential } = deps;
   const grant = freeze(read(MonitoringGrantSchema, deps.grant, 'ha_host_grant_invalid'));
-  if (endpoint !== ENDPOINT || grant.sourceType !== 'ha' || grant.scopes.length !== 1 || grant.scopes[0] !== scope || (scope === 'notify' && grant.domain !== 'jessica-vacuum') ||
+  if (endpoint !== HA_EVENT_ENDPOINT || grant.sourceType !== 'ha' || grant.scopes.length !== 1 || grant.scopes[0] !== scope || (scope === 'notify' && grant.domain !== 'jessica-vacuum') ||
       ![grant.sourceRef, grant.subject, grant.authorityRef, grant.authorityRevision].every(identifier)) fail('ha_host_binding_invalid');
   const release = deps.reconciliation;
   const releaseGrant = release && freeze(read(MonitoringGrantSchema, release.grant, 'ha_reconciliation_grant_invalid'));
@@ -99,29 +100,27 @@ export function createHaEventHostBinding(deps: {
       retire(revoked.aborted ? 'host_revoked' : caller?.aborted ? 'host_caller_abort' : 'host_grant_expired');
       fail('ha_host_authority_retired');
     }
+    try { synchronous(deps.assertGrantCurrent?.(scope), 'ha_host_authority_async'); }
+    catch { retire('host_revoked'); fail('ha_host_authority_retired'); }
   };
   const connector = createHaEventConnector({ sourceRef: grant.sourceRef, domain: grant.domain, scope, subscriptionId, handshakeTimeoutMs,
+    assertAuthorityCurrent: current,
     ...(deps.observeServiceCall ? { includeJessicaCompletion: true, observeServiceCall: deps.observeServiceCall } : {}),
     ...(deps.diagnose ? { diagnose: deps.diagnose } : {}),
     createSocket(signal) {
-      current();
       if (!Socket) fail('ha_host_socket_unavailable');
       signal.addEventListener('abort', onCallerAbort, { once: true });
       return adaptSocket(new Socket(endpoint, { maxPayload: MAX_HA_EVENT_BYTES, perMessageDeflate: false,
         followRedirects: false, handshakeTimeout: handshakeTimeoutMs }), deps.diagnose);
     },
-    async readCredential(signal) {
-      current(); signal.throwIfAborted();
-      const credential = await readCredential(signal);
-      current(); signal.throwIfAborted();
-      return credential;
-    },
-    readAuthority(input) { current(); return { ...grant, inputId: input.source.inputId }; },
+    readCredential,
+    readAuthority(input) { return { ...grant, inputId: input.source.inputId }; },
   });
   return Object.freeze({
     readAuthority: connector.readAuthority,
     ...(release && releaseGrant ? { readReconciliationAuthority(input: SourceInput | SourceAdmission) {
       current(); release.revoked.throwIfAborted();
+      synchronous(deps.assertGrantCurrent?.('reconcile'), 'ha_host_authority_async');
       if (input.scope !== 'reconcile' || input.source.ref !== releaseGrant.sourceRef || input.domain !== releaseGrant.domain)
         fail('ha_reconciliation_grant_invalid');
       return { ...releaseGrant, inputId: input.source.inputId };

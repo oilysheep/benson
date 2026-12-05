@@ -54,6 +54,7 @@ function fixture(registrationMode: 'full' | 'tool-discovery' = 'full') {
     runtime: { channel: { runtimeContexts: { get() { return state.bound ? { current(received: unknown) {
       assert.equal(received, context); return { assertCurrent: authority,
         source() { throw Error('Status must not acquire source history'); },
+        currentInput() { throw Error('Status must not acquire the current message'); },
         originalUserTurns() { throw Error('Status must not acquire history'); },
         caller(received: unknown, callId: string) { authority(); assert.equal(received, context); assert.equal(callId, 'status-call'); },
         record(received: unknown, callId: string, value: unknown, current: () => void) {
@@ -66,7 +67,7 @@ function fixture(registrationMode: 'full' | 'tool-discovery' = 'full') {
       assert(!tools.has(options.name)); tools.set(options.name, factory.create);
     } });
   assert.deepEqual(resources, ['../../../../agents/reminder-service/config/recipients.json',
-    '../../../../agents/jessica-vacuum/config/policy.v1.json', '../../../../agents/jessica-vacuum/config/registry.v1.json', '../../patches/tool-execution-receipts/manifest.json']);
+    '../../../../agents/jessica-vacuum/config/policy.v2.json', '../../../../agents/jessica-vacuum/config/registry.v1.json', '../../patches/tool-execution-receipts/manifest.json']);
   const create = tools.get('jessica_task'); assert(create);
   const tool = create(context); assert(tool && !Array.isArray(tool));
   return { state, context, tools, tool };

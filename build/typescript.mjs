@@ -93,6 +93,7 @@ generate(join(overlay, 'tsconfig.json'), JSON.stringify({
     paths: {
       'openclaw/plugin-sdk/channel-outbound': ['./dist/plugin-sdk/channel-outbound.d.ts'],
       'openclaw/plugin-sdk/plugin-entry': ['./dist/plugin-sdk/plugin-entry.d.ts'],
+      'openclaw/plugin-sdk/plugin-config-runtime': ['./dist/plugin-sdk/plugin-config-runtime.d.ts'],
       'openclaw/plugin-sdk/plugin-runtime': ['./dist/plugin-sdk/plugin-runtime.d.ts'],
       'openclaw/plugin-sdk/reply-runtime': ['./dist/plugin-sdk/reply-runtime.d.ts'],
       'openclaw/plugin-sdk/reply-payload': ['./dist/plugin-sdk/reply-payload.d.ts'],
@@ -142,7 +143,7 @@ if (!process.argv.includes('--noEmit')) {
   // The native routing entry reads this existing domain-owned resource relative
   // to its emitted module. Keep its exact bytes; never load runtime/secret state.
   for (const resource of ['agents/reminder-service/config/recipients.json',
-    'agents/jessica-vacuum/config/policy.v1.json', 'agents/jessica-vacuum/config/registry.v1.json']) {
+    'agents/jessica-vacuum/config/policy.v2.json', 'agents/jessica-vacuum/config/registry.v1.json']) {
     generate(join(root, options.outDir, resource), read(join(root, resource)));
     assert.equal(digest(read(join(root, options.outDir, resource))), digest(read(join(root, resource))));
   }

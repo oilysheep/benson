@@ -496,7 +496,7 @@ export async function worker(target: 'native-correlation' | 'main-interception' 
   for (const path of ['/tmp/home', '/tmp/state', '/tmp/workspace', '/tmp/plugin']) mkdirSync(path, { recursive: true });
   if (reminderProduct) {
     writeFileSync('/repo/output/typescript/agents/jessica-vacuum/config/registry.v1.json', readFileSync('/repo/agents/jessica-vacuum/config/registry.v1.json'));
-    writeFileSync('/repo/output/typescript/agents/jessica-vacuum/config/policy.v1.json', JSON.stringify({ version: '1', defaultDecision: 'deny',
+    writeFileSync('/repo/output/typescript/agents/jessica-vacuum/config/policy.v2.json', JSON.stringify({ version: '2', defaultDecision: 'deny',
       rules: ['read', 'control'].map(actionClass => ({ subject: 'reader', actionClass, deviceScope: 'jessica-vacuum', decision: 'allow' })) }));
     reminderProductInput(); // Validate synthetic tool arguments before any native install/launch.
     writeFileSync('/repo/output/typescript/agents/reminder-service/config/recipients.json', JSON.stringify({ accountId: 'fixture-0',

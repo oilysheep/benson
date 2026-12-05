@@ -14,7 +14,7 @@ const { initializeGlobalHookRunner, resetGlobalHookRunner } = await import('open
 const { sendDurableMessageBatch } = await import('openclaw/plugin-sdk/channel-outbound');
 const { createPluginStateKeyedStore } = await import('openclaw/plugin-sdk/plugin-state-store-runtime');
 const { default: routing } = await import('../../../../../output/typescript/integrations/openclaw/benson-routing/src/index.js');
-const { createJessicaToolEntry } = await import('../../../../../output/typescript/integrations/openclaw/plugins/benson-jessica-tool/src/index.js');
+const { default: shippedEntry, createJessicaToolEntry } = await import('../../../../../output/typescript/integrations/openclaw/plugins/benson-jessica-tool/src/index.js');
 const { fixture } = await import('../../../../../output/typescript/integrations/openclaw/plugins/benson-jessica-tool/tests/fixtures/domain-state.js');
 const { JESSICA_STATE_OPTIONS } = await import('../../../../../output/typescript/agents/jessica-vacuum/lib/operation-state.js');
 
@@ -51,7 +51,7 @@ const iso = () => new Date().toISOString();
 
 // Only the host I/O ports are fixtures. Register the ordinary entries, execute their
 // native callbacks, and reopen the pinned SDK store for each durable-state assertion.
-async function setup(t, { allowRelease = true } = {}) {
+async function setup(t, { allowRelease = true, configure, startService = true, useShippedEntry = false } = {}) {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const dir = mkdtempSync(join(isolated, 'domain-'));
   const registered = { hooks: [], typedHooks: [], plugins: [] };
@@ -61,29 +61,38 @@ async function setup(t, { allowRelease = true } = {}) {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const lifetime = new AbortController(), hooks = new Map(), tools = new Map();
   const f = fixture('.', () => new Date()), device = structuredClone(f.evidence);
-  const sessions = [], controls = { ready: true, proof: true };
+  const sessions = [], serviceFailures = [], controls = { ready: true, proof: true };
   const historyEntity = 'sensor.jesica_cleaning_history', alias = 'vacuum.jesica';
   let binding, service, socket, nextResult, selected, terminalAt;
-  const roster = { accountId, trustedRequesterIds: [subject], recipients: [{ id: subject, type: 'person', channel: 'whatsapp', to: target }] };
-  const policy = { version: '2', defaultDecision: 'deny', rules: ['read', 'control', 'notify'].map(actionClass =>
-    ({ subject, actionClass, deviceScope: 'jessica-vacuum', decision: 'allow' })) };
-  const writePolicy = value => writeFileSync(join(dir, 'policy.v1.json'), JSON.stringify(value));
+  const policy = f.policy;
+  const subjects = policy.rules.filter(rule => rule.actionClass === 'read').map(rule => rule.subject);
+  const roster = { accountId, trustedRequesterIds: subjects, recipients: subjects.map((id, i) => ({
+    id, type: 'person', channel: 'whatsapp', to: id === subject ? target : '+1202555020' + i })) };
+  const writePolicy = value => writeFileSync(join(dir, 'policy.v2.json'), JSON.stringify(value));
   writePolicy(policy);
   writeFileSync(join(dir, 'recipients.json'), JSON.stringify(roster));
   const open = options => createPluginStateKeyedStore('benson-jessica-tool', {
     ...options, env: { ...process.env, OPENCLAW_STATE_DIR: dir } });
   const lookup = key => open(JESSICA_STATE_OPTIONS).lookup(key);
   const logger = { info() {}, warn() {}, error() {}, debug() {} };
-  const cfg = { plugins: { enabled: true, allow: ['whatsapp'], load: { paths: [provider] },
-    entries: { whatsapp: { enabled: true, config: { dir } } } }, channels: { whatsapp: { enabled: true } } };
-  const api = { config: cfg, registrationMode: 'full', logger,
+  const id = shippedEntry.id, expiresAt = Date.now() + 1_800_000;
+  const pluginConfig = { completionAuthority: { subject, sourceRef: 'offline-ha',
+    notify: { authorityRef: 'offline-notify', authorityRevision: '1', expiresAt },
+    ...(allowRelease ? { reconcile: { authorityRef: 'offline-release', authorityRevision: '1', expiresAt } } : {}) } };
+  configure?.(pluginConfig);
+  const pluginRoot = resolve('output/typescript/integrations/openclaw/plugins/benson-jessica-tool');
+  const cfg = { plugins: { enabled: true, allow: ['whatsapp', id], load: { paths: [provider, pluginRoot] },
+    entries: { whatsapp: { enabled: true, config: { dir } }, [id]: { enabled: true, config: pluginConfig } } }, channels: { whatsapp: { enabled: true } } };
+  let publishedConfig = cfg;
+  function publish(change) { const next = structuredClone(publishedConfig); change(next.plugins.entries[id], next.plugins); publishedConfig = next; }
+  const api = { config: cfg, get pluginConfig() { return publishedConfig.plugins.entries[id]?.config; }, registrationMode: 'full', logger,
     lifecycle: { signal: lifetime.signal, onDispose(fn) { lifetime.signal.addEventListener('abort', fn, { once: true }); } },
     resolvePath(path) {
       if (path.endsWith('manifest.json')) return resolve('integrations/openclaw/patches/tool-execution-receipts/manifest.json');
       if (path.endsWith('registry.v1.json')) return resolve('agents/jessica-vacuum/config/registry.v1.json');
-      assert(['recipients.json', 'policy.v1.json'].includes(basename(path))); return join(dir, basename(path));
+      assert(['recipients.json', 'policy.v2.json'].includes(basename(path))); return join(dir, basename(path));
     },
-    runtime: { state: { openKeyedStore: open }, channel: { runtimeContexts: {
+    runtime: { config: { current(options) { return options?.clone ? structuredClone(publishedConfig) : publishedConfig; } }, state: { openKeyedStore: open }, channel: { runtimeContexts: {
       get() { return binding; }, register({ context }) { assert.equal(binding, undefined); binding = context; return { dispose() { binding = undefined; } }; } } } },
     on(name, fn) { hooks.set(name, [...(hooks.get(name) ?? []), fn]); },
     registerTool(factory, { name }) { tools.set(name, factory); },
@@ -93,30 +102,23 @@ async function setup(t, { allowRelease = true } = {}) {
     send(raw, cb) {
       const command = JSON.parse(raw); cb();
       if (command.type === 'auth') queueMicrotask(() => this.frame({ type: 'auth_ok' }));
-      else { assert.equal(command.type, 'subscribe_events'); assert.equal(command.event_type, ['state_changed', 'dreame_vacuum_task_status', 'call_service'][command.id - 18]);
+      else { assert.equal(command.type, 'subscribe_events'); assert.equal(command.event_type, ['state_changed', 'dreame_vacuum_task_status', 'call_service'][command.id - 1]);
         queueMicrotask(() => this.frame({ type: 'result', id: command.id, success: true, result: null })); }
     }
     frame(value) { this.emit('message', Buffer.from(JSON.stringify(value)), false); }
     terminate() { this.emit('close'); }
   }
-  const releaseSignal = new AbortController();
-  const host = { endpoint: 'ws://127.0.0.1:8123/api/websocket', revoked: lifetime.signal,
-    subscriptionId: 18, handshakeTimeoutMs: 10_000, now: () => Date.now(), grant: { sourceType: 'ha', sourceRef: 'offline-ha', domain: 'jessica-vacuum',
-      subject, authorityRef: 'offline-notify', authorityRevision: '1', scopes: ['notify'], status: 'active', cancelled: false,
-      replayState: 'fresh', commitment: 'uncommitted', expiresAt: Date.now() + 1_800_000 },
-    loadSocket: async () => Socket, readCredential: async () => 'synthetic-only' };
-  if (allowRelease) host.reconciliation = { grant: { ...host.grant, authorityRef: 'offline-release', scopes: ['reconcile'] }, revoked: releaseSignal.signal };
   routing.register(api);
   function frame(id, event_type, data, at = iso(), context) {
     socket.frame({ type: 'event', id, event: { event_type, time_fired: at, data, ...(context ? { context } : {}) } });
   }
-  function stateFrame(state) { frame(18, 'state_changed', { entity_id: state.entity_id, new_state: state }); }
+  function stateFrame(state) { frame(1, 'state_changed', { entity_id: state.entity_id, new_state: state }); }
   function taskFrame(status, completed, segment, extra) {
-    frame(19, 'dreame_vacuum_task_status', { entity_id: alias, did: 'offline-device', status, completed,
+    frame(2, 'dreame_vacuum_task_status', { entity_id: alias, did: 'offline-device', status, completed,
       active_segments: [segment], mop_pad: true, cleaning_mode: 'SWEEPING', ...extra });
   }
   function serviceFrame(service, data) {
-    frame(20, 'call_service', { domain: 'dreame_vacuum', service, service_data: data }, iso(), { user_id: 'offline-user', parent_id: null });
+    frame(3, 'call_service', { domain: 'dreame_vacuum', service, service_data: data }, iso(), { user_id: 'offline-user', parent_id: null });
   }
   const historyRows = new Map();
   function writeRow(timestamp, extra = {}) {
@@ -139,12 +141,14 @@ async function setup(t, { allowRelease = true } = {}) {
       washing: !controls.ready, washing_paused: false, drying: false, returning_to_wash: false, returning_to_wash_paused: false,
       returning_paused: false, scheduled_clean: false } };
   }
-  const completion = { host, observe(value) { nextResult?.resolve(value); }, transport: { async get(path, authority) {
+  const calls = { sockets: 0, credentials: 0 };
+  const completionIO = { async loadSocket() { calls.sockets++; return Socket; }, async readCredential() { calls.credentials++; return 'synthetic-only'; },
+    observe(value) { nextResult?.resolve(value); }, transport: { async get(path, authority) {
     authority.assertCurrent();
     if (path.endsWith('/' + historyEntity)) return historyState();
     if (path.endsWith('/sensor.jesica_charging_status')) return { entity_id: 'sensor.jesica_charging_status', state: 'charging_completed', last_updated: iso() };
     assert.equal(path, '/api/states/' + entity);
-    if (controls.ready === 'revoke-during-read') releaseSignal.abort();
+    if (controls.ready === 'revoke-during-read') publish(entry => { delete entry.config.completionAuthority.reconcile; });
     if (controls.duringRead) { const interrupt = controls.duringRead; delete controls.duringRead; interrupt(); }
     t.mock.timers.tick(10);
     return idleState(controls.ready === 'stale' ? terminalAt : iso());
@@ -165,12 +169,12 @@ async function setup(t, { allowRelease = true } = {}) {
       device.status = { observedAt: iso(), sourceUpdatedAt: iso(), state: 'cleaning', activeSegments: [segment], currentSegment: null };
       device.taskStatus = { state: 'room_cleaning', observedAt: iso(), sourceUpdatedAt: iso() }; return { accepted: true };
     } });
-  const plugin = createJessicaToolEntry({ completion, deviceFor });
+  const plugin = useShippedEntry ? shippedEntry : createJessicaToolEntry({ completionIO, deviceFor });
   plugin.register(api);
   const ctx = { config: {}, stateDir: dir, logger, serviceHealth: {
-    reportFailure(error) { nextResult?.reject(error); }, clearFailure() {} } };
-  await service.start(ctx);
+    reportFailure(error) { serviceFailures.push(error.message); nextResult?.reject(error); }, clearFailure() {} } };
   t.after(() => { service?.stop(ctx); lifetime.abort(); });
+  if (startService) await service.start(ctx);
   async function start(id) {
     const message = { Provider: 'whatsapp', Surface: 'whatsapp', AccountId: accountId, SenderId: target,
       From: target, To: 'offline-bot', MessageSid: id, SessionKey: sessionKey, RawBody: request };
@@ -231,13 +235,65 @@ async function setup(t, { allowRelease = true } = {}) {
     if (!controls.dockFirst) { terminalAt = iso(); stateFrame(idleState(terminalAt)); }
     return nextResult.promise;
   }
-  return { start, terminal, event, sessions, taskFrame, serviceFrame, get messages() { return messages(); }, lookup, controls,
+  return { start, terminal, event, sessions, taskFrame, serviceFrame, get messages() { return messages(); }, lookup, controls, publish, calls, serviceFailures,
+    service, startMonitoring() { return service.start(ctx); },
     async restart() { service.stop(ctx); service = undefined; plugin.register(api); await service.start(ctx); },
     loseAck() { writeFileSync(join(dir, 'lose-ack'), ''); },
     addOutboundHook() { registered.typedHooks.push({ hookName: 'message_sending', pluginId: 'synthetic', handler() {} }); },
-     select(value) { selected = value; },
-    revokeNotify() { writePolicy({ ...policy, rules: policy.rules.slice(0, 2) }); } };
+    select(value) { selected = value; },
+    revokeNotify() { writePolicy({ ...policy, rules: policy.rules.filter(rule => rule.actionClass !== 'notify') }); } };
 }
+
+test('the shipped entry registers the completion service for an authorized configuration', async t => {
+  const f = await setup(t, { useShippedEntry: true, startService: false });
+  assert.equal(f.service.id, 'benson-ha-event-ingress');
+});
+
+test('the shipped entry leaves completion inactive without an explicit grant', async t => {
+  const f = await setup(t, { useShippedEntry: true, startService: false, configure: cfg => { delete cfg.completionAuthority; } });
+  assert.equal(f.service, undefined);
+});
+
+test('the shipped entry rejects a subject with only read and control permissions', async t => {
+  await assert.rejects(setup(t, { useShippedEntry: true, startService: false,
+    configure: cfg => { cfg.completionAuthority.subject = 'ilana'; } }), /Requester is not approved/);
+});
+
+test('the shipped entry requires distinct notification and reconciliation grants', async t => {
+  await assert.rejects(setup(t, { useShippedEntry: true, startService: false,
+    configure: ({ completionAuthority: auth }) => { auth.reconcile.authorityRef = auth.notify.authorityRef; } }), /ha_reconciliation_grant_invalid/);
+});
+
+test('the shipped schema rejects incomplete grant terms', () => {
+  const schema = shippedEntry.configSchema;
+  assert.equal(schema.safeParse({}).success, true);
+  assert.equal(schema.safeParse({ completionAuthority: { subject, sourceRef: 'offline-ha',
+    notify: { authorityRef: 'offline-notify', expiresAt: Date.now() + 60_000 } } }).success, false);
+});
+
+test('an expired notification grant fails before loading a socket or reading a credential', async t => {
+  const f = await setup(t, { startService: false, configure: cfg => { cfg.completionAuthority.notify.expiresAt = Date.now() - 1; } });
+  await assert.rejects(f.startMonitoring(), /ha_event_service_start_failed/);
+  assert.deepEqual(f.calls, { sockets: 0, credentials: 0 });
+});
+
+test('withdrawn notification policy blocks source startup before socket and credential access', async t => {
+  const f = await setup(t, { startService: false });
+  f.revokeNotify();
+  await assert.rejects(f.startMonitoring(), /ha_event_service_start_failed/);
+  assert.deepEqual(f.calls, { sockets: 0, credentials: 0 });
+});
+
+test('a service frame during grant replacement retires its source before later frames', async t => {
+  const f = await setup(t), { correlation: { owner } } = await f.start('service-authority');
+  f.publish(entry => { entry.config.completionAuthority.notify.authorityRevision = '2'; });
+  f.serviceFrame('vacuum_clean_segment', { entity_id: entity, segments: 10 });
+  f.publish(entry => { entry.config.completionAuthority.notify.authorityRevision = '1'; });
+  assert.deepEqual(f.serviceFailures, ['ha_event_gap_reconciliation_required']);
+  assert.equal(f.calls.sockets, 1);
+  assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner, owner);
+  assert.deepEqual(f.messages.map(m => m.text), [startText]);
+});
 
 test('two consecutive private room requests, verified start, authorized completion, archive and guarded release', { timeout: 20_000 }, async t => {
   const f = await setup(t), archives = [];
@@ -328,6 +384,23 @@ for (const allowRelease of [false, true]) {
     assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner, owner); assert.equal(f.messages.length, 2);
   });
 }
+
+test('a replacement notification revision cannot complete an existing operation', async t => {
+  const f = await setup(t), { correlation: { owner } } = await f.start('revised-authority');
+  f.terminal(); f.publish(entry => { entry.config.completionAuthority.notify.authorityRevision = '2'; });
+  await assert.rejects(f.event(), /reconciliation_required/);
+  assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner, owner);
+  assert.deepEqual(f.messages.map(m => m.text), [startText]);
+});
+
+test('an expired reconciliation grant preserves the delivered archive and ownership', async t => {
+  const f = await setup(t, { configure: cfg => { cfg.completionAuthority.reconcile.expiresAt = Date.now() + 60_000; } });
+  const { correlation: { owner } } = await f.start('expired-release');
+  f.terminal(); await assert.rejects(f.event(), /reconciliation_required/);
+  assert.equal((await f.lookup('operation:' + owner.operationId)).version, '6');
+  assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner, owner);
+  assert.deepEqual(f.messages.map(m => m.text), [startText, endText]);
+});
 
 for (const fault of ['two-new-rows', 'changed-room', 'interruption', 'metric-mismatch', 'rewritten-history', 'duration-exceeds-window', 'late-history-start', 'republished-impossible-duration', 'reset-progress', 'room-map-change', 'same-room-replacement', 'restart-before-terminal']) {
   test('composite retains custody on ' + fault, { timeout: 20_000 }, async t => {
