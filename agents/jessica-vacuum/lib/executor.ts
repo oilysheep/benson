@@ -9,7 +9,7 @@ import { validateResult, type Result, type Observation } from './results.js';
 import { parseExecuteRequest, EXECUTE_OPERATIONS, type ExecuteRequest } from './schemas.js';
 import { createOperationState, OperationOriginSchema, operationInputId, type OperationOrigin, type Active, type StateRecords, type OperationState } from './operation-state.js';
 import type { AtomicKeyedState, JessicaDevice, InvocationAuthority, DeviceStep } from './ports.js';
-import { observation, preconditions, requireHomeBefore, stepsFor, baselineMatches, verifyStep, type Verdict } from './verification.js';
+import { CLEAN_START_WINDOW_MS, observation, preconditions, requireHomeBefore, stepsFor, baselineMatches, verifyStep, type Verdict } from './verification.js';
 import { plain, decode } from '../../../integrations/openclaw/benson-routing/core/value.js';
 
 type Operation = ExecuteRequest['operation'];
@@ -26,7 +26,7 @@ interface Dependencies {
   pollCounts?: Partial<Record<Operation | 'setting', number>>;
   hooks?: Partial<Record<'afterIntent' | 'afterDispatchMarker' | 'afterPost' | 'afterAcceptedState', (value: Active) => void>>;
 }
-const TIMEOUT: Record<Operation, number> = { clean: 240_000, pause: 30_000, resume: 240_000, stop: 15_000, dock: 240_000 };
+const TIMEOUT: Record<Operation, number> = { clean: CLEAN_START_WINDOW_MS, pause: 30_000, resume: 240_000, stop: 15_000, dock: 240_000 };
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 function ordered(value: unknown): unknown {
   if (Array.isArray(value)) return value.map((item: unknown) => ordered(item));

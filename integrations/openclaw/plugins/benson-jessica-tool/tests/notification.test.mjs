@@ -17,6 +17,8 @@ const { default: routing } = await import('../../../../../output/typescript/inte
 const { default: shippedEntry, createJessicaToolEntry } = await import('../../../../../output/typescript/integrations/openclaw/plugins/benson-jessica-tool/src/index.js');
 const { fixture } = await import('../../../../../output/typescript/integrations/openclaw/plugins/benson-jessica-tool/tests/fixtures/domain-state.js');
 const { JESSICA_STATE_OPTIONS } = await import('../../../../../output/typescript/agents/jessica-vacuum/lib/operation-state.js');
+const { createJessicaCompositeSource, COMPLETION_HISTORY_ENTITY } = await import('../../../../../output/typescript/agents/jessica-vacuum/lib/ha-read.js');
+const { loadRegistry } = await import('../../../../../output/typescript/agents/jessica-vacuum/lib/registry.js');
 
 // A text-only provider at the public channel boundary. The pinned SDK owns
 // rendering, durable intents, hook dispatch, receipts and the outbound queue.
@@ -122,7 +124,8 @@ async function setup(t, { allowRelease = true, configure, startService = true, u
   }
   const historyRows = new Map();
   function writeRow(timestamp, extra = {}) {
-    historyRows.set(timestamp, { timestamp, cleaned_area: '1 m²', cleaning_time: '3 min', status: 'Room cleaning', completed: true, ...extra });
+    const row = { timestamp, cleaned_area: '1 m²', cleaning_time: '3 min', status: 'Room cleaning', completed: true, ...extra };
+    historyRows.set(timestamp, Object.fromEntries(Object.entries(row).filter(([, value]) => value !== undefined)));
   }
   writeRow(Math.floor(Date.now() / 1000) - 3600);
   let published = iso();
@@ -160,8 +163,10 @@ async function setup(t, { allowRelease = true, configure, startService = true, u
       const held = await lookup('device:jessica-vacuum');
       t.mock.timers.tick(10);
       sessions.push({ correlation: held.correlation, segment, dispatchedAt: iso() });
-      serviceFrame('vacuum_clean_segment', { entity_id: entity, segments: segment });
-      taskFrame('SEGMENT_CLEANING', false, segment);
+      if (!controls.omitTaskEvents) {
+        serviceFrame('vacuum_clean_segment', { entity_id: entity, segments: segment });
+        taskFrame('SEGMENT_CLEANING', false, segment);
+      }
       // HA reported a pause with the previous idle sample while entering room cleaning.
       stateFrame({ entity_id: entity, state: 'cleaning', last_updated: iso(), attributes: { has_error: false, selected_map_id: 1,
         active_segments: [segment], paused: true, cleaning_paused: 0, started: true, running: false, cleaned_area: 0, cleaning_time: 0,
@@ -201,12 +206,6 @@ async function setup(t, { allowRelease = true, configure, startService = true, u
   function terminal() {
     const progress = extra => stateFrame({ entity_id: entity, state: 'cleaning', last_updated: iso(), attributes: { has_error: false, selected_map_id: 1,
       active_segments: [selected.segment], cleaned_area: 1, cleaning_time: 1, task_status_device_observation: { value: 3, source_read_at: iso() }, ...extra } });
-    if (controls.regressRoomSample) {
-      progress({ cleaned_area: 0, cleaning_time: 0 });
-      t.mock.timers.tick(1);
-      progress({ paused: true, cleaning_paused: 0, cleaned_area: 0, cleaning_time: 0,
-        task_status_device_observation: { value: 0, source_read_at: new Date(Date.parse(selected.dispatchedAt) - 1000).toISOString() } });
-    }
     t.mock.timers.tick(60_000);
     progress(controls.progressFields);
     if (controls.resetProgress) { t.mock.timers.tick(1); progress({ cleaned_area: 0, cleaning_time: 0 }); t.mock.timers.tick(1); progress(); }
@@ -214,6 +213,7 @@ async function setup(t, { allowRelease = true, configure, startService = true, u
       const rooms = device.map.rooms.map(room => room.id === selected.segment ? { ...room, name: 'Changed room' } : room);
       progress({ selected_map: device.map.mapName, rooms: { [device.map.mapName]: rooms }, shortcuts: {} });
     }
+    if (controls.returningFields) { t.mock.timers.tick(1); progress({ returning: true, ...controls.returningFields }); }
     t.mock.timers.tick(120_000);
     terminalAt = iso();
     device.status = { observedAt: terminalAt, sourceUpdatedAt: terminalAt, state: 'docked', activeSegments: [], currentSegment: null };
@@ -223,7 +223,7 @@ async function setup(t, { allowRelease = true, configure, startService = true, u
     nextResult = Promise.withResolvers();
     if (controls.dockFirst) { terminalAt = iso(); stateFrame(idleState(terminalAt)); }
     if (!selected.published && controls.proof) {
-      taskFrame('CHARGING', true, selected.segment, { cleaned_area: 1, cleaning_time: 3, ...controls.terminalFields });
+      if (!controls.omitTaskEvents) taskFrame('CHARGING', true, selected.segment, { cleaned_area: 1, cleaning_time: 3, ...controls.terminalFields });
       const key = Math.floor(Date.parse(selected.dispatchedAt) / 1000) + (controls.historyOffset ?? 0);
       if (controls.extraRow) writeRow(key + 60);
       if (controls.rewriteRow) {
@@ -232,13 +232,10 @@ async function setup(t, { allowRelease = true, configure, startService = true, u
       }
       writeRow(key, controls.rowFields); published = iso(); selected.published = true;
       stateFrame(historyState());
-      if (controls.republish) {
-        t.mock.timers.tick(180_000);
-        taskFrame('CHARGING', true, selected.segment, { cleaned_area: 1, ...controls.terminalFields });
-        published = iso(); stateFrame(historyState());
-      }
+    } else if (selected.published && controls.republish) {
+      published = iso(); stateFrame(historyState());
     }
-    if (!controls.dockFirst) { terminalAt = iso(); stateFrame(idleState(terminalAt)); }
+    if (!controls.dockFirst && !controls.omitDock) { terminalAt = iso(); stateFrame(idleState(terminalAt)); }
     return nextResult.promise;
   }
   return { start, terminal, event, sessions, taskFrame, serviceFrame, get messages() { return messages(); }, lookup, controls, publish, calls, serviceFailures,
@@ -321,7 +318,7 @@ test('two consecutive private room requests, verified start, authorized completi
     assert.equal(archive.version, '6'); assert.deepEqual(archive.result, original.result);
     assert.deepEqual(archive.correlation, run.correlation); assert.deepEqual(await f.lookup('request:' + owner.requestKey), history);
     const grant = archive.ownedCompletion.notification;
-    assert.equal(grant.proof.version, '2'); assert.equal(grant.proof.identity.kind, 'inferred-composite');
+    assert.equal(grant.proof.version, '3'); assert.equal(grant.proof.identity.kind, 'inferred-room-history');
     assert.equal(grant.authority.subject, subject); assert.equal(grant.proof.ownerGeneration, n);
     assert.equal(grant.notification.content, endText); assert.equal(archive.nativeDelivery.identity, grant.notification.identity);
     assert.equal(archive.nativeDelivery.messageId, f.messages.at(-1).messageId);
@@ -408,27 +405,85 @@ test('an expired reconciliation grant preserves the delivered archive and owners
   assert.deepEqual(f.messages.map(m => m.text), [startText, endText]);
 });
 
-for (const fault of ['two-new-rows', 'changed-room', 'interruption', 'current-room-pause', 'regressed-room-sample', 'metric-mismatch', 'rewritten-history', 'duration-exceeds-window', 'late-history-start', 'republished-impossible-duration', 'reset-progress', 'room-map-change', 'same-room-replacement', 'restart-before-terminal']) {
+test('a verified room start and a unique history record notify before dock readiness without progress or task events', async t => {
+  const f = await setup(t);
+  f.controls.omitTaskEvents = true;
+  const run = await f.start('ordinary-room');
+  t.mock.timers.tick(180_000);
+  f.controls.omitDock = true;
+  f.controls.ready = false;
+  f.controls.rowFields = { cleaned_area: undefined, cleaning_time: undefined };
+  const result = await f.event();
+  assert.equal(result.facts.data.completion, 'inferred');
+  assert.equal(result.facts.data.release, 'awaiting_readiness');
+  const archive = await f.lookup('operation:' + run.correlation.owner.operationId);
+  assert.deepEqual(archive.ownedCompletion.notification.proof.start.segments, [run.segment]);
+  assert.equal(archive.ownedCompletion.notification.proof.identity.historySegment, null);
+  assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner, run.correlation.owner);
+  assert.deepEqual(f.messages.map(message => message.text), [startText, endText]);
+  f.controls.ready = true; f.controls.omitDock = false;
+  assert.equal((await f.event()).facts.data.release, 'released');
+  assert.equal(f.messages.length, 2);
+});
+
+test('counter resets, return transitions and cleared terminal scope allow the matching history', async t => {
+  const f = await setup(t), run = await f.start('room-hist');
+  f.controls.resetProgress = true;
+  f.controls.returningFields = { cleaned_area: 0, cleaning_time: 0 };
+  f.terminal();
+  f.taskFrame('BACK_HOME', false, run.segment);
+  f.controls.terminalFields = { active_segments: [], cleaned_area: 0, cleaning_time: 0 };
+  f.controls.rowFields = { active_segments: [run.segment], cleaned_area: '4 m²', cleaning_time: '2 min' };
+  const result = await f.event();
+  assert.equal(result.facts.data.completion, 'inferred');
+  assert.equal(result.facts.data.release, 'released');
+});
+
+test('a subscription gap permanently retires the original completion source', async () => {
+  const registry = loadRegistry(JSON.parse(readFileSync('agents/jessica-vacuum/config/registry.v1.json', 'utf8')));
+  const at = '2026-01-01T00:00:00Z', now = Date.parse(at);
+  const history = { entity_id: COMPLETION_HISTORY_ENTITY, state: at, last_updated: at,
+    attributes: { '01-01 00:00': { timestamp: now / 1000 } } };
+  const source = createJessicaCompositeSource(registry, subject, () => now, async () => history);
+  const original = new AbortController();
+  await source.onSubscribed(original.signal, () => original.signal.throwIfAborted());
+  original.abort();
+  await assert.rejects(source.onSubscribed(new AbortController().signal, () => {}), /source_already_bound/);
+});
+
+for (const fault of ['two-new-rows', 'changed-room', 'running-other-room-without-task-sample', 'history-room', 'interruption', 'current-room-pause', 'foreign-return',
+  'rewritten-history', 'duration-exceeds-window', 'late-history-start', 'republished-impossible-duration', 'room-map-change',
+  'malformed-reported-duration', 'same-room-replacement', 'restart-before-terminal']) {
   test('composite retains custody on ' + fault, { timeout: 20_000 }, async t => {
     const f = await setup(t), run = await f.start('contradiction');
     if (fault === 'same-room-replacement') f.serviceFrame('vacuum_clean_segment', { entity_id: entity, segments: run.segment });
     if (fault === 'restart-before-terminal') await f.restart();
     if (fault === 'rewritten-history') f.controls.rewriteRow = true;
-    if (fault === 'reset-progress') f.controls.resetProgress = true;
     if (fault === 'current-room-pause') f.controls.progressFields = { paused: true, cleaning_paused: 0 };
-    if (fault === 'regressed-room-sample') f.controls.regressRoomSample = true;
     if (fault === 'room-map-change') f.controls.remapRoom = true;
     if (fault === 'republished-impossible-duration') {
-      f.controls.republish = true; f.controls.terminalFields = { cleaning_time: 5 }; f.controls.rowFields = { cleaning_time: '5 min' };
+      f.controls.omitDock = true;
+      f.controls.republish = true;
+      f.controls.rowFields = { cleaning_time: '5 min' };
     }
     if (fault === 'two-new-rows') f.controls.extraRow = true;
     if (fault === 'changed-room') f.controls.terminalFields = { active_segments: [12] };
+    if (fault === 'running-other-room-without-task-sample') {
+      f.controls.progressFields = { active_segments: [12], running: true, task_status_device_observation: undefined };
+    }
+    if (fault === 'history-room') f.controls.rowFields = { active_segments: [12] };
     if (fault === 'interruption') f.controls.rowFields = { interrupt_reason: 'Cancelled' };
-    if (fault === 'late-history-start') { f.controls.historyOffset = 58; f.controls.terminalFields = { cleaning_time: 4 }; f.controls.rowFields = { cleaning_time: '4 min' }; }
-    if (fault === 'duration-exceeds-window') { f.controls.terminalFields = { cleaning_time: 40 }; f.controls.rowFields = { cleaning_time: '40 min' }; }
-    if (fault === 'metric-mismatch') f.controls.rowFields = { cleaned_area: '4 m²' };
-    f.terminal(); const outcome = await f.event();
+    if (fault === 'late-history-start') { f.controls.historyOffset = 241; t.mock.timers.tick(300_000); }
+    if (fault === 'duration-exceeds-window') f.controls.rowFields = { cleaning_time: '40 min' };
+    if (fault === 'malformed-reported-duration') f.controls.rowFields = { cleaning_time: '-40 min' };
+    f.terminal();
+    if (fault === 'foreign-return') f.taskFrame('BACK_HOME', false, 12);
+    const outcome = await f.event();
     assert.equal(outcome.outcome.disposition, 'unresolved');
+    if (fault === 'republished-impossible-duration') {
+      t.mock.timers.tick(180_000);
+      assert.equal((await f.event()).outcome.disposition, 'unresolved');
+    }
     assert.equal(outcome.facts.verified, false); assert.equal(f.messages.length, 1);
     assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner, run.correlation.owner);
     assert.equal((await f.lookup('operation:' + run.correlation.owner.operationId)).version, '3');

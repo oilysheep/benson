@@ -2,7 +2,7 @@ import Type, { type Static } from 'typebox';
 import { isDeepStrictEqual } from 'node:util';
 import { createHash } from 'node:crypto';
 import { DomainNotificationSchema } from '../../../integrations/openclaw/benson-routing/core/contracts.js';
-import { JessicaCompletionProofSchema, completionIdentityValid, JessicaCompletionReadinessSchema, type JessicaCompletionReadiness, completionReadinessCurrent } from './ha-read.js';
+import { JessicaCompletionProofSchema, completionIdentityValid, historyStartMatches, JessicaCompletionReadinessSchema, type JessicaCompletionReadiness, completionReadinessCurrent } from './ha-read.js';
 import { assertInvocationCurrent, type InvocationAuthority } from '../../../integrations/openclaw/benson-routing/core/invocation.js';
 import { assertion } from '../../../integrations/openclaw/benson-routing/core/value.js';
 import { object, nullable, decode } from '../../../integrations/openclaw/benson-routing/core/value.js';
@@ -209,6 +209,7 @@ function operationIndex(id: string, raw: unknown) {
     device({ version: '8', active: null, resource: { generation: correlation.owner.generation, owner: correlation.owner,
       inFlight: null, uncertain: false }, ...archive });
     if (!isDeepStrictEqual(archive.correlation, correlation) || sent.identity !== notification.identity ||
+      (proof.version === '3' && !historyStartMatches(proof, 'observation' in index.result.data ? index.result.data.observation : null)) ||
       (preparation.contract !== 'openclaw.2026.10.10.public-durable-trial-v1' && preparation.contract !== DURABLE_COMPLETION_CONTRACT) || authority.subject !== correlation.owner.requesterId ||
       proof.level !== 'authenticated' || !proof.terminal.successful || proof.terminal.interrupted ||
       proof.mapFingerprint !== correlation.plan.mapFingerprint || proof.mapGeneration !== correlation.plan.mapGeneration ||
@@ -343,8 +344,9 @@ export function createOperationState(store: AtomicKeyedState<StateRecords>, { ve
     if (!candidate || candidate.claimed || !isDeepStrictEqual(candidate.correlation, binding) ||
         !isDeepStrictEqual(history, { version: '1', requestHash: binding.requestHash, planHash: binding.planHash, result: candidate.start }))
       throw new Error('Jessica completion start history changed');
-    if (grant.preparation.contract !== DURABLE_COMPLETION_CONTRACT || grant.proof.version !== '2' ||
-        !completionIdentityValid(grant.proof, binding.createdAt) ||
+    const start = candidate.start.data;
+    if (grant.preparation.contract !== DURABLE_COMPLETION_CONTRACT || grant.proof.version !== '3' ||
+        !completionIdentityValid(grant.proof, binding.createdAt) || !historyStartMatches(grant.proof, start && 'observation' in start ? start.observation : null) ||
         grant.authority.subject !== binding.owner.requesterId) throw new Error('Jessica notification authority invalid');
     const next = device({ ...held, version: '8', completion: claim, notification: grant });
     return await store.compareAndSetAuthorized(DEVICE_KEY, before, next, guard) === 'applied';
@@ -371,7 +373,7 @@ export function createOperationState(store: AtomicKeyedState<StateRecords>, { ve
     const raw = await store.lookup(`operation:${binding.owner.operationId}`);
     const index = operationIndex(binding.owner.operationId, raw);
     const status = (delivery: 'confirmed' | 'unknown', release: 'released' | 'awaiting_readiness' | 'awaiting_authority' | 'awaiting_receipt' | 'conflict') =>
-      ({ binding, delivery, release, inferred: held.notification.proof.version === '2' });
+      ({ binding, delivery, release, inferred: held.notification.proof.version !== '1' });
     if (index.version !== '6') {
       if (index.version !== '3' || !isDeepStrictEqual(index.correlation, binding)) throw new Error('Jessica completion archive preimage changed');
       return status('unknown', 'awaiting_receipt');

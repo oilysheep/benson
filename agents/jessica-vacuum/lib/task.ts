@@ -15,7 +15,7 @@ import { readDomainFactsData, withDomainPending } from '../../../integrations/op
 import { createNoRunDomainResult, NATIVE_READ_OUTCOME_VERSION, RESPONSE_CONTRACT_VERSION } from '../../../integrations/openclaw/benson-routing/core/envelope.js';
 import { controlReadResponse, controlActionResponse, controlNotificationResponse } from '../../../integrations/openclaw/benson-routing/core/response-control.js';
 import { renderJessicaStatusText, renderJessicaStartText, renderJessicaCompletionText } from './presentation.js';
-import { validateResult, type Result } from './results.js';
+import { validateResult, type Observation, type Result } from './results.js';
 import { IdentitySchema, parseExecuteRequest } from './schemas.js';
 import type { InvocationAuthority } from './ports.js';
 import { loadPolicy, authorize } from './policy.js';
@@ -180,7 +180,7 @@ export function createJessicaWarningEventEntry(deps: {
  * Original input, native source and independent physical proof remain separate
  * capabilities. Serialized fields and the last requester confer no authority. */
 export interface JessicaCompletionSource {
-  readEvidence(input: SourceInput, operation: OperationCorrelation, verifiedStartAt: string | null | undefined): Promise<null | {
+  readEvidence(input: SourceInput, operation: OperationCorrelation, observed: Observation | null | undefined): Promise<null | {
     proof: unknown; assertCurrent(proof: unknown): unknown;
   }>;
   readReadiness: Parameters<OperationState['releaseDelivered']>[2];
@@ -265,11 +265,11 @@ export function createJessicaCompletionEventEntry(deps: JessicaCompletionEntryDe
         if (candidate.claimed) { disposition = 'suppressed'; reason = 'JESSICA_COMPLETION_ALREADY_CLAIMED'; }
         else {
           const start = candidate.start.data;
-          const at = start && 'observation' in start ? start.observation?.observedAt : null;
-          witness = await deps.readEvidence(input, operation, at); current();
-          if (witness && at) verifiedProof = verifyJessicaCompletionProof(witness.proof, event, operation, input.source, at, deps.registry);
+          const observed = start && 'observation' in start ? start.observation : null;
+          witness = await deps.readEvidence(input, operation, observed); current();
+          if (witness && observed) verifiedProof = verifyJessicaCompletionProof(witness.proof, event, operation, input.source, observed, deps.registry);
           current();
-          if (verifiedProof?.version === '2' && !deps.notification) verifiedProof = null;
+          if (verifiedProof?.version === '3' && !deps.notification) verifiedProof = null;
           if (verifiedProof) {
             if (deps.notification) {
               if (verifiedProof.level !== 'authenticated' || operation.version !== '2' ||
@@ -291,14 +291,14 @@ export function createJessicaCompletionEventEntry(deps: JessicaCompletionEntryDe
         identity: completionNotificationIdentity(operation), policyRevision, evidenceRef: admission.source.inputId,
         route: { recipient: operation.owner.requesterId, channel: 'whatsapp', accountId: operation.origin.binding.accountId,
           target: operation.origin.binding.peerId }, content: renderJessicaCompletionText(deps.registry, operation.plan.rooms[0]!,
-          verifiedProof.version === '2' ? 'inferred' : verifiedProof.level),
+          verifiedProof.version === '3' ? 'inferred' : verifiedProof.level),
       }) : null;
       function responseFor(settlement: Awaited<ReturnType<OperationState['releaseDelivered']>>) {
         const restored = settlement?.binding;
         const binding = restored ?? operation;
         const known = !!restored || disposition === 'handled';
         const proofLevel = restored ? 'authenticated' : level;
-        const inferred = settlement ? settlement.inferred : verifiedProof?.version === '2';
+        const inferred = settlement ? settlement.inferred : verifiedProof?.version === '3';
         const reconcile = settlement?.delivery === 'unknown' ? 'JESSICA_DELIVERY_UNKNOWN' :
           settlement?.release === 'conflict' ? 'JESSICA_CUSTODY_CHANGED' : null;
         // The observer can report settlement; its result never issues a second grant.
