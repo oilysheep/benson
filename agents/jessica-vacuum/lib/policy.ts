@@ -15,16 +15,20 @@ export function loadPolicy(input: unknown): Policy {
   return freeze(structuredClone(policy));
 }
 /** The native adapter constructs identity; input/quoted text never grants it. */
-export function authorize(policy: Policy, input: unknown, actionClass: 'read' | 'control') {
+export function authorize(policy: Policy, input: unknown, actionClass: 'read' | 'control' | 'notify') {
   let identity;
   try { identity = decode(IdentitySchema, input, 'identity_invalid'); }
   catch { return deny('IDENTITY_UNTRUSTED', 'identity', 'Trusted per-sender identity is unavailable'); }
   if (identity.channelKind === 'group' && identity.perSenderVerified !== true) {
     deny('IDENTITY_UNTRUSTED', 'identity', 'Trusted per-sender identity is unavailable');
   }
-  if (actionClass !== 'read' && actionClass !== 'control') deny('INVALID_ACTION_CLASS', 'authorization', 'Unknown action class');
-  if (!policy.rules.some(rule => rule.subject === identity.senderId && rule.actionClass === actionClass && rule.decision === 'allow')) {
+  return authorizeSubject(policy, identity.senderId, actionClass);
+}
+/** Permission for an already-bound subject. Request actions still require trusted route identity. */
+export function authorizeSubject(policy: Policy, subject: string, actionClass: 'read' | 'control' | 'notify') {
+  if (actionClass !== 'read' && actionClass !== 'control' && actionClass !== 'notify') deny('INVALID_ACTION_CLASS', 'authorization', 'Unknown action class');
+  if (!policy.rules.some(rule => rule.subject === subject && rule.actionClass === actionClass && rule.decision === 'allow')) {
     deny('NOT_AUTHORIZED', 'authorization', 'Requester is not approved');
   }
-  return { policyVersion: policy.version, subject: identity.senderId, actionClass };
+  return { policyVersion: policy.version, subject, actionClass };
 }

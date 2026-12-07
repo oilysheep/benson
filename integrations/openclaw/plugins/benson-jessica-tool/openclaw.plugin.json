@@ -6,5 +6,32 @@
   "activation": { "onCapabilities": ["tool"], "onAgentHarnesses": ["openclaw"] },
   "contracts": { "tools": ["jessica_task", "jessica_read", "jessica_execute", "jessica_validate_completion"] },
   "toolMetadata": { "jessica_task": { "optional": true } },
-  "configSchema": { "type": "object", "additionalProperties": false, "properties": {} }
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "$defs": {
+      "id": { "type": "string", "minLength": 1, "maxLength": 512, "pattern": "^[^\\u0000-\\u001f\\u007f]+$" },
+      "grant": {
+        "type": "object", "additionalProperties": false,
+        "required": ["authorityRef", "authorityRevision", "expiresAt"],
+        "properties": {
+          "authorityRef": { "$ref": "#/$defs/id" },
+          "authorityRevision": { "$ref": "#/$defs/id" },
+          "expiresAt": { "type": "integer", "minimum": 1, "maximum": 9007199254740991, "description": "Absolute expiry in Unix milliseconds." }
+        }
+      }
+    },
+    "properties": {
+      "completionAuthority": {
+        "type": "object", "additionalProperties": false,
+        "required": ["sourceRef", "subject", "notify"],
+        "properties": {
+          "sourceRef": { "$ref": "#/$defs/id" },
+          "subject": { "$ref": "#/$defs/id" },
+          "notify": { "$ref": "#/$defs/grant" },
+          "reconcile": { "$ref": "#/$defs/grant" }
+        }
+      }
+    }
+  }
 }

@@ -101,7 +101,7 @@ export function runIsolatedFixture(target: 'native-correlation' | 'main-intercep
     ] : [],
     '--ro-bind', `${repo}/agents/jessica-vacuum/config/registry.v1.json`, '/repo/agents/jessica-vacuum/config/registry.v1.json',
     ...installed ? [
-      ...['config/policy.v1.json', 'tests/fixtures/map-stage2-live.json'].flatMap(file => [
+      ...['config/policy.v2.json', 'tests/fixtures/map-stage2-live.json'].flatMap(file => [
         '--ro-bind', join(repo, 'agents/jessica-vacuum', file), `/repo/agents/jessica-vacuum/${file}`,
       ]),
       '--symlink', 'usr/bin', '/bin',

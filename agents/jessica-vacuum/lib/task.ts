@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { assertInvocationCurrent } from '../../../integrations/openclaw/benson-routing/core/invocation.js';
 import Type from 'typebox';
 import { object, decode, fail, freeze, boundedCopy, assertion } from '../../../integrations/openclaw/benson-routing/core/value.js';
@@ -12,14 +13,14 @@ import { reconstructDomainPending, createCurrentRequestContext, type CurrentRequ
 import { validateTaskEnvelope } from '../../../integrations/openclaw/benson-routing/core/task-envelope.js';
 import { readDomainFactsData, withDomainPending } from '../../../integrations/openclaw/benson-routing/core/domain-result.js';
 import { createNoRunDomainResult, NATIVE_READ_OUTCOME_VERSION, RESPONSE_CONTRACT_VERSION } from '../../../integrations/openclaw/benson-routing/core/envelope.js';
-import { controlReadResponse, controlActionResponse } from '../../../integrations/openclaw/benson-routing/core/response-control.js';
-import { renderJessicaStatusText, renderJessicaStartText } from './presentation.js';
-import { validateResult, type Result } from './results.js';
+import { controlReadResponse, controlActionResponse, controlNotificationResponse } from '../../../integrations/openclaw/benson-routing/core/response-control.js';
+import { renderJessicaStatusText, renderJessicaStartText, renderJessicaCompletionText } from './presentation.js';
+import { validateResult, type Observation, type Result } from './results.js';
 import { IdentitySchema, parseExecuteRequest } from './schemas.js';
 import type { InvocationAuthority } from './ports.js';
 import { loadPolicy, authorize } from './policy.js';
 import { assertRosterPolicyAgreement, resolveTrustedIdentity, type FamilyRoutes } from './identity.js';
-import { OperationOriginSchema, operationInputId, type OperationOrigin, type OperationState, type OperationCorrelation } from './operation-state.js';
+import { DURABLE_COMPLETION_CONTRACT, completionNotificationIdentity, type NotificationGrant, OperationOriginSchema, operationInputId, type OperationOrigin, type OperationState, type OperationCorrelation } from './operation-state.js';
 import type { createJessicaExecutor } from './executor.js';
 function sourceOrigin(source: (CurrentRequestEvidence & { readonly cutoff: ConversationCutoff }) | NativeCurrentInputEvidence): OperationOrigin {
   return 'origin' in source ? source.origin : { binding: source.binding, cutoff: source.cutoff };
@@ -178,47 +179,78 @@ export function createJessicaWarningEventEntry(deps: {
 /** Opt-in event consumer, never installed/registered by this source slice.
  * Original input, native source and independent physical proof remain separate
  * capabilities. Serialized fields and the last requester confer no authority. */
-export function createJessicaCompletionEventEntry(deps: {
-  registry: Registry; policyConfig: unknown; roster: FamilyRoutes; state: OperationState;
-  source: (CurrentRequestEvidence & { readonly cutoff: ConversationCutoff }) | NativeCurrentInputEvidence;
-  now(): number; readAuthority: GrantedSourceDependencies['readAuthority'];
-  readEvidence(input: SourceInput, operation: OperationCorrelation): Promise<null | {
+export interface JessicaCompletionSource {
+  readEvidence(input: SourceInput, operation: OperationCorrelation, observed: Observation | null | undefined): Promise<null | {
     proof: unknown; assertCurrent(proof: unknown): unknown;
   }>;
-}) {
+  readReadiness: Parameters<OperationState['releaseDelivered']>[2];
+}
+type JessicaCompletionEntryDeps = {
+  registry: Registry; policyConfig: unknown; roster: FamilyRoutes;
+  now(): number; readAuthority: GrantedSourceDependencies['readAuthority'];
+  readEvidence: JessicaCompletionSource['readEvidence'];
+};
+type JessicaCompletionEntryMode =
+  | { source: (CurrentRequestEvidence & { readonly cutoff: ConversationCutoff }) | NativeCurrentInputEvidence;
+      state: Pick<OperationState, 'completionCandidate' | 'claimCompletion' | 'completionCurrent'>; notification?: never }
+  | { source?: never; state: OperationState; notification: {
+      deliver(state: OperationState, binding: OperationCorrelation, claim: Parameters<OperationState['commitNotification']>[1],
+        grant: NotificationGrant, assertAuthorized: () => void): Promise<boolean>;
+      assertPolicyCurrent(policy: ReturnType<typeof loadPolicy>): void;
+      readReadiness: JessicaCompletionSource['readReadiness'];
+      readReconciliationAuthority?: GrantedSourceDependencies['readAuthority'];
+    } };
+
+/** Original input, native source and independent physical proof are separate capabilities. */
+export function createJessicaCompletionEventEntry(deps: JessicaCompletionEntryDeps & JessicaCompletionEntryMode) {
   const policy = loadPolicy(deps.policyConfig); assertRosterPolicyAgreement(deps.roster, policy);
-  return Object.freeze({ entityIds: Object.freeze([deps.registry.mapBinding.deviceEntity]),
+  if (!deps.source && !deps.notification) fail('jessica_completion_authority_missing');
+  const policyRevision = 'policy-' + createHash('sha256').update(JSON.stringify(policy)).digest('hex');
+  return Object.freeze({ scope: deps.notification ? 'notify' as const : 'read' as const,
+    entityIds: Object.freeze([deps.registry.mapBinding.deviceEntity]),
     prepareRequest: prepareJessicaCompletionEvent,
     async execute(input: SourceInput, assertCurrent: () => void) {
-      if (input.domain !== 'jessica-vacuum' || input.source.type !== 'ha' || input.scope !== 'read') fail('jessica_completion_admission_invalid');
+      if (input.domain !== 'jessica-vacuum' || input.source.type !== 'ha' || input.scope !== (deps.notification ? 'notify' : 'read')) fail('jessica_completion_admission_invalid');
       let expected: NoRunOutcome | undefined;
       let operation: OperationCorrelation | undefined;
       let witness: Awaited<ReturnType<typeof deps.readEvidence>> = null;
       let verifiedProof: ReturnType<typeof verifyJessicaCompletionProof> = null;
-      const originalContext = createCurrentRequestContext(deps.source);
+      const source = deps.source;
+      const originalContext = !deps.notification && source ? createCurrentRequestContext(source) : undefined;
       let originalProjection: CurrentRequestProjection | undefined;
+      const authorizeOwner = (operation: OperationCorrelation) => {
+        const route = operation.origin.binding;
+        const identity = resolveTrustedIdentity({ channel: route.channel, accountId: route.accountId,
+          to: route.peerId, senderId: route.requesterId }, deps.roster);
+        authorize(policy, identity, 'control');
+        if (deps.notification) authorize(policy, identity, 'notify');
+        if (identity.senderId !== operation.owner.requesterId) fail('jessica_completion_recipient_changed');
+      };
       const current = () => {
         assertion(assertCurrent(), 'jessica_completion_source_async');
+        if (deps.notification) assertion(deps.notification.assertPolicyCurrent(policy), 'jessica_notification_policy_async');
         if (operation) {
-          if (!originalProjection) {
-            const captured = originalContext.projectCurrentRequest();
-            if (captured.status !== 'available') fail('jessica_completion_origin_not_current');
-            originalProjection = captured;
+          if (originalContext && source) {
+            if (!originalProjection) {
+              const captured = originalContext.projectCurrentRequest();
+              if (captured.status !== 'available') fail('jessica_completion_origin_not_current');
+              originalProjection = captured;
+            }
+            const projection = originalContext.revalidateProjection(originalProjection);
+            if (projection.status !== 'available' || !isDeepStrictEqual(source.binding, operation.origin.binding) ||
+              !isDeepStrictEqual(sourceOrigin(source), operation.origin) ||
+              projection.context.current.entryId !== operationInputId(operation.origin)) fail('jessica_completion_origin_not_current');
           }
-          const projection = originalContext.revalidateProjection(originalProjection);
-          if (projection.status !== 'available' || !isDeepStrictEqual(deps.source.binding, operation.origin.binding) ||
-            !isDeepStrictEqual(sourceOrigin(deps.source), operation.origin) ||
-            projection.context.current.entryId !== operationInputId(operation.origin)) fail('jessica_completion_origin_not_current');
-          const route = operation.origin.binding;
-          const identity = resolveTrustedIdentity({ channel: route.channel, accountId: route.accountId,
-            to: route.peerId, senderId: route.requesterId }, deps.roster);
-          authorize(policy, identity, 'control');
-          if (identity.senderId !== operation.owner.requesterId) fail('jessica_completion_recipient_changed');
+          authorizeOwner(operation);
         }
         if (verifiedProof && witness) assertion(witness.assertCurrent(verifiedProof), 'jessica_completion_witness_async');
       };
       const project = () => projectJessicaCompletionEvent(JSON.parse(input.request), deps.registry, deps.now());
-      const controller = createSourceAdmissionController({ now: deps.now, readAuthority: deps.readAuthority, assertCurrent: current,
+      const controller = createSourceAdmissionController({ now: deps.now, readAuthority: input => {
+        if (input.scope === 'reconcile' && deps.notification?.readReconciliationAuthority)
+          return deps.notification.readReconciliationAuthority(input);
+        return deps.readAuthority(input);
+      }, assertCurrent: current,
         assertDomainOutcome(outcome) {
           current(); project();
           if (!expected || !isDeepStrictEqual(outcome, boundedCopy(expected))) fail('jessica_completion_outcome_mismatch');
@@ -232,45 +264,100 @@ export function createJessicaCompletionEventEntry(deps: {
         operation = candidate.correlation; current();
         if (candidate.claimed) { disposition = 'suppressed'; reason = 'JESSICA_COMPLETION_ALREADY_CLAIMED'; }
         else {
-          witness = await deps.readEvidence(input, operation); current();
           const start = candidate.start.data;
-          const at = start && 'observation' in start ? start.observation?.observedAt : null;
-          if (witness && at) verifiedProof = verifyJessicaCompletionProof(witness.proof, event, operation, input.source, at, deps.registry);
+          const observed = start && 'observation' in start ? start.observation : null;
+          witness = await deps.readEvidence(input, operation, observed); current();
+          if (witness && observed) verifiedProof = verifyJessicaCompletionProof(witness.proof, event, operation, input.source, observed, deps.registry);
           current();
+          if (verifiedProof?.version === '3' && !deps.notification) verifiedProof = null;
           if (verifiedProof) {
-            const claim = { evidenceRef: admission.source.inputId, observedAt: event.timeFired, sourceRef: admission.source.ref };
-            const claimed = await deps.state.claimCompletion(operation, claim); current();
-            if (claimed === 'duplicate') { disposition = 'suppressed'; reason = 'JESSICA_COMPLETION_ALREADY_CLAIMED'; }
-            else if (claimed === 'claimed' && await deps.state.completionCurrent(operation, claim)) {
-              current(); disposition = 'handled'; level = verifiedProof.level;
+            if (deps.notification) {
+              if (verifiedProof.level !== 'authenticated' || operation.version !== '2' ||
+                  admission.authority.subject !== operation.owner.requesterId) fail('notification_authority_mismatch');
+              disposition = 'handled'; level = verifiedProof.level;
+            } else {
+              const claim = { evidenceRef: admission.source.inputId, observedAt: event.timeFired, sourceRef: admission.source.ref };
+              const claimed = await deps.state.claimCompletion(operation, claim); current();
+              if (claimed === 'duplicate') { disposition = 'suppressed'; reason = 'JESSICA_COMPLETION_ALREADY_CLAIMED'; }
+              else if (claimed === 'claimed' && await deps.state.completionCurrent(operation, claim)) {
+                current(); disposition = 'handled'; level = verifiedProof.level;
+              }
             }
           }
         }
       }
       current();
-      const handled = disposition === 'handled', suppressed = disposition === 'suppressed';
-      const facts = freeze({ status: handled ? 'success' : suppressed ? 'not_applicable' : 'unknown',
-        domain: admission.domain, domainSchemaVersion: '1', operation: 'clean_completion',
-        verified: handled ? true : suppressed ? 'not_applicable' : false,
-        verificationScope: handled ? [level === 'simulated' ? 'simulated_room_cleaning_completion' : 'room_cleaning_completion'] : [],
-        data: { operationId: operation?.owner.operationId ?? null, room: operation?.plan.rooms[0]?.slug ?? null,
-          completion: handled ? 'verified' : 'unknown', proofLevel: level,
-          originalReturnRoute: handled ? operation!.origin.binding : null, physicalCustodyReleased: false },
-        warnings: [], error: null, effects: [], uncertainty: handled || suppressed ? [] : [{ code: reason }], pendingContext: null });
-      expected = freeze({ schemaVersion: 1, kind: 'benson.no-run',
-        admission: { inputId: admission.source.inputId, sourceType: admission.source.type, sourceRef: admission.source.ref,
-          authorityRef: admission.authority.ref, authorityRevision: admission.authority.revision,
-          domain: admission.domain, subject: admission.authority.subject }, disposition,
-        evidence: { ref: admission.source.inputId, observedAt: event.timeFired, freshness: 'fresh', facts },
-        effects: { status: 'none', refs: [] }, reconciliation: { required: false, reason: null }, notification: null,
-        error: handled || suppressed ? null : { code: reason, message: 'Exact room-cleaning completion is not independently proven.', retryable: false } });
-      const response = controlReadResponse(expected, { controller, admission,
-        renderOutcome: () => ({ schemaVersion: 2, message: handled ? level === 'simulated'
-          ? 'Simulation only: the requested room cleaning completed; no device or message was sent.'
-          : 'The requested room cleaning completed.' : 'Jessica completion is unverified; no success notification is authorized.' }) });
-      return createNoRunDomainResult(response, { controller, admission, language: 'en', normalizeFacts: () => facts });
+      const notification = disposition === 'handled' && deps.notification && operation && verifiedProof ? freeze({
+        identity: completionNotificationIdentity(operation), policyRevision, evidenceRef: admission.source.inputId,
+        route: { recipient: operation.owner.requesterId, channel: 'whatsapp', accountId: operation.origin.binding.accountId,
+          target: operation.origin.binding.peerId }, content: renderJessicaCompletionText(deps.registry, operation.plan.rooms[0]!,
+          verifiedProof.version === '3' ? 'inferred' : verifiedProof.level),
+      }) : null;
+      function responseFor(settlement: Awaited<ReturnType<OperationState['releaseDelivered']>>) {
+        const restored = settlement?.binding;
+        const binding = restored ?? operation;
+        const known = !!restored || disposition === 'handled';
+        const proofLevel = restored ? 'authenticated' : level;
+        const inferred = settlement ? settlement.inferred : verifiedProof?.version === '3';
+        const reconcile = settlement?.delivery === 'unknown' ? 'JESSICA_DELIVERY_UNKNOWN' :
+          settlement?.release === 'conflict' ? 'JESSICA_CUSTODY_CHANGED' : null;
+        // The observer can report settlement; its result never issues a second grant.
+        const eligible = settlement ? null : notification;
+        const outcome = restored && (!notification || reconcile) ? 'suppressed' : disposition;
+        const facts = freeze({ status: known ? 'success' : outcome === 'suppressed' ? 'not_applicable' : 'unknown',
+          domain: admission.domain, domainSchemaVersion: '1', operation: 'clean_completion',
+          verified: known ? true : outcome === 'suppressed' ? 'not_applicable' : false,
+          verificationScope: known ? [inferred ? 'inferred_room_cleaning_completion' : proofLevel === 'simulated' ? 'simulated_room_cleaning_completion' : 'room_cleaning_completion'] : [],
+          data: { operationId: binding?.owner.operationId ?? null, room: binding?.plan.rooms[0]?.slug ?? null,
+            completion: known ? (inferred ? 'inferred' : 'verified') : 'unknown', proofLevel,
+            ...(known && inferred ? { successDependentActions: false } : {}), originalReturnRoute: known ? binding!.origin.binding : null,
+            ...(settlement ? { delivery: settlement.delivery, release: settlement.release, physicalCustodyReleased: settlement.release === 'released' } :
+              !deps.notification ? { physicalCustodyReleased: false } : {}) },
+          warnings: [], error: null, effects: [], uncertainty: reconcile ? [{ code: reconcile }] :
+            known || outcome === 'suppressed' ? [] : [{ code: reason }], pendingContext: null });
+        const content = notification?.content ?? (known ? proofLevel === 'simulated'
+          ? 'Simulation only: the requested room cleaning completed; no device or message was sent.' : 'The requested room cleaning completed.'
+          : 'Jessica completion is unverified; no success notification is authorized.');
+        expected = freeze({ schemaVersion: 1, kind: 'benson.no-run',
+          admission: { inputId: admission.source.inputId, sourceType: admission.source.type, sourceRef: admission.source.ref,
+            authorityRef: admission.authority.ref, authorityRevision: admission.authority.revision,
+            domain: admission.domain, subject: admission.authority.subject }, disposition: outcome,
+          evidence: { ref: admission.source.inputId, observedAt: event.timeFired, freshness: 'fresh', facts },
+          effects: settlement ? { status: settlement.delivery === 'unknown' ? 'possible' : 'known',
+            refs: [completionNotificationIdentity(settlement.binding)] } : { status: 'none', refs: [] },
+          reconciliation: { required: reconcile !== null, reason: reconcile }, notification: eligible,
+          error: known || outcome === 'suppressed' ? null : { code: reason, message: 'Available evidence does not establish a unique room-cleaning completion.', retryable: false } });
+        return (deps.notification ? controlNotificationResponse : controlReadResponse)(expected, { controller, admission,
+          renderOutcome: () => ({ schemaVersion: 2, message: content }) });
+      }
+      if (notification && deps.notification && operation && verifiedProof) {
+        const approved = responseFor(null).outcome;
+        if (!approved.notification) fail('notification_response_unavailable');
+        const grant: NotificationGrant = { version: '1', notification: approved.notification, preparation: { contract: DURABLE_COMPLETION_CONTRACT },
+          proof: verifiedProof, authority: { ref: admission.authority.ref, revision: admission.authority.revision, subject: admission.authority.subject },
+          grantedAt: new Date(deps.now()).toISOString() };
+        const claim = { evidenceRef: admission.source.inputId, observedAt: verifiedProof.terminal.observedAt, sourceRef: admission.source.ref };
+        if (!await deps.notification.deliver(deps.state, operation, claim, grant, () => { controller.validateOutcome(admission, approved); }))
+          fail('notification_already_claimed');
+      }
+      const settlement = deps.notification ? await deps.state.releaseDelivered(deps.registry.mapBinding.deviceEntity, deps.now,
+        deps.notification.readReadiness, binding => {
+          if (!deps.notification?.readReconciliationAuthority) return null;
+          const permit = controller.admit({ ...input, scope: 'reconcile', source: { ...input.source,
+            inputId: 'release-' + completionNotificationIdentity(binding) }, request: JSON.stringify(binding.owner) });
+          if (permit.authority.subject !== binding.owner.requesterId || admission.authority.subject !== binding.owner.requesterId)
+            fail('jessica_release_authority_mismatch');
+          return () => { controller.assertCurrent(permit); authorizeOwner(binding); };
+        }) : null;
+      if (settlement) {
+        operation = settlement.binding;
+        if (admission.authority.subject !== operation.owner.requesterId) fail('notification_authority_mismatch');
+        current();
+      }
+      return createNoRunDomainResult(responseFor(settlement), { controller, admission, language: notification ? 'he' : 'en', normalizeFacts: facts => facts });
     } });
 }
+
 /** Opt-in intent entry; deterministic status remains independently strict. */
 // Native parameter normalization inspects direct object variants only.
 export const JESSICA_TASK_ENTRY_SCHEMA = Type.Union([JESSICA_TASK_SCHEMA, ...TaskEnvelopeSchema.anyOf]);

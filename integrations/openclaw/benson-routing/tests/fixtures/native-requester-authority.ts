@@ -43,7 +43,7 @@ export function registerResidentAuthorityProof(api: OpenClawPluginApi,
     if (residentCase().name === 'throwing-observer') throw new Error('fixture logger failure');
     api.logger.info(message);
   } }, resolvePath(path) {
-    assert(['../../../../agents/reminder-service/config/recipients.json', '../../../../agents/jessica-vacuum/config/policy.v1.json',
+    assert(['../../../../agents/reminder-service/config/recipients.json', '../../../../agents/jessica-vacuum/config/policy.v2.json',
       '../../../../agents/jessica-vacuum/config/registry.v1.json', '../../patches/tool-execution-receipts/manifest.json'].includes(path));
     return resolve('/repo/output/typescript/integrations/openclaw/plugins/benson-jessica-tool', path);
   }, registerTool(factory, options) {

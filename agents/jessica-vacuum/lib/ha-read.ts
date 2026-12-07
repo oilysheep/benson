@@ -1,9 +1,11 @@
+import { isDeepStrictEqual } from 'node:util';
 import Type, { type Static } from 'typebox';
 import { decode, object, plain, fail, freeze, timestamp } from '../../../integrations/openclaw/benson-routing/core/value.js';
-import type { Registry } from './registry.js';
+import { assertFreshMap, type Registry } from './registry.js';
+import { CLEAN_START_WINDOW_MS } from './verification.js';
 import { MapSchema, Positive, SafeInteger, Nonempty, ShortcutTaskSchema, type MapEvidence } from './schemas.js';
 import { deny } from './errors.js';
-import type { ReadData, ReadItem } from './results.js';
+import type { Observation, ReadData, ReadItem } from './results.js';
 
 export const VACUUM_ENTITY = 'vacuum.jesica_jesica';
 // Source-only FC7 policy: freshness of the HA observation, not a claim that
@@ -124,6 +126,9 @@ export function projectStatus(raw: unknown, observedAt: string): Extract<ReadDat
 const CompletionEventSchema = object({ schemaVersion: Type.Literal(1), kind: Type.Literal('jessica.completion-event'),
   deviceEntity: Nonempty, timeFired: Nonempty, lastUpdated: Nonempty, hasError: Type.Boolean(),
   task: object({ value: SafeInteger, sourceReadAt: Nonempty }) });
+export const COMPLETION_HISTORY_ENTITY = 'sensor.jesica_cleaning_history';
+const HistoryEventSchema = object({ schemaVersion: Type.Literal(1), kind: Type.Literal('jessica.history-event'),
+  entity: Type.Literal(COMPLETION_HISTORY_ENTITY), timeFired: Nonempty, lastUpdated: Nonempty });
 export function prepareJessicaCompletionEvent(raw: unknown): string {
   if (!plain(raw) || raw.type !== 'event' || !plain(raw.event) || raw.event.event_type !== 'state_changed' ||
     !plain(raw.event.data) || !plain(raw.event.data.new_state)) fail('jessica_completion_event_invalid');
@@ -138,6 +143,12 @@ export function prepareJessicaCompletionEvent(raw: unknown): string {
     task: { value: task.value, sourceReadAt: task.source_read_at } });
 }
 export function projectJessicaCompletionEvent(raw: unknown, registry: Registry, now: number) {
+  if (plain(raw) && raw.kind === 'jessica.history-event') {
+    const event = decode(HistoryEventSchema, raw, 'jessica_history_event_invalid');
+    if (!timestamp(event.lastUpdated) || !timestamp(event.timeFired) || Date.parse(event.lastUpdated) > Date.parse(event.timeFired) ||
+        Date.parse(event.timeFired) > now || now - Date.parse(event.lastUpdated) > WARNING_EVENT_MAX_AGE_MS) fail('jessica_history_event_not_current');
+    return freeze(event);
+  }
   const event = decode(CompletionEventSchema, raw, 'jessica_completion_projection_invalid');
   const times = [event.task.sourceReadAt, event.lastUpdated, event.timeFired];
   if (event.deviceEntity !== registry.mapBinding.deviceEntity || !Number.isSafeInteger(now) ||
@@ -146,42 +157,345 @@ export function projectJessicaCompletionEvent(raw: unknown, registry: Registry, 
     now - Date.parse(times[0]!) > WARNING_EVENT_MAX_AGE_MS) fail('jessica_completion_event_not_current');
   return freeze(event);
 }
-/** Private source/domain contract, not vendor wire fields. The host must retain
- * an independently qualified witness for this entire proof. No installed Dreame
- * producer currently satisfies it. Fixtures explicitly supply simulated proof.
- * A provider taskId is unnecessary if the complete composite is actually proven. */
-export const JessicaCompletionProofSchema = object({ version: Type.Literal('1'),
+// Installed Dreame uses minute labels for display and CLEANING_START_TIME for the row timestamp.
+const HISTORY_LIMIT = 30; // Installed device history fetch limit.
+const isCompletionHistoryTimestamp = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && Number.isSafeInteger(value * 1000);
+
+export function projectCompletionHistory(raw: unknown, now: number) {
+  const entity = decode(HaEntitySchema, raw, 'jessica_history_entity_invalid');
+  if (entity.entity_id !== COMPLETION_HISTORY_ENTITY || !timestamp(entity.state) || !timestamp(entity.last_updated) ||
+    Date.parse(entity.last_updated) > now) fail('jessica_history_entity_invalid');
+  const rows = new Map<number, Readonly<Record<string, unknown>>>();
+  // Rows use date/minute keys. Other attributes are HA entity metadata.
+  for (const [key, row] of Object.entries(entity.attributes)) {
+    if (!/^(?:\d{4}-)?\d{2}-\d{2} \d{2}:\d{2}$/.test(key)) continue;
+    if (!plain(row) || !isCompletionHistoryTimestamp(row.timestamp) || row.timestamp * 1000 > Date.parse(entity.last_updated) ||
+      rows.has(row.timestamp) || rows.size >= HISTORY_LIMIT) fail('jessica_history_row_invalid');
+    rows.set(row.timestamp, freeze(structuredClone(row)));
+  }
+  // The entity state publishes the timestamp of the first vendor history item.
+  if (rows.size === 0 || Math.max(...rows.keys()) !== Date.parse(entity.state) / 1000)
+    fail('jessica_history_head_unproven');
+  return { rows, updatedAt: Date.parse(entity.last_updated) };
+}
+
+const completionFields = {
   level: Type.Enum(['simulated', 'authenticated']), sourceRef: Nonempty, inputId: Nonempty,
   operationId: Nonempty, ownerGeneration: SafeInteger, requestHash: Nonempty, planHash: Nonempty,
+  mapId: Positive, mapFingerprint: Nonempty, mapGeneration: Nonempty, segments: Type.Array(Positive, { minItems: 1, maxItems: 1 }),
+  terminal: object({ observedAt: Nonempty, sourceReadAt: Nonempty, successful: Type.Boolean(), interrupted: Type.Boolean(),
+    historyRef: Nonempty, mapId: Positive, segments: Type.Array(Positive, { minItems: 1, maxItems: 1 }) }) };
+const progressStart = object({ observedAt: Nonempty, sourceReadAt: Nonempty, positiveProgress: Type.Number({ exclusiveMinimum: 0 }) });
+const exclusiveProof = object({ ...completionFields, start: progressStart, version: Type.Literal('1'),
   identity: object({ kind: Type.Literal('single-active-operation'), sourceGeneration: Nonempty,
     observedFrom: Nonempty, observedThrough: Nonempty, gap: Type.Boolean(), replaced: Type.Boolean(), rebooted: Type.Boolean() }),
-  mapId: Positive, mapFingerprint: Nonempty, mapGeneration: Nonempty, segments: Type.Array(Positive, { minItems: 1, maxItems: 1 }),
-  start: object({ observedAt: Nonempty, sourceReadAt: Nonempty, positiveProgress: Type.Number({ exclusiveMinimum: 0 }) }),
-  terminal: object({ observedAt: Nonempty, sourceReadAt: Nonempty, successful: Type.Boolean(), interrupted: Type.Boolean(),
-    historyRef: Nonempty, mapId: Positive, segments: Type.Array(Positive, { minItems: 1, maxItems: 1 }) }) });
+});
+const inferredIdentity = object({ kind: Type.Literal('inferred-composite'), dispatchedAt: Nonempty,
+  serviceAt: Nonempty, nativeStartAt: Nonempty, firstProgressAt: Nonempty, nativeTerminalAt: Nonempty, historyUpdatedAt: Nonempty,
+  historyStart: Positive, previousHistoryHead: Positive, area: Type.Number({ exclusiveMinimum: 0 }), minutes: Positive,
+  terminalRoomReported: Type.Boolean(), eventArea: Type.Union([Type.Number({ minimum: 0 }), Type.Null()]),
+  eventMinutes: Type.Union([Type.Number({ minimum: 0 }), Type.Null()]) });
+const inferredProof = object({ ...completionFields, start: progressStart, version: Type.Literal('2'), level: Type.Literal('authenticated'), identity: inferredIdentity });
+const observedRoom = Type.Array(Positive, { minItems: 1, maxItems: 1 });
+const historyProof = object({ ...completionFields, version: Type.Literal('3'), level: Type.Literal('authenticated'),
+  start: object({ observedAt: Nonempty, segments: observedRoom }),
+  identity: object({ kind: Type.Literal('inferred-room-history'), dispatchedAt: Nonempty, historyStart: Positive,
+    previousHistoryHead: Positive, historySegment: Type.Union([Positive, Type.Null()]), minutes: Type.Union([SafeInteger, Type.Null()]) }),
+});
+// Versions 1 and 2 remain readable for supervised evidence and archived notifications.
+export const JessicaCompletionProofSchema = Type.Union([exclusiveProof, inferredProof, historyProof]);
+export type JessicaCompletionProof = Static<typeof JessicaCompletionProofSchema>;
+function historyWindow(dispatchedAt: string, historyStart: number, publishedAt: string, minutes: number | null) {
+  const rowStart = historyStart * 1000, published = Date.parse(publishedAt);
+  // The history reports whole start seconds and whole elapsed minutes.
+  return Number.isSafeInteger(rowStart) && historyStart >= Math.floor(Date.parse(dispatchedAt) / 1000) &&
+    rowStart <= Date.parse(dispatchedAt) + CLEAN_START_WINDOW_MS && rowStart <= published &&
+    (minutes === null || (minutes >= 0 && minutes <= Math.ceil((published - rowStart) / 60_000)));
+}
+export function completionIdentityValid(proof: JessicaCompletionProof, createdAt: string): boolean {
+  const { terminal } = proof;
+  if (proof.version === '3') {
+    const { identity, start } = proof;
+    const times = [createdAt, identity.dispatchedAt, start.observedAt, terminal.sourceReadAt, terminal.observedAt];
+    return times.every((at, n) => timestamp(at) && (n === 0 || Date.parse(times[n-1]!) <= Date.parse(at))) &&
+      identity.previousHistoryHead < identity.historyStart && start.segments[0] === proof.segments[0] &&
+      (identity.historySegment === null || identity.historySegment === start.segments[0]) &&
+      historyWindow(identity.dispatchedAt, identity.historyStart, terminal.sourceReadAt, identity.minutes) &&
+      terminal.historyRef === 'ha:' + COMPLETION_HISTORY_ENTITY + ':' + identity.historyStart;
+  }
+  const { start } = proof;
+  if (proof.version === '1') {
+    const id = proof.identity;
+    return !id.gap && !id.replaced && !id.rebooted && timestamp(id.observedFrom) && timestamp(id.observedThrough) &&
+      Date.parse(id.observedFrom) <= Date.parse(createdAt) && Date.parse(id.observedThrough) === Date.parse(terminal.observedAt);
+  }
+  const id = proof.identity;
+  const ordered = (...times: string[]) => times.every((time, n) => timestamp(time) && (!n || Date.parse(times[n-1]!) <= Date.parse(time)));
+  return ordered(createdAt, id.dispatchedAt, id.serviceAt, id.nativeStartAt, id.firstProgressAt, start.sourceReadAt, start.observedAt, id.nativeTerminalAt) &&
+    ordered(start.observedAt, id.historyUpdatedAt) && id.previousHistoryHead < id.historyStart &&
+    id.historyStart >= Math.floor(Date.parse(id.serviceAt) / 1000) && id.historyStart * 1000 <= Date.parse(id.firstProgressAt) &&
+    terminalScopeCorroborated(id.terminalRoomReported, id.area, id.minutes, id.eventArea, id.eventMinutes) &&
+    id.minutes <= Math.ceil((Math.min(Date.parse(id.nativeTerminalAt), Date.parse(id.historyUpdatedAt)) - id.historyStart * 1000) / 60_000) &&
+    terminal.historyRef === `ha:${COMPLETION_HISTORY_ENTITY}:${id.historyStart}`;
+}
+export function historyStartMatches(proof: Extract<JessicaCompletionProof, {version: '3'}>, observation: Observation | null | undefined) {
+  return observation?.state === 'cleaning' && observation.observedAt === proof.start.observedAt &&
+    isDeepStrictEqual(observation.activeSegments, proof.start.segments);
+}
 export function verifyJessicaCompletionProof(raw: unknown, event: ReturnType<typeof projectJessicaCompletionEvent>,
   binding: import('./operation-state.js').OperationCorrelation, source: { ref: string; inputId: string },
-  startObservedAt: string, registry: Registry) {
+  observed: Observation, registry: Registry) {
   const proof = decode(JessicaCompletionProofSchema, raw, 'jessica_completion_proof_invalid');
-  const identity = proof.identity, start = proof.start, terminal = proof.terminal;
-  const times = [identity.observedFrom, start.sourceReadAt, start.observedAt, terminal.sourceReadAt,
-    terminal.observedAt, identity.observedThrough, startObservedAt, binding.createdAt];
-  if (!times.every(timestamp) || event.task.value !== 0 || event.hasError ||
-    proof.sourceRef !== source.ref || proof.inputId !== source.inputId || proof.operationId !== binding.owner.operationId ||
+  const { terminal } = proof;
+  if (proof.version === '2' || proof.sourceRef !== source.ref || proof.inputId !== source.inputId || proof.operationId !== binding.owner.operationId ||
     proof.ownerGeneration !== binding.owner.generation || proof.requestHash !== binding.requestHash || proof.planHash !== binding.planHash ||
-    identity.gap || identity.replaced || identity.rebooted || !terminal.successful || terminal.interrupted ||
+    !completionIdentityValid(proof, binding.createdAt) || !terminal.successful || terminal.interrupted ||
     proof.mapId !== registry.mapBinding.mapId || proof.mapFingerprint !== binding.plan.mapFingerprint ||
     proof.mapFingerprint !== registry.mapFingerprint || proof.mapGeneration !== binding.plan.mapGeneration ||
     proof.mapGeneration !== registry.mapBinding.generation || terminal.mapId !== proof.mapId ||
     binding.plan.rooms.length !== 1 || proof.segments[0] !== binding.plan.rooms[0]?.segmentId ||
-    terminal.segments[0] !== proof.segments[0] ||
-    Date.parse(identity.observedFrom) > Date.parse(binding.createdAt) ||
-    Date.parse(start.sourceReadAt) < Date.parse(binding.createdAt) ||
-    Date.parse(start.sourceReadAt) > Date.parse(start.observedAt) ||
-    Date.parse(start.observedAt) < Date.parse(startObservedAt) ||
-    Date.parse(start.observedAt) >= Date.parse(terminal.sourceReadAt) ||
-    Date.parse(terminal.sourceReadAt) > Date.parse(terminal.observedAt) ||
-    terminal.sourceReadAt !== event.task.sourceReadAt || terminal.observedAt !== event.timeFired ||
-    Date.parse(identity.observedThrough) !== Date.parse(event.timeFired)) return null;
+    terminal.segments[0] !== proof.segments[0]) return null;
+  if (proof.version === '3') {
+    if (!historyStartMatches(proof, observed) || Date.parse(terminal.observedAt) > Date.parse(event.timeFired)) return null;
+  } else {
+    const { start } = proof;
+    const times = [start.sourceReadAt, start.observedAt, terminal.sourceReadAt, terminal.observedAt, observed.observedAt, binding.createdAt];
+    if (event.kind !== 'jessica.completion-event' || event.task.value !== 0 || event.hasError || !times.every(timestamp) ||
+        Date.parse(start.sourceReadAt) < Date.parse(binding.createdAt) || Date.parse(start.sourceReadAt) > Date.parse(start.observedAt) ||
+        Date.parse(start.observedAt) < Date.parse(observed.observedAt) || Date.parse(start.observedAt) >= Date.parse(terminal.sourceReadAt) ||
+        terminal.sourceReadAt !== event.task.sourceReadAt || terminal.observedAt !== event.timeFired) return null;
+  }
   return freeze(proof);
+}
+
+// An independent device read after the terminal hint. A terminal event, cached
+// docked state or successful history row cannot provide this release evidence.
+export const JessicaCompletionReadinessSchema = object({
+  deviceEntity: Nonempty, observedAt: Nonempty, sourceReadAt: Nonempty,
+  state: Type.Literal('docked'), task: Type.Literal(0),
+  charging: Type.Enum(['charging', 'charging_completed']),
+  hasError: Type.Literal(false), pendingTask: Type.Literal(false), stationIdle: Type.Literal(true),
+});
+export type JessicaCompletionReadiness = Static<typeof JessicaCompletionReadinessSchema>;
+export function completionReadinessCurrent(value: JessicaCompletionReadiness, deviceEntity: string, terminalAt: string, now: number): boolean {
+  return value.deviceEntity === deviceEntity && Number.isSafeInteger(now) &&
+    [terminalAt, value.observedAt, value.sourceReadAt].every(timestamp) &&
+    Date.parse(terminalAt) < Date.parse(value.sourceReadAt) &&
+    Date.parse(value.sourceReadAt) <= Date.parse(value.observedAt) && Date.parse(value.observedAt) <= now &&
+    now - Date.parse(value.sourceReadAt) <= WARNING_EVENT_MAX_AGE_MS;
+}
+
+// The device publishes rounded history timestamps and minute-labelled rows. The
+// match is an inference about one ordinary room request, scoped to notification.
+type CleaningHistory = ReturnType<typeof projectCompletionHistory>;
+type Dispatch = import('./operation-state.js').Active;
+type OwnedRoom = import('./operation-state.js').OperationCorrelation;
+type ReadAuthority = import('./ports.js').InvocationAuthority;
+interface ObservedCleaning {
+  dispatch: Dispatch; dispatchedAt: string; segment: number; baseline: CleaningHistory;
+  candidate?: { key: number; row: Readonly<Record<string, unknown>>; publishedAt: number; observedAt: string };
+  invalid: boolean; serviceAt?: string; nativeStartAt?: string;
+}
+const taskAlias = 'vacuum.jesica';
+const oneSegment = (value: unknown, segment: number) => Array.isArray(value) && value.length === 1 && value[0] === segment;
+const emptyScope = (value: unknown) => value == null || (Array.isArray(value) && value.length === 0);
+const nonnegative = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0;
+const otherScope = (data: Record<string, unknown>) => ['active_areas', 'active_points', 'active_cruise_points', 'blocked_segments', 'blocked_rooms']
+  .some(key => !emptyScope(data[key]));
+
+function terminalScopeCorroborated(roomReported: boolean, area: number, minutes: number, eventArea: unknown, eventMinutes: unknown) {
+  if ((eventArea != null && !nonnegative(eventArea)) || (eventMinutes != null && !nonnegative(eventMinutes))) return false;
+  // Return-to-dock counters describe the current phase. Only a terminal without its room needs both totals as corroboration.
+  return roomReported || (eventArea === area && eventMinutes === minutes);
+}
+function recordHistory(run: ObservedCleaning, history: CleaningHistory, observedAt: string) {
+  const baseline = run.baseline.rows;
+  const added = [...history.rows].filter(([key]) => !baseline.has(key));
+  const changed = [...baseline].some(([key, row]) => history.rows.has(key) ? !isDeepStrictEqual(row, history.rows.get(key)) :
+    !(baseline.size === HISTORY_LIMIT && added.length === 1 && history.rows.size === HISTORY_LIMIT && key === Math.min(...baseline.keys())));
+  const next = added[0], first = run.candidate;
+  if (changed || added.length > 1 || (first && (!next || next[0] !== first.key || !isDeepStrictEqual(next[1], first.row)))) run.invalid = true;
+  else if (next && !first) run.candidate = { key: next[0], row: next[1], publishedAt: history.updatedAt, observedAt };
+}
+const interrupted = (data: Record<string, unknown>) => data.interrupt_reason != null || data.task_interrupt_reason != null ||
+  data.interrupted === true || data.abnormal_end === true;
+const conflictingRoom = (data: Record<string, unknown>, segment: number) => otherScope(data) ||
+  (!emptyScope(data.active_segments) && !oneSegment(data.active_segments, segment));
+
+/** One subscription lifetime. A restart drops unfinished inference. An archived
+ * send can still settle on an independent fresh readiness read. */
+export function createJessicaCompositeSource(registry: Registry, subject: string, now: () => number,
+  readEntity: (id: string, authority: ReadAuthority) => Promise<unknown>) {
+  let history: CleaningHistory | undefined, authority: ReadAuthority | undefined, run: ObservedCleaning | undefined;
+  let idle: Static<typeof CompletionEventSchema> | undefined, readinessRevision = 0;
+  const device = registry.mapBinding.deviceEntity;
+  let readinessAfter = 0, activityPending = false, activeSeen = false;
+  function activityBarrier(at: number) {
+    readinessRevision++;
+    readinessAfter = Math.max(readinessAfter, at);
+  }
+  function updateHistory(raw: unknown, observedAt: string) {
+    const next = projectCompletionHistory(raw, now());
+    if (history && (next.updatedAt < history.updatedAt || (next.updatedAt === history.updatedAt && !isDeepStrictEqual(next.rows, history.rows)))) {
+      if (run) run.invalid = true;
+      return;
+    }
+    if (run) recordHistory(run, next, observedAt);
+    history = next;
+  }
+  function observeVacuum(frame: unknown, at: string, state: Record<string, unknown>, a: Record<string, unknown>) {
+    idle = undefined; readinessRevision++;
+    const task = a.task_status_device_observation;
+    const sourceAt = plain(task) ? task.source_read_at : undefined;
+    const fresh = plain(task) && timestamp(sourceAt) && timestamp(state.last_updated) &&
+      Date.parse(sourceAt) <= Date.parse(state.last_updated) && Date.parse(state.last_updated) <= Date.parse(at) &&
+      now() - Date.parse(sourceAt) <= WARNING_EVENT_MAX_AGE_MS;
+    if (run && Date.parse(at) >= Date.parse(run.dispatchedAt)) {
+      if (['unavailable','unknown','paused','error'].includes(String(state.state)) || a.has_error === true || interrupted(a) ||
+          a.scheduled_clean === true || (a.selected_map_id != null && a.selected_map_id !== registry.mapBinding.mapId) ||
+          (a.selected_map != null && a.selected_map !== registry.mapBinding.mapName)) run.invalid = true;
+      const currentTask = fresh && Date.parse(sourceAt) >= Date.parse(run.dispatchedAt) && task.value !== 0;
+      const running = state.state === 'cleaning' && a.running === true && timestamp(state.last_updated) &&
+        Date.parse(run.dispatchedAt) <= Date.parse(state.last_updated) && Date.parse(state.last_updated) <= Date.parse(at);
+      if ((currentTask && a.paused === true) || ((currentTask || running) && conflictingRoom(a, run.segment))) run.invalid = true;
+      if (a.rooms !== undefined) {
+        try { assertFreshMap(registry, projectMap(state, at), new Date(at)); } catch { run.invalid = true; }
+      }
+    }
+    const maintenance = state.state === 'cleaning' && a.docked === true && a.started === false && a.running === false &&
+      emptyScope(a.active_segments) && (a.washing === true || a.drying === true);
+    if (fresh && task.value === 0 && a.has_error === false && (state.state === 'docked' || maintenance)) {
+      const event = projectJessicaCompletionEvent(JSON.parse(prepareJessicaCompletionEvent(frame)), registry, now());
+      if (event.kind === 'jessica.completion-event') idle = event;
+    }
+  }
+  return {
+    entityIds: [device, taskAlias, COMPLETION_HISTORY_ENTITY, SENSOR_FIELDS.chargingStatus],
+    async onSubscribed(signal: AbortSignal, assertCurrent: () => void) {
+      const bound = { signal, assertCurrent };
+      const baseline = projectCompletionHistory(await readEntity(COMPLETION_HISTORY_ENTITY, bound), now());
+      signal.throwIfAborted(); assertCurrent();
+      if (authority) fail('jessica_completion_source_already_bound');
+      if (!history || history.updatedAt < baseline.updatedAt) history = baseline;
+      authority = bound; activityBarrier(now());
+    },
+    dispatch(active: Dispatch) {
+      idle = undefined;
+      if (run?.dispatch.operationId === active.operationId) { run.invalid = true; return; }
+      run = undefined;
+      if (!authority || authority.signal.aborted || !history || active.requesterId !== subject || !timestamp(active.dispatchStartedAt) ||
+          active.plan.operation !== 'clean' || active.plan.targetKind !== 'rooms' || active.plan.settings !== null || active.plan.rooms.length !== 1 ||
+          history.updatedAt > Date.parse(active.dispatchStartedAt)) return;
+      run = { dispatch: active, dispatchedAt: active.dispatchStartedAt, segment: active.plan.rooms[0]!.segmentId, baseline: history, invalid: false };
+    },
+    observeServiceCall(raw: unknown) {
+      if (!plain(raw) || !plain(raw.data)) return;
+      const d = raw.data;
+      if (!['vacuum', 'dreame_vacuum', 'select', 'button', 'switch'].includes(String(d.domain))) return;
+      const body = d.service_data, target = plain(body) && body.entity_id;
+      const targets = Array.isArray(target) ? target : typeof target === 'string' ? [target] : [];
+      if (targets.length && targets.every(id => typeof id === 'string' && id !== 'all' && !id.includes('.jesica'))) return;
+      idle = undefined;
+      activityBarrier(timestamp(raw.time_fired) ? Date.parse(raw.time_fired) : now()); activityPending = true; activeSeen = false;
+      if (!run || !timestamp(raw.time_fired) || Date.parse(raw.time_fired) < Date.parse(run.dispatchedAt)) return;
+      if (!run.serviceAt && timestamp(raw.time_fired) && Date.parse(raw.time_fired) >= Date.parse(run.dispatchedAt) && Date.parse(raw.time_fired) <= now() &&
+          plain(raw.context) && typeof raw.context.user_id === 'string' && raw.context.user_id.length > 0 && raw.context.parent_id === null &&
+          d.domain === 'dreame_vacuum' && d.service === 'vacuum_clean_segment' && plain(body) &&
+          Object.keys(body).length === 2 && body.entity_id === device && body.segments === run.segment) {
+        run.serviceAt = raw.time_fired;
+      } else if (d.domain === 'vacuum' || d.domain === 'dreame_vacuum' || targets.some(id =>
+        typeof id === 'string' && /(?:clean|start|stop|pause|resume|dock|shortcut|return)/iu.test(id))) run.invalid = true;
+    },
+    prepareRequest(frame: unknown): string | null {
+      if (!plain(frame) || !plain(frame.event) || !plain(frame.event.data) || !timestamp(frame.event.time_fired)) fail('jessica_completion_event_invalid');
+      const event = frame.event, d = event.data, at = event.time_fired;
+      if (!plain(d) || !timestamp(at) || Date.parse(at) > now()) fail('jessica_completion_event_invalid');
+      if (typeof d.entity_id !== 'string') fail('jessica_completion_event_invalid');
+      const fired = Date.parse(at);
+      if (event.event_type === 'dreame_vacuum_task_status') {
+        if (d.entity_id !== taskAlias) return null;
+        const afterBarrier = fired >= readinessAfter;
+        activityBarrier(fired);
+        if (d.completed === false) { idle = undefined; activityPending = true; activeSeen = afterBarrier; }
+        else if (activeSeen && afterBarrier && d.completed === true && (d.status === 'CHARGING' || d.status === 'BACK_HOME')) {
+          activityPending = false; activeSeen = false;
+        } else if (d.completed !== true) { activityPending = true; activeSeen = false; }
+        if (run && fired >= Date.parse(run.dispatchedAt)) {
+          if (interrupted(d) || conflictingRoom(d, run.segment) || /(?:CANCEL|INTERRUPT|ABORT|PAUS|FAIL|ERROR|STOP)/iu.test(String(d.status))) run.invalid = true;
+          if (d.completed === false && d.status === 'SEGMENT_CLEANING') {
+            if (run.nativeStartAt && run.nativeStartAt !== at) run.invalid = true;
+            run.nativeStartAt = at;
+          } else if (d.completed === false && /CLEANING/u.test(String(d.status))) run.invalid = true;
+        }
+      } else if (event.event_type === 'state_changed' && d.entity_id === COMPLETION_HISTORY_ENTITY) {
+        updateHistory(d.new_state, at);
+        if (run?.candidate && history && now() - history.updatedAt <= WARNING_EVENT_MAX_AGE_MS) {
+          return JSON.stringify({ schemaVersion: 1, kind: 'jessica.history-event', entity: COMPLETION_HISTORY_ENTITY,
+            timeFired: at, lastUpdated: new Date(history.updatedAt).toISOString() });
+        }
+      } else if (event.event_type === 'state_changed' && d.entity_id === SENSOR_FIELDS.chargingStatus) {
+        readinessRevision++;
+      } else if (event.event_type === 'state_changed' && d.entity_id === device) {
+        const state = d.new_state;
+        if (!plain(state) || state.entity_id !== device || !plain(state.attributes)) fail('jessica_completion_event_invalid');
+        observeVacuum(frame, at, state, state.attributes);
+      } else return null;
+      if (!idle || now() - Date.parse(idle.task.sourceReadAt) > WARNING_EVENT_MAX_AGE_MS) return null;
+      return JSON.stringify(idle);
+    },
+    async readEvidence(input: { request: string; source: { ref: string; inputId: string } }, binding: OwnedRoom, observed: Observation | null | undefined) {
+      const bound = authority, active = run, first = active?.candidate;
+      if (!bound || bound.signal.aborted || !active || active.invalid || !first || !observed || observed.state !== 'cleaning' ||
+          !oneSegment(observed.activeSegments, active.segment) || active.dispatch.operationId !== binding.owner.operationId ||
+          active.dispatch.resourceGeneration !== binding.owner.generation || active.dispatch.requestHash !== binding.requestHash ||
+          active.dispatch.planHash !== binding.planHash || (active.serviceAt && Date.parse(active.serviceAt) > Date.parse(observed.observedAt)) ||
+          (active.nativeStartAt && Date.parse(active.nativeStartAt) > Date.parse(active.dispatchedAt) + CLEAN_START_WINDOW_MS)) return null;
+      const snapshot = projectCompletionHistory(await readEntity(COMPLETION_HISTORY_ENTITY, bound), now());
+      recordHistory(active, snapshot, new Date(now()).toISOString());
+      const { key, row } = first, mapId = registry.mapBinding.mapId;
+      if (active.invalid || !history || !isDeepStrictEqual(history.rows, snapshot.rows) || key !== Math.max(...snapshot.rows.keys()) ||
+          first.publishedAt <= active.baseline.updatedAt || row.completed !== true || row.status !== 'Room cleaning' || interrupted(row) ||
+          conflictingRoom(row, active.segment) || (row.saved_map_id != null && row.saved_map_id !== mapId)) return null;
+      const duration = row.cleaning_time;
+      const minutes = typeof duration === 'string' ? /^(\d+) min$/u.exec(duration) : null;
+      if (duration != null && !minutes) return null;
+      const proof: JessicaCompletionProof = { version: '3', level: 'authenticated', sourceRef: input.source.ref, inputId: input.source.inputId,
+        operationId: binding.owner.operationId, ownerGeneration: binding.owner.generation, requestHash: binding.requestHash, planHash: binding.planHash,
+        identity: { kind: 'inferred-room-history', dispatchedAt: active.dispatchedAt, historyStart: key,
+          previousHistoryHead: Math.max(...active.baseline.rows.keys()), historySegment: emptyScope(row.active_segments) ? null : active.segment,
+          minutes: minutes ? Number(minutes[1]) : null },
+        start: { observedAt: observed.observedAt, segments: [active.segment] },
+        mapId, mapFingerprint: registry.mapFingerprint, mapGeneration: registry.mapBinding.generation, segments: [active.segment],
+        terminal: { observedAt: first.observedAt, sourceReadAt: new Date(first.publishedAt).toISOString(), successful: true, interrupted: false,
+          historyRef: 'ha:' + COMPLETION_HISTORY_ENTITY + ':' + key, mapId, segments: [active.segment] } };
+      if (!completionIdentityValid(proof, binding.createdAt)) return null;
+      const assertCurrent = (value: unknown) => {
+        bound.signal.throwIfAborted(); bound.assertCurrent();
+        if (run !== active || active.invalid || !history || !isDeepStrictEqual(snapshot.rows, history.rows) || !isDeepStrictEqual(value, proof))
+          fail('jessica_completion_witness_changed');
+      };
+      assertCurrent(proof); return { proof: freeze(proof), assertCurrent };
+    },
+    async readReadiness() {
+      if (!authority || activityPending) return null;
+      const revision = readinessRevision;
+      const [vacuum, charge] = await Promise.all([readEntity(device, authority), readEntity(SENSOR_FIELDS.chargingStatus, authority)]);
+      const observedAt = new Date(now()).toISOString();
+      if (activityPending || revision !== readinessRevision || !plain(vacuum) || vacuum.entity_id !== device || vacuum.state !== 'docked' || !plain(vacuum.attributes) ||
+          !plain(charge) || charge.entity_id !== SENSOR_FIELDS.chargingStatus || !timestamp(charge.last_updated) || Date.parse(charge.last_updated) > now() || !['charging', 'charging_completed'].includes(String(charge.state))) return null;
+      const a = vacuum.attributes, t = a.task_status_device_observation;
+      if (!plain(t) || t.value !== 0 || !timestamp(t.source_read_at) || !timestamp(vacuum.last_updated) ||
+          Date.parse(t.source_read_at) <= readinessAfter || Date.parse(t.source_read_at) > Date.parse(vacuum.last_updated) || Date.parse(vacuum.last_updated) > now() ||
+          a.docked !== true || a.has_error !== false || a.error !== 'No error' || a.cleaning_paused !== 0 || !emptyScope(a.active_segments) ||
+          a.selected_map_id !== registry.mapBinding.mapId || !Array.isArray(a.schedule) || a.schedule.length ||
+          ['started','paused','running','returning','washing','washing_paused','drying','returning_to_wash','returning_to_wash_paused','returning_paused','scheduled_clean'].some(k => a[k] !== false)) return null;
+      const observation = { deviceEntity: device, observedAt, sourceReadAt: t.source_read_at, state: 'docked', task: 0,
+        charging: charge.state, hasError: false, pendingTask: false, stationIdle: true };
+      return { observation, assertCurrent(value: JessicaCompletionReadiness) {
+        authority!.assertCurrent();
+        if (activityPending || readinessRevision !== revision || !isDeepStrictEqual(value, observation)) fail('jessica_readiness_changed');
+      } };
+    },
+  };
 }

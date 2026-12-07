@@ -20,9 +20,11 @@ export function createNativeJessicaState(native: NativeState, authority: Invocat
   return {
     async lookup(key) {
       assertCurrent();
-      const value = await action.lookup(key);
+      // Native lookup can retain another process's preimage. Domain decisions
+      // need the committed value, including when an idle listener sees a new start.
+      const observed = await action.observe(key);
       assertCurrent();
-      return value;
+      return observed.value;
     },
     async observe(key) {
       assertCurrent();

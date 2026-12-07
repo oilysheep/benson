@@ -5,6 +5,8 @@ import type { Observation } from './results.js';
 import type { Active } from './operation-state.js';
 import type { DeviceSnapshot, DeviceStep } from './ports.js';
 
+export const CLEAN_START_WINDOW_MS = 240_000;
+
 type FreshObservation = Observation & { sourceUpdatedAt: string };
 export type Verdict = { kind: 'pending' | 'mismatch'; observation?: FreshObservation } |
   { kind: 'verified'; observation: FreshObservation; outcome: 'started' | 'paused' | 'docked' | null;

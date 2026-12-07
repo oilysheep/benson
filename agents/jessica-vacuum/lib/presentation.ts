@@ -85,7 +85,7 @@ export function renderJessicaStartText(value: import('./results.js').Result): st
 }
 /** Format the reviewed map label for the exact room in the verified completion. */
 export function renderJessicaCompletionText(registry: Registry, target: ExecutePlan['rooms'][number],
-  level: 'authenticated' | 'simulated'): string {
+  level: 'authenticated' | 'simulated' | 'inferred'): string {
   const room = registry.rooms.find(item => item.enabled && item.slug === target.slug && item.segmentId === target.segmentId);
   if (!room || room.label.trim() !== room.label || !/^[א-ת][א-ת ׳״-]*$/u.test(room.label))
     throw new Error('jessica_completion_room_label_invalid');
@@ -94,6 +94,7 @@ export function renderJessicaCompletionText(registry: Registry, target: ExecuteP
   const definite = room.label.replace(/[^ ]+$/u, 'ה$&');
   const name = room.aliases.includes(definite) ? definite : room.label;
   const message = `ג׳סיקה סיימה לנקות את ${name}.`;
+  if (level === 'inferred') return `לפי נתוני הניקוי, ${message}`;
   return level === 'simulated' ? `הדמיה בלבד. ${message}` : message;
 }
 export function renderJessicaPresentation(raw: unknown, language: 'en' | 'he'): Presentation {

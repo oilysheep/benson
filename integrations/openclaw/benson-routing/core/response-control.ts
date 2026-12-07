@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { type Admission, type NativeDispatchReadAdmission, type NativeDispatchRunAdmission, type NoRunOutcome, type TaskResult, type Response, type ResponseV3, type ResponseV4, type DomainResult, type AnyDomainResult, type RenderedOutput } from './contracts.js';
 import { type SourceAdmissionController } from './request-control.js';
-import { assertNoRunObservation } from './no-run.js';
+import { assertNoRunObservation, assertNoRunNotification } from './no-run.js';
 import { validateRenderedOutput, validateResponseEnvelope, validateResponseV3Envelope, validateResponseV4Envelope } from './legacy-response.js';
 import { assertion, boundedCopy, exhaustive, fail, freeze, plain, synchronous, type JsonValue } from './value.js';
 
@@ -309,17 +309,22 @@ export function controlActionResponse<A extends Admission>(raw: unknown, options
   if (options?.admission?.schemaVersion !== 5) fail('action_response_admission_required');
   return controlNoRunResponse(raw, options);
 }
-function controlNoRunResponse<A extends Admission>(raw: unknown, options: ReadResponseOptions<A>): ReadResponse {
+export function controlNotificationResponse<A extends Admission>(raw: unknown, options: ReadResponseOptions<A>): ReadResponse {
+  return controlNoRunResponse(raw, options, true);
+}
+function controlNoRunResponse<A extends Admission>(raw: unknown, options: ReadResponseOptions<A>, notification = false): ReadResponse {
   if (typeof options?.controller?.validateOutcome !== 'function' || typeof options.controller.assertCurrent !== 'function' ||
     typeof options.renderOutcome !== 'function') fail('read_response_dependencies_unavailable');
   const { controller, admission, renderOutcome } = options;
   const outcome = synchronous(controller.validateOutcome(admission, raw), 'read_response_validator_must_be_synchronous');
-  if (admission.schemaVersion !== 5) assertNoRunObservation(outcome, admission);
+  if (notification) assertNoRunNotification(outcome, admission);
+  else if (admission.schemaVersion !== 5) assertNoRunObservation(outcome, admission);
   if (outcome.disposition === 'suppressed' || outcome.disposition === 'reasoning-required') {
     assertion(controller.assertCurrent(admission), 'source_authority_must_be_synchronous');
     return freeze({ mode: 'suppressed', outcome, rendered: null });
   }
   const rendered = validateRenderedOutput(synchronous(renderOutcome(outcome), 'read_response_renderer_must_be_synchronous'));
+  if (notification && outcome.notification !== null && rendered.message !== outcome.notification.content) fail('notification_response_content_mismatch');
   assertion(controller.assertCurrent(admission), 'source_authority_must_be_synchronous');
   return freeze({ mode: 'deterministic', outcome, rendered });
 }

@@ -2,20 +2,27 @@ import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { pathToFileURL } from 'node:url';
-import { definePluginEntry } from 'openclaw/plugin-sdk/plugin-entry';
+import { buildJsonPluginConfigSchema, definePluginEntry, type OpenClawPluginApi } from 'openclaw/plugin-sdk/plugin-entry';
+import { normalizePluginsConfig, resolveEffectiveEnableState } from 'openclaw/plugin-sdk/plugin-config-runtime';
+import manifest from '../openclaw.plugin.json' with { type: 'json' };
 import { resolveAgentConfig, resolveAgentDir, resolveAgentWorkspaceDir, resolveDefaultModelForAgent } from 'openclaw/plugin-sdk/agent-runtime';
 import { jsonResult } from 'openclaw/plugin-sdk/tool-results';
 import { createJessicaReader } from '../../../../../agents/jessica-vacuum/lib/read-service.js';
 import { createHaReader, createHaTransport } from '../../../../../agents/jessica-vacuum/lib/adapters/ha-transport.js';
-import { authorize, loadPolicy } from '../../../../../agents/jessica-vacuum/lib/policy.js';
+import { authorize, authorizeSubject, loadPolicy } from '../../../../../agents/jessica-vacuum/lib/policy.js';
 import { resolveTrustedIdentity } from '../../../../../agents/jessica-vacuum/lib/identity.js';
 import { parseReadRequest } from '../../../../../agents/jessica-vacuum/lib/schemas.js';
 import { validateResult } from '../../../../../agents/jessica-vacuum/lib/results.js';
 import { createJessicaExecutor } from '../../../../../agents/jessica-vacuum/lib/executor.js';
+import { createJessicaCompositeSource } from '../../../../../agents/jessica-vacuum/lib/ha-read.js';
 import { createHaDevice } from '../../../../../agents/jessica-vacuum/lib/adapters/ha-device.js';
 import { loadRegistry } from '../../../../../agents/jessica-vacuum/lib/registry.js';
-import { resolveJessicaRoomAction } from '../../../../../agents/jessica-vacuum/lib/task.js';
+import { createOperationState } from '../../../../../agents/jessica-vacuum/lib/operation-state.js';
+import { createJessicaCompletionEventEntry, resolveJessicaRoomAction } from '../../../../../agents/jessica-vacuum/lib/task.js';
 import { createNativeJessicaState } from './state.js';
+import { createHaEventHostBinding, HA_EVENT_ENDPOINT } from '../../../benson-routing/adapters/openclaw/ha-event-host.js';
+import { createHaEventService } from '../../../benson-routing/adapters/openclaw/ha-event-service.js';
+import { createCompletionNotificationDelivery } from '../../../benson-routing/adapters/openclaw/completion-notification.js';
 import { currentNativeTurn } from '../../../benson-routing/adapters/openclaw/response.js';
 import { createOpenClawDomainRunCollector, observeOpenClawToolExecution } from '../../../benson-routing/adapters/openclaw/tool-execution-evidence.js';
 import { receiptDomainValue } from '../../../benson-routing/core/tool-execution-evidence.js';
@@ -23,16 +30,97 @@ import { normalizeJessicaCompletion, projectJessicaReadFacts } from './completio
 import { loadCanonicalIdentityContract } from '../../benson-reminder-tool/src/identity.js';
 import { captureJessicaRequesterDelegation, createJessicaTaskToolFactory, createJessicaReadToolFactory, resolveJessicaRequesterDelegation } from './tool.js';
 
-export default definePluginEntry({
-  id: 'benson-jessica-tool', name: 'Benson Jessica Tool',
-  description: 'Jessica deterministic status entry with trusted native Response custody.',
-  register(api) {
+type HaHost = Parameters<typeof createHaEventHostBinding>[0];
+type GrantTerms = Pick<HaHost['grant'], 'authorityRef' | 'authorityRevision' | 'expiresAt'>;
+type CompletionAuthority = Pick<HaHost['grant'], 'sourceRef' | 'subject'> & { notify: GrantTerms; reconcile?: GrantTerms };
+const configSchema = buildJsonPluginConfigSchema(manifest.configSchema);
+function completionAuthority(config: unknown): CompletionAuthority | undefined {
+  const parsed = configSchema.safeParse!(config === undefined ? {} : config);
+  if (!parsed.success) throw new Error('jessica_plugin_config_invalid');
+  return (parsed.data as { completionAuthority?: CompletionAuthority }).completionAuthority;
+}
+
+type JessicaHost = {
+  deviceFor?: (segment: number) => ReturnType<typeof createHaDevice>;
+  completionIO?: Pick<HaHost, 'loadSocket' | 'readCredential'> & {
+    transport?: Pick<ReturnType<typeof createHaTransport>, 'get'>;
+    observe?: Parameters<typeof createHaEventService>[0]['observe'];
+  };
+};
+
+export function createJessicaToolEntry({ deviceFor = segment => createHaDevice(createHaTransport(), { segments: [segment] }),
+  completionIO }: JessicaHost = {}) {
+  function register(api: OpenClawPluginApi) {
     if (api.registrationMode !== 'full' && api.registrationMode !== 'tool-discovery') return;
     // Resolve against the selected package while registration owns that root;
     // native loading may later rebind its record to a captured module root.
     const identitiesPath = api.resolvePath('../../../../agents/reminder-service/config/recipients.json');
-    const policyPath = api.resolvePath('../../../../agents/jessica-vacuum/config/policy.v1.json');
+    const policyPath = api.resolvePath('../../../../agents/jessica-vacuum/config/policy.v2.json');
     const registryPath = api.resolvePath('../../../../agents/jessica-vacuum/config/registry.v1.json');
+    let observations: ReturnType<typeof createJessicaCompositeSource> | undefined;
+    const configured = api.registrationMode === 'full' ? completionAuthority(api.pluginConfig) : undefined;
+    if (configured) {
+      const signal = api.lifecycle.signal;
+      if (!signal) throw new Error('jessica_plugin_lifecycle_unavailable');
+      const bound = structuredClone(configured);
+      const policyText = readFileSync(policyPath, 'utf8');
+      const policyConfig = loadPolicy(JSON.parse(policyText));
+      authorizeSubject(policyConfig, bound.subject, 'notify');
+      // The native snapshot is immutable. Parse once per publication, then compare
+      // the particular grant again at each existing source/effect boundary.
+      let snapshot: ReturnType<typeof api.runtime.config.current> | undefined;
+      let live: CompletionAuthority | undefined;
+      const assertGrantCurrent: NonNullable<HaHost['assertGrantCurrent']> = scope => {
+        const publishedPolicy = readFileSync(policyPath, 'utf8');
+        if (publishedPolicy !== policyText && !isDeepStrictEqual(loadPolicy(JSON.parse(publishedPolicy)), policyConfig))
+          throw new Error('jessica_completion_policy_changed');
+        const published = api.runtime.config.current();
+        if (snapshot !== published) {
+          const plugins = normalizePluginsConfig(api.runtime.config.current({ clone: true }).plugins);
+          const enabled = resolveEffectiveEnableState({ id: manifest.id, origin: 'config', config: plugins }).enabled;
+          live = enabled ? completionAuthority(plugins.entries[manifest.id]?.config) : undefined;
+          snapshot = published;
+        }
+        if (!live || scope === 'read' || live.subject !== bound.subject || live.sourceRef !== bound.sourceRef ||
+            !bound[scope] || !isDeepStrictEqual(live[scope], bound[scope])) throw new Error('jessica_completion_authority_changed');
+      };
+      const grant = (scope: 'notify' | 'reconcile', terms: GrantTerms): HaHost['grant'] => ({
+        ...terms, sourceType: 'ha', sourceRef: bound.sourceRef, domain: 'jessica-vacuum', subject: bound.subject,
+        scopes: [scope], status: 'active', cancelled: false, replayState: 'fresh', commitment: 'uncommitted' });
+      const registry = loadRegistry(JSON.parse(readFileSync(registryPath, 'utf8')));
+      const transport = completionIO?.transport ?? createHaTransport();
+      const source = createJessicaCompositeSource(registry, bound.subject, Date.now,
+        (entity, authority) => transport.get(`/api/states/${entity}`, authority));
+      observations = source;
+      const host = createHaEventHostBinding({ endpoint: HA_EVENT_ENDPOINT, subscriptionId: 1, handshakeTimeoutMs: 10_000,
+        now: Date.now, revoked: signal, grant: grant('notify', bound.notify), assertGrantCurrent,
+        ...(bound.reconcile ? { reconciliation: { grant: grant('reconcile', bound.reconcile), revoked: signal } } : {}),
+        ...(completionIO?.loadSocket ? { loadSocket: completionIO.loadSocket } : {}),
+        ...(completionIO?.readCredential ? { readCredential: completionIO.readCredential } : {}),
+        observeServiceCall: source.observeServiceCall }, 'notify');
+      const identities = loadCanonicalIdentityContract(identitiesPath);
+      const state = createOperationState(createNativeJessicaState(api.runtime.state, { signal, assertCurrent() { signal.throwIfAborted(); } }));
+      const entry = createJessicaCompletionEventEntry({ registry, policyConfig, state, now: Date.now,
+        readAuthority: host.readAuthority, readEvidence: source.readEvidence,
+        roster: { accountId: identities.accountId, approvedIds: identities.trustedRequesterIds,
+          subjectForRoute: route => loadCanonicalIdentityContract(identitiesPath).requesterForPrivateRoute(route) },
+        notification: {
+          deliver: createCompletionNotificationDelivery({ cfg: api.config, signal }),
+          readReadiness: source.readReadiness,
+          ...(host.readReconciliationAuthority ? { readReconciliationAuthority: host.readReconciliationAuthority } : {}),
+          assertPolicyCurrent(policy) {
+            signal.throwIfAborted();
+            const current = loadCanonicalIdentityContract(identitiesPath);
+            if (!isDeepStrictEqual(policy, policyConfig) ||
+                !isDeepStrictEqual(registry, loadRegistry(JSON.parse(readFileSync(registryPath, 'utf8')))) ||
+                current.accountId !== identities.accountId || !isDeepStrictEqual(current.trustedRequesterIds, identities.trustedRequesterIds))
+              throw new Error('jessica_completion_policy_changed');
+          },
+        } });
+      api.registerService(createHaEventService({ sourceRef: bound.sourceRef, connect: host.connect,
+        observe: completionIO?.observe ?? (result => api.logger.debug?.(`benson.jessica.completion ${result.outcome.disposition}`)), onSubscribed: source.onSubscribed,
+        entries: [{ domain: 'jessica-vacuum', ...entry, composite: true, entityIds: source.entityIds, prepareRequest: source.prepareRequest }] }));
+    }
     const receiptManifest = pathToFileURL(api.resolvePath('../../patches/tool-execution-receipts/manifest.json'));
     const collector = api.registrationMode === 'full'
       ? createOpenClawDomainRunCollector(api, { agentId: 'jessica-vacuum', tools: ['jessica_read'], terminalSource: 'native-seal',
@@ -164,7 +252,7 @@ export default definePluginEntry({
             } };
             return createJessicaExecutor({ registryConfig, policyConfig,
               store: createNativeJessicaState(api.runtime.state, authority),
-              driver: createHaDevice(createHaTransport(), { segments: [room.segmentId] }) });
+              driver: deviceFor(room.segmentId), ...(observations ? { hooks: { afterDispatchMarker: observations.dispatch } } : {}) });
           },
         },
         ...task ? { task } : {},
@@ -180,5 +268,8 @@ export default definePluginEntry({
         return tool.execute(callId, request, signal, onUpdate);
       } };
     } }, { name: 'jessica_task', optional: true });
-  },
-});
+  }
+  return definePluginEntry({ id: manifest.id, name: 'Benson Jessica Tool', configSchema,
+    description: 'Jessica deterministic status entry with trusted native Response custody.', register });
+}
+export default createJessicaToolEntry();

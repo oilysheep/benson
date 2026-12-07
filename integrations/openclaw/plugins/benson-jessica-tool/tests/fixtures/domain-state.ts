@@ -33,7 +33,7 @@ export function fixture(root = '.', clockSource?: () => Date) {
   let millis = Date.parse('2026-10-17T12:00:00Z');
   const clock = clockSource ?? (() => new Date(millis)), tick = () => { millis += 1_000; };
   const registry = decode(RegistrySchema, read('agents/jessica-vacuum/config/registry.v1.json'), 'fixture_registry');
-  const policy = read('agents/jessica-vacuum/config/policy.v1.json');
+  const policy = read('agents/jessica-vacuum/config/policy.v2.json');
   const map = decode(MapSchema, read('agents/jessica-vacuum/tests/fixtures/map-stage2-live.json'), 'fixture_map'); map.observedAt = clock().toISOString();
   const identity = { source: 'trusted_runtime', senderId: 'oren', channelKind: 'direct', perSenderVerified: true };
   const room = registry.rooms.find(item => item.slug === 'living_room'); if (!room) throw new Error('fixture room missing');
