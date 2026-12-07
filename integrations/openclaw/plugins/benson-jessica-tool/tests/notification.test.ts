@@ -1,0 +1,535 @@
+import type { OpenClawPluginApi, OpenClawPluginService } from 'openclaw/plugin-sdk/plugin-entry';
+import type { StateRecords, OperationCorrelation } from '../../../../../agents/jessica-vacuum/lib/operation-state.js';
+import type { Policy } from '../../../../../agents/jessica-vacuum/lib/schemas.js';
+import { plain } from '../../../benson-routing/core/value.js';
+import assert from 'node:assert/strict';
+import test, { after, type TestContext } from 'node:test';
+import { EventEmitter } from 'node:events';
+import { existsSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, join, resolve } from 'node:path';
+// Select the disposable native state/config before loading the SDK.
+const isolated = mkdtempSync(join(tmpdir(), 'benson-g5-sdk-'));
+process.env.OPENCLAW_STATE_DIR = isolated;
+process.env.OPENCLAW_CONFIG_PATH = join(isolated, 'openclaw.json');
+process.env.OPENCLAW_HOME = isolated;
+after(() => rmSync(isolated, { recursive: true, force: true }));
+const hookModule: string = 'openclaw/plugin-sdk/hook-runtime';
+const hooks: unknown = await import(hookModule);
+assert(plain(hooks) && typeof hooks.initializeGlobalHookRunner === 'function' && typeof hooks.resetGlobalHookRunner === 'function');
+const { initializeGlobalHookRunner, resetGlobalHookRunner } = hooks;
+const { sendDurableMessageBatch } = await import('openclaw/plugin-sdk/channel-outbound');
+const storeModule: string = 'openclaw/plugin-sdk/plugin-state-store-runtime';
+const nativeStore: unknown = await import(storeModule);
+assert(plain(nativeStore) && typeof nativeStore.createPluginStateKeyedStore === 'function');
+const { createPluginStateKeyedStore } = nativeStore;
+const { default: routing } = await import('../../../benson-routing/src/index.js');
+const { default: shippedEntry, createJessicaToolEntry } = await import('../src/index.js');
+const { fixture } = await import('./fixtures/domain-state.js');
+const { JESSICA_STATE_OPTIONS } = await import('../../../../../agents/jessica-vacuum/lib/operation-state.js');
+const { createJessicaCompositeSource, COMPLETION_HISTORY_ENTITY } = await import('../../../../../agents/jessica-vacuum/lib/ha-read.js');
+const { loadRegistry } = await import('../../../../../agents/jessica-vacuum/lib/registry.js');
+
+// A text-only provider at the public channel boundary. The pinned SDK owns
+// rendering, durable intents, hook dispatch, receipts and the outbound queue.
+const provider = join(isolated, 'whatsapp-provider');
+mkdirSync(provider);
+writeFileSync(join(provider, 'package.json'), JSON.stringify({ name: 'offline-whatsapp', version: '1.0.0',
+  type: 'module', openclaw: { extensions: ['./index.js'] } }));
+writeFileSync(join(provider, 'openclaw.plugin.json'), JSON.stringify({ id: 'whatsapp', channels: ['whatsapp'],
+  configSchema: { type: 'object', properties: { dir: { type: 'string' } }, additionalProperties: false } }));
+copyFileSync(new URL('./fixtures/notification-provider.js', import.meta.url), join(provider, 'index.js'));
+
+const target = '+12025550101', accountId = 'offline-account', subject = 'oren';
+const request = 'נקה את שירותי האורחים', startText = 'הניקוי בחדר שביקשת התחיל.';
+const endText = 'לפי נתוני הניקוי, ג׳סיקה סיימה לנקות את שירותי האורחים.';
+const sessionKey = 'agent:main:whatsapp:direct:offline', entity = 'vacuum.jesica_jesica';
+const iso = () => new Date().toISOString();
+
+type Host = NonNullable<Parameters<typeof createJessicaToolEntry>[0]>;
+type IO = NonNullable<Host['completionIO']>;
+type Observed = Parameters<NonNullable<IO['observe']>>[0];
+function factData(value: Observed): Record<string, unknown> {
+  const data = value.facts.data;
+  assert(plain(data));
+  return data;
+}
+type Grant = { authorityRef: string; authorityRevision: string; expiresAt: number };
+type Config = { completionAuthority?: { subject: string; sourceRef: string; notify: Grant; reconcile?: Grant } };
+type Session = { correlation: Extract<OperationCorrelation,{version:'2'}>; segment: number; dispatchedAt: string; published?: boolean; startAt?: string };
+type Fields = Record<string, unknown>;
+type Controls = { ready: boolean | 'stale' | 'revoke-during-read'; proof: boolean; duringRead?: () => void; historyOffset?: number } &
+  Partial<Record<'omitTaskEvents' | 'resetProgress' | 'remapRoom' | 'extraRow' | 'rewriteRow' | 'republish' | 'omitDock' | 'dockFirst', boolean>> &
+  Partial<Record<'progressFields' | 'returningFields' | 'terminalFields' | 'rowFields',Fields>>;
+
+// Only the host I/O ports are fixtures. Register the ordinary entries, execute their
+// native callbacks, and reopen the pinned SDK store for each durable-state assertion.
+async function setup(t: TestContext, { allowRelease = true, configure, startService = true, useShippedEntry = false }: { allowRelease?: boolean; configure?: (config: Config) => void; startService?: boolean; useShippedEntry?: boolean } = {}) {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const dir = mkdtempSync(join(isolated, 'domain-'));
+  const registered = { hooks: [], typedHooks: [] as {hookName: string; pluginId: string; handler():void}[], plugins: [] };
+  initializeGlobalHookRunner(registered);
+  t.after(() => { resetGlobalHookRunner(); });
+  const messages = () => existsSync(join(dir, 'messages')) ? readFileSync(join(dir, 'messages'), 'utf8').trim().split('\n').map(x => JSON.parse(x)) : [];
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const lifetime = new AbortController(), hooks = new Map(), tools = new Map();
+  const f = fixture('.', () => new Date()), device = structuredClone(f.evidence);
+  const sessions: Session[] = [], serviceFailures: string[] = [], controls: Controls = { ready: true, proof: true };
+  const historyEntity = 'sensor.jesica_cleaning_history', alias = 'vacuum.jesica';
+  let binding: { createTurn(input: unknown): {
+    resolve(prepare: () => Promise<{ text: string }>, invocation: unknown): Promise<unknown>;
+    beforeNativeDeliver(value: unknown, info: { kind: 'final' }): { text: string } | null
+  } } | undefined;
+  let service: OpenClawPluginService | undefined, socket: Socket,
+    nextResult: PromiseWithResolvers<Observed> | undefined, selected: Session, terminalAt: string;
+  const policy = f.policy as Policy;
+  const subjects = policy.rules.filter(rule => rule.actionClass === 'read').map(rule => rule.subject);
+  const roster = { accountId, trustedRequesterIds: subjects, recipients: subjects.map((id, i) => ({
+    id, type: 'person', channel: 'whatsapp', to: id === subject ? target : '+1202555020' + i })) };
+  const writePolicy = (value: unknown) => writeFileSync(join(dir, 'policy.v2.json'), JSON.stringify(value));
+  writePolicy(policy);
+  writeFileSync(join(dir, 'recipients.json'), JSON.stringify(roster));
+  const open = (options: typeof JESSICA_STATE_OPTIONS) => createPluginStateKeyedStore('benson-jessica-tool', {
+    ...options, env: { ...process.env, OPENCLAW_STATE_DIR: dir } });
+  const lookup = async <K extends keyof StateRecords>(key: K) => {
+    const value = await open(JESSICA_STATE_OPTIONS).lookup(key);
+    assert(plain(value), 'missing native state row ' + key);
+    return value as StateRecords[K];
+  };
+  const logger = { info() {}, warn() {}, error() {}, debug() {} };
+  const id = shippedEntry.id!, expiresAt = Date.now() + 1_800_000;
+  const pluginConfig: Config = { completionAuthority: { subject, sourceRef: 'offline-ha',
+    notify: { authorityRef: 'offline-notify', authorityRevision: '1', expiresAt },
+    ...(allowRelease ? { reconcile: { authorityRef: 'offline-release', authorityRevision: '1', expiresAt } } : {}) } };
+  configure?.(pluginConfig);
+  const pluginRoot = resolve('output/typescript/integrations/openclaw/plugins/benson-jessica-tool');
+  const cfg = { plugins: { enabled: true, allow: ['whatsapp', id], load: { paths: [provider, pluginRoot] },
+    entries: { whatsapp: { enabled: true, config: { dir } }, [id]: { enabled: true, config: pluginConfig } } }, channels: { whatsapp: { enabled: true } } };
+  let publishedConfig = cfg;
+  function publish(change: (entry: {config: Config}) => void) { const next = structuredClone(publishedConfig); change(next.plugins.entries[id]! as {config: Config}); publishedConfig = next; }
+  const api = { config: cfg, get pluginConfig() { return publishedConfig.plugins.entries[id]?.config; }, registrationMode: 'full', logger,
+    lifecycle: { signal: lifetime.signal, onDispose(fn: () => void) { lifetime.signal.addEventListener('abort', fn, { once: true }); } },
+    resolvePath(path: string) {
+      if (path.endsWith('manifest.json')) return resolve('integrations/openclaw/patches/tool-execution-receipts/manifest.json');
+      if (path.endsWith('registry.v1.json')) return resolve('agents/jessica-vacuum/config/registry.v1.json');
+      assert(['recipients.json', 'policy.v2.json'].includes(basename(path))); return join(dir, basename(path));
+    },
+    runtime: { config: { current(options?: {clone?: boolean}) { return options?.clone ? structuredClone(publishedConfig) : publishedConfig; } }, state: { openKeyedStore: open }, channel: { runtimeContexts: {
+      get() { return binding; }, register({ context }: { context: NonNullable<typeof binding> }) { assert.equal(binding, undefined); binding = context; return { dispose() { binding = undefined; } }; } } } },
+    on(name: string, fn: (...args: unknown[]) => unknown) { hooks.set(name, [...(hooks.get(name) ?? []), fn]); },
+    registerTool(factory: unknown, { name }: { name: string }) { tools.set(name, factory); },
+    registerService(value: NonNullable<typeof service>) { assert.equal(service, undefined); service = value; } };
+  class Socket extends EventEmitter {
+    constructor() { super(); socket = this; setImmediate(() => this.frame({ type: 'auth_required' })); }
+    send(raw: string, cb: () => void) {
+      const command = JSON.parse(raw); cb();
+      if (command.type === 'auth') queueMicrotask(() => this.frame({ type: 'auth_ok' }));
+      else { assert.equal(command.type, 'subscribe_events'); assert.equal(command.event_type, ['state_changed', 'dreame_vacuum_task_status', 'call_service'][command.id - 1]);
+        queueMicrotask(() => this.frame({ type: 'result', id: command.id, success: true, result: null })); }
+    }
+    frame(value: unknown) { this.emit('message', Buffer.from(JSON.stringify(value)), false); }
+    terminate() { this.emit('close'); }
+  }
+  routing.register!(api as unknown as OpenClawPluginApi);
+  function frame(id: number, event_type: string, data: unknown, at = iso(), context?: unknown) {
+    socket.frame({ type: 'event', id, event: { event_type, time_fired: at, data, ...(context ? { context } : {}) } });
+  }
+  function stateFrame(state: {entity_id: string} & Fields) { frame(1, 'state_changed', { entity_id: state.entity_id, new_state: state }); }
+  function taskFrame(status: string, completed: boolean, segment: number, extra?: Fields) {
+    frame(2, 'dreame_vacuum_task_status', { entity_id: alias, did: 'offline-device', status, completed,
+      active_segments: [segment], mop_pad: true, cleaning_mode: 'SWEEPING', ...extra });
+  }
+  function serviceFrame(service: string, data: Fields) {
+    frame(3, 'call_service', { domain: 'dreame_vacuum', service, service_data: data }, iso(), { user_id: 'offline-user', parent_id: null });
+  }
+  const historyRows = new Map();
+  function writeRow(timestamp: number, extra: Fields = {}) {
+    const row = { timestamp, cleaned_area: '1 m²', cleaning_time: '3 min', status: 'Room cleaning', completed: true, ...extra };
+    historyRows.set(timestamp, Object.fromEntries(Object.entries(row).filter(([, value]) => value !== undefined)));
+  }
+  writeRow(Math.floor(Date.now() / 1000) - 3600);
+  let published = iso();
+  function historyState() {
+    const attrs: Fields = {};
+    for (const [key, row] of historyRows) {
+      const label = new Date(key * 1000).toISOString().slice(0,16).replace('T',' ');
+      attrs[label] = row;
+    }
+    return { entity_id: historyEntity, state: new Date(Math.max(...historyRows.keys()) * 1000).toISOString(), last_updated: published, attributes: attrs };
+  }
+  function idleState(at: string) {
+    return { entity_id: entity, state: controls.ready === false ? 'cleaning' : 'docked', last_updated: at, attributes: { selected_map_id: 1, has_error: false,
+      error: 'No error', docked: true, task_status_device_observation: { value: 0, source_read_at: at }, active_segments: null,
+      cleaning_paused: 0, schedule: [], started: false, paused: false, running: false, returning: false,
+      washing: !controls.ready, washing_paused: false, drying: false, returning_to_wash: false, returning_to_wash_paused: false,
+      returning_paused: false, scheduled_clean: false } };
+  }
+  const calls = { sockets: 0, credentials: 0 };
+  const completionIO: IO = { async loadSocket() { calls.sockets++; return Socket as unknown as Awaited<ReturnType<NonNullable<IO['loadSocket']>>>; }, async readCredential() { calls.credentials++; return 'synthetic-only'; },
+    observe(value) { nextResult?.resolve(value); }, transport: { async get(path, authority) {
+    authority.assertCurrent();
+    if (path.endsWith('/' + historyEntity)) return historyState();
+    if (path.endsWith('/sensor.jesica_charging_status')) return { entity_id: 'sensor.jesica_charging_status', state: 'charging_completed', last_updated: iso() };
+    assert.equal(path, '/api/states/' + entity);
+    if (controls.ready === 'revoke-during-read') publish(entry => { delete entry.config.completionAuthority!.reconcile; });
+    if (controls.duringRead) { const interrupt = controls.duringRead; delete controls.duringRead; interrupt(); }
+    t.mock.timers.tick(10);
+    return idleState(controls.ready === 'stale' ? terminalAt : iso());
+  } } };
+  const deviceFor: NonNullable<Host['deviceFor']> = segment => ({
+    async read() { return { ...structuredClone(device), map: { ...device.map!, observedAt: iso() } }; },
+    async dispatch(step, guard) {
+      await guard.assertMutationCurrent(); guard.assertCurrent(); assert.equal(step.kind, 'command'); assert.equal(segment, 10);
+      const held = await lookup('device:jessica-vacuum');
+      t.mock.timers.tick(10);
+      assert('correlation' in held && held.correlation?.version === '2');
+      sessions.push({ correlation: held.correlation, segment, dispatchedAt: iso() });
+      if (!controls.omitTaskEvents) {
+        serviceFrame('vacuum_clean_segment', { entity_id: entity, segments: segment });
+        taskFrame('SEGMENT_CLEANING', false, segment);
+      }
+      // HA reported a pause with the previous idle sample while entering room cleaning.
+      stateFrame({ entity_id: entity, state: 'cleaning', last_updated: iso(), attributes: { has_error: false, selected_map_id: 1,
+        active_segments: [segment], paused: true, cleaning_paused: 0, started: true, running: false, cleaned_area: 0, cleaning_time: 0,
+        task_status_device_observation: { value: 0, source_read_at: new Date(Date.now() - 1000).toISOString() } } });
+      device.status = { observedAt: iso(), sourceUpdatedAt: iso(), state: 'cleaning', activeSegments: [segment], currentSegment: null };
+      device.taskStatus = { state: 'room_cleaning', observedAt: iso(), sourceUpdatedAt: iso() }; return { accepted: true };
+    } });
+  const plugin = useShippedEntry ? shippedEntry : createJessicaToolEntry({ completionIO, deviceFor });
+  plugin.register!(api as unknown as OpenClawPluginApi);
+  const ctx = { config: {}, stateDir: dir, logger, serviceHealth: {
+    reportFailure(error: unknown) { serviceFailures.push(error instanceof Error ? error.message : String(error)); nextResult?.reject(error); }, clearFailure() {} } };
+  t.after(() => { service?.stop?.(ctx); lifetime.abort(); });
+  if (startService) await service!.start(ctx);
+  async function start(id: string) {
+    const message = { Provider: 'whatsapp', Surface: 'whatsapp', AccountId: accountId, SenderId: target,
+      From: target, To: 'offline-bot', MessageSid: id, SessionKey: sessionKey, RawBody: request };
+    const ids = { agentId: 'main', sessionKey, sessionId: 'offline-session', runId: 'run-' + id, toolCallId: 'call-' + id };
+    const turn = binding!.createTurn({ ctx: message, replyOptions: {} });
+    const prepared = await turn.resolve(async () => {
+      for (const hook of hooks.get('before_tool_call')) hook({ ...ids, toolName: 'jessica_task' }, ids);
+      const tool = tools.get('jessica_task').create({ ...ids, requesterSenderId: target,
+        deliveryContext: { channel: 'whatsapp', accountId, to: target }, assertInvocationCurrent() {} });
+      const raw = await tool.execute(ids.toolCallId, { kind: 'benson.self-contained-request', version: 1, request }, lifetime.signal);
+      assert.equal(raw.details.facts.verified, true, JSON.stringify({ operation: id, facts: raw.details.facts, failures: raw.details.failures, uncertainty: raw.details.uncertainty }));
+      for (const hook of hooks.get('agent_end')) hook({ success: true }, ids);
+      return { text: 'untrusted model candidate' };
+    }, Object.freeze({ ctx: message, abortSignal: lifetime.signal }));
+    const approved = turn.beforeNativeDeliver(prepared, { kind: 'final' });
+    assert.deepEqual(approved, { text: startText }); assert.equal(turn.beforeNativeDeliver(prepared, { kind: 'final' }), null);
+    const sent = await sendDurableMessageBatch({ cfg, channel: 'whatsapp', accountId, to: target, payloads: [approved], durability: 'required' });
+    assert(sent.status === 'sent', 'offline delivery failed'); assert.equal(sent.receipt.primaryPlatformMessageId, messages().at(-1).messageId);
+    selected = sessions.at(-1)!;
+    const index = await lookup(`operation:${selected.correlation.owner.operationId}`);
+    assert(plain(index.result.data) && 'observation' in index.result.data && index.result.data.observation);
+    selected.startAt = index.result.data.observation.observedAt;
+    return selected;
+  }
+  function terminal() {
+    const progress = (extra?: Fields) => stateFrame({ entity_id: entity, state: 'cleaning', last_updated: iso(), attributes: { has_error: false, selected_map_id: 1,
+      active_segments: [selected.segment], cleaned_area: 1, cleaning_time: 1, task_status_device_observation: { value: 3, source_read_at: iso() }, ...extra } });
+    t.mock.timers.tick(60_000);
+    progress(controls.progressFields);
+    if (controls.resetProgress) { t.mock.timers.tick(1); progress({ cleaned_area: 0, cleaning_time: 0 }); t.mock.timers.tick(1); progress(); }
+    if (controls.remapRoom) {
+      const rooms = device.map!.rooms.map(room => room.id === selected.segment ? { ...room, name: 'Changed room' } : room);
+      progress({ selected_map: device.map!.mapName, rooms: { [device.map!.mapName]: rooms }, shortcuts: {} });
+    }
+    if (controls.returningFields) { t.mock.timers.tick(1); progress({ returning: true, ...controls.returningFields }); }
+    t.mock.timers.tick(120_000);
+    terminalAt = iso();
+    device.status = { observedAt: terminalAt, sourceUpdatedAt: terminalAt, state: 'docked', activeSegments: [], currentSegment: null };
+    device.taskStatus = { state: 'completed', observedAt: terminalAt, sourceUpdatedAt: terminalAt };
+  }
+  function event() {
+    nextResult = Promise.withResolvers();
+    if (controls.dockFirst) { terminalAt = iso(); stateFrame(idleState(terminalAt)); }
+    if (!selected.published && controls.proof) {
+      if (!controls.omitTaskEvents) taskFrame('CHARGING', true, selected.segment, { cleaned_area: 1, cleaning_time: 3, ...controls.terminalFields });
+      const key = Math.floor(Date.parse(selected.dispatchedAt) / 1000) + (controls.historyOffset ?? 0);
+      if (controls.extraRow) writeRow(key + 60);
+      if (controls.rewriteRow) {
+        writeRow(key, { completed: false, interrupt_reason: 'Cancelled' }); published = iso(); stateFrame(historyState());
+        t.mock.timers.tick(1000);
+      }
+      writeRow(key, controls.rowFields); published = iso(); selected.published = true;
+      stateFrame(historyState());
+    } else if (selected.published && controls.republish) {
+      published = iso(); stateFrame(historyState());
+    }
+    if (!controls.dockFirst && !controls.omitDock) { terminalAt = iso(); stateFrame(idleState(terminalAt)); }
+    return nextResult.promise;
+  }
+  return { start, terminal, event, sessions, taskFrame, serviceFrame, get messages() { return messages(); }, lookup, controls, publish, calls, serviceFailures,
+    service, startMonitoring() { return Promise.resolve(service!.start(ctx)); },
+    async restart() { service!.stop?.(ctx); service = undefined; plugin.register!(api as unknown as OpenClawPluginApi); await service!.start(ctx); },
+    loseAck() { writeFileSync(join(dir, 'lose-ack'), ''); },
+    addOutboundHook() { registered.typedHooks.push({ hookName: 'message_sending', pluginId: 'synthetic', handler() {} }); },
+    select(value: Session) { selected = value; },
+    revokeNotify() { writePolicy({ ...policy, rules: policy.rules.filter(rule => rule.actionClass !== 'notify') }); } };
+}
+
+test('the shipped entry registers the completion service for an authorized configuration', async t => {
+  const f = await setup(t, { useShippedEntry: true, startService: false });
+  assert.equal(f.service!.id, 'benson-ha-event-ingress');
+});
+
+test('the shipped entry leaves completion inactive without an explicit grant', async t => {
+  const f = await setup(t, { useShippedEntry: true, startService: false, configure: cfg => { delete cfg.completionAuthority; } });
+  assert.equal(f.service, undefined);
+});
+
+test('the shipped entry rejects a subject with only read and control permissions', async t => {
+  await assert.rejects(setup(t, { useShippedEntry: true, startService: false,
+    configure: cfg => { cfg.completionAuthority!.subject = 'ilana'; } }), /Requester is not approved/);
+});
+
+test('the shipped entry requires distinct notification and reconciliation grants', async t => {
+  await assert.rejects(setup(t, { useShippedEntry: true, startService: false,
+    configure: ({ completionAuthority: auth }) => { auth!.reconcile!.authorityRef = auth!.notify.authorityRef; } }), /ha_reconciliation_grant_invalid/);
+});
+
+test('the shipped schema rejects incomplete grant terms', () => {
+  const schema = shippedEntry.configSchema;
+  assert.equal(schema.safeParse!({}).success, true);
+  assert.equal(schema.safeParse!({ completionAuthority: { subject, sourceRef: 'offline-ha',
+    notify: { authorityRef: 'offline-notify', expiresAt: Date.now() + 60_000 } } }).success, false);
+});
+
+test('an expired notification grant fails before loading a socket or reading a credential', async t => {
+  const f = await setup(t, { startService: false, configure: cfg => { cfg.completionAuthority!.notify.expiresAt = Date.now() - 1; } });
+  await assert.rejects(f.startMonitoring(), /ha_event_service_start_failed/);
+  assert.deepEqual(f.calls, { sockets: 0, credentials: 0 });
+});
+
+test('withdrawn notification policy blocks source startup before socket and credential access', async t => {
+  const f = await setup(t, { startService: false });
+  f.revokeNotify();
+  await assert.rejects(f.startMonitoring(), /ha_event_service_start_failed/);
+  assert.deepEqual(f.calls, { sockets: 0, credentials: 0 });
+});
+
+test('a service frame during grant replacement retires its source before later frames', async t => {
+  const f = await setup(t), { correlation: { owner } } = await f.start('service-authority');
+  f.publish(entry => { entry.config.completionAuthority!.notify.authorityRevision = '2'; });
+  f.serviceFrame('vacuum_clean_segment', { entity_id: entity, segments: 10 });
+  f.publish(entry => { entry.config.completionAuthority!.notify.authorityRevision = '1'; });
+  assert.deepEqual(f.serviceFailures, ['ha_event_gap_reconciliation_required']);
+  assert.equal(f.calls.sockets, 1);
+  assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner, owner);
+  assert.deepEqual(f.messages.map(m => m.text), [startText]);
+});
+
+test('two consecutive private room requests, verified start, authorized completion, archive and guarded release', { timeout: 20_000 }, async t => {
+  const f = await setup(t), archives = [];
+  for (const n of [1, 2]) {
+    const run = await f.start('incoming-' + n), owner = run.correlation.owner;
+    if (n === 2) f.controls.terminalFields = { active_segments: [] };
+    assert.equal(owner.generation, n); assert.equal(run.correlation.origin.messageId, 'incoming-' + n);
+    const key = `operation:${owner.operationId}` as const;
+    const original = await f.lookup(key), history = await f.lookup(`request:${owner.requestKey}`);
+    f.terminal();
+    assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner, owner);
+    assert.equal(f.messages.length, 2 * n - 1);
+    const completed = await f.event();
+    assert.equal(completed.facts.verified, true);
+    assert.equal(factData(completed).completion, 'inferred'); assert.equal(factData(completed).successDependentActions, false);
+    assert.deepEqual(completed.facts.verificationScope, ['inferred_room_cleaning_completion']);
+    assert.equal(factData(completed).release, 'released'); assert.equal(factData(completed).delivery, 'confirmed');
+    const archive = await f.lookup(key);
+    assert(archive.version === '6'); assert.deepEqual(archive.result, original.result);
+    assert.deepEqual(archive.correlation, run.correlation); assert.deepEqual(await f.lookup(`request:${owner.requestKey}`), history);
+    const grant = archive.ownedCompletion.notification!;
+    assert.equal(grant.proof.version, '3'); assert.equal(grant.proof.identity.kind, 'inferred-room-history');
+    assert.equal(grant.authority.subject, subject); assert.equal(grant.proof.ownerGeneration, n);
+    assert.equal(grant.notification.content, endText); assert.equal(archive.nativeDelivery.identity, grant.notification.identity);
+    assert.equal(archive.nativeDelivery.messageId, f.messages.at(-1).messageId);
+    assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource, { generation: n, owner: null, inFlight: null, uncertain: false });
+    archives.push({ key, archive }); assert.equal(f.messages.length, n * 2);
+  }
+  assert.equal(f.sessions.length, 2); assert.notEqual(archives[0]!.key, archives[1]!.key);
+  assert.notEqual(archives[0]!.archive.nativeDelivery.intentId, archives[1]!.archive.nativeDelivery.intentId);
+  assert.notEqual(archives[0]!.archive.nativeDelivery.identity, archives[1]!.archive.nativeDelivery.identity);
+  for (const { key, archive } of archives) assert.deepEqual(await f.lookup(key), archive);
+  assert.deepEqual(f.messages.map(m => m.text), [startText, endText, startText, endText]);
+  assert.equal(new Set(f.messages.map(m => m.messageId)).size, 4);
+});
+
+test('reopen the archived first operation, reject missing and previous same-room proof for the second', { timeout: 20_000 }, async t => {
+  const f = await setup(t), first = await f.start('first');
+  f.terminal(); f.controls.ready = false; await f.event();
+  assert.equal((await f.lookup(`operation:${first.correlation.owner.operationId}`)).version, '6');
+  assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner, first.correlation.owner);
+  await f.restart(); f.controls.ready = true; const resumed = await f.event();
+  assert.equal(resumed.facts.verified, true); assert.equal(factData(resumed).delivery, 'confirmed');
+  assert.equal(factData(resumed).release, 'released'); assert.equal(resumed.content, null);
+  assert.equal((await f.lookup('device:jessica-vacuum')).resource.owner, null);
+  await f.event(); assert.equal(f.messages.length, 2);
+  const second = await f.start('second'); f.terminal(); f.controls.proof = false;
+  assert.equal((await f.event()).outcome.disposition, 'unresolved');
+  f.controls.proof = true; f.select(first);
+  assert.equal((await f.event()).outcome.disposition, 'unresolved');
+  assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner, second.correlation.owner);
+  assert.equal(f.messages.length, 3);
+});
+
+for (const fault of ['lost-ack', 'revoked-notify', 'mutable-outbound', 'stale-readiness']) {
+  test('retain exact ownership on ' + fault, { timeout: 15_000 }, async t => {
+    const f = await setup(t), { correlation: { owner } } = await f.start('fault'); f.terminal();
+    if (fault === 'revoked-notify') f.revokeNotify();
+    if (fault === 'stale-readiness') f.controls.ready = 'stale';
+    if (fault === 'lost-ack') f.loseAck();
+    if (fault === 'mutable-outbound') f.addOutboundHook();
+    if (fault === 'stale-readiness') await f.event();
+    else await assert.rejects(f.event(), /reconciliation_required/);
+    const held = await f.lookup('device:jessica-vacuum'), index = await f.lookup(`operation:${owner.operationId}`);
+    assert.deepEqual(held.resource.owner, owner);
+    assert.equal(held.version, ['lost-ack', 'stale-readiness'].includes(fault) ? '8' : '5');
+    assert.equal(index.version, fault === 'stale-readiness' ? '6' : '3');
+    assert.equal(f.sessions.length, 1); assert.equal(f.messages.length, ['lost-ack', 'stale-readiness'].includes(fault) ? 2 : 1);
+    if (fault === 'lost-ack') {
+      await f.restart(); const resumed = await f.event();
+      assert.equal(resumed.facts.verified, true); assert.equal(factData(resumed).delivery, 'unknown');
+      assert.equal(factData(resumed).release, 'awaiting_receipt'); assert.equal(resumed.effects.reconciliation.required, true);
+      assert.equal(f.messages.length, 2); assert.deepEqual(await f.lookup('device:jessica-vacuum'), held);
+    }
+  });
+}
+
+for (const allowRelease of [false, true]) {
+  test(allowRelease ? 'independent release permission revoked during readiness read' : 'notify-only grant cannot release an archived delivery', async t => {
+    const f = await setup(t, { allowRelease }), { correlation: { owner } } = await f.start('authority');
+    f.terminal();
+    if (allowRelease) { f.controls.ready = 'revoke-during-read'; await assert.rejects(f.event(), /reconciliation_required/); }
+    else {
+      const outcome = await f.event();
+      assert.equal(outcome.facts.verified, true); assert.equal(factData(outcome).release, 'awaiting_authority');
+    }
+    assert.equal((await f.lookup(`operation:${owner.operationId}`)).version, '6');
+    assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner, owner); assert.equal(f.messages.length, 2);
+  });
+}
+
+test('a replacement notification revision cannot complete an existing operation', async t => {
+  const f = await setup(t), { correlation: { owner } } = await f.start('revised-authority');
+  f.terminal(); f.publish(entry => { entry.config.completionAuthority!.notify.authorityRevision = '2'; });
+  await assert.rejects(f.event(), /reconciliation_required/);
+  assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner, owner);
+  assert.deepEqual(f.messages.map(m => m.text), [startText]);
+});
+
+test('an expired reconciliation grant preserves the delivered archive and ownership', async t => {
+  const f = await setup(t, { configure: cfg => { cfg.completionAuthority!.reconcile!.expiresAt = Date.now() + 60_000; } });
+  const { correlation: { owner } } = await f.start('expired-release');
+  f.terminal(); await assert.rejects(f.event(), /reconciliation_required/);
+  assert.equal((await f.lookup(`operation:${owner.operationId}`)).version, '6');
+  assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner, owner);
+  assert.deepEqual(f.messages.map(m => m.text), [startText, endText]);
+});
+
+test('a verified room start and a unique history record notify before dock readiness without progress or task events', async t => {
+  const f = await setup(t);
+  f.controls.omitTaskEvents = true;
+  const run = await f.start('ordinary-room');
+  t.mock.timers.tick(180_000);
+  f.controls.omitDock = true;
+  f.controls.ready = false;
+  f.controls.rowFields = { cleaned_area: undefined, cleaning_time: undefined };
+  const result = await f.event();
+  assert.equal(factData(result).completion, 'inferred');
+  assert.equal(factData(result).release, 'awaiting_readiness');
+  const archive = await f.lookup(`operation:${run.correlation.owner.operationId}`);
+  assert(archive.version === '6' && archive.ownedCompletion.notification.proof.version === '3');
+  assert.deepEqual(archive.ownedCompletion.notification.proof.start.segments, [run.segment]);
+  assert.equal(archive.ownedCompletion.notification.proof.identity.historySegment, null);
+  assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner, run.correlation.owner);
+  assert.deepEqual(f.messages.map(message => message.text), [startText, endText]);
+  f.controls.ready = true; f.controls.omitDock = false;
+  assert.equal(factData((await f.event())).release, 'released');
+  assert.equal(f.messages.length, 2);
+});
+
+test('counter resets, return transitions and cleared terminal scope allow the matching history', async t => {
+  const f = await setup(t), run = await f.start('room-hist');
+  f.controls.resetProgress = true;
+  f.controls.returningFields = { cleaned_area: 0, cleaning_time: 0 };
+  f.terminal();
+  f.taskFrame('BACK_HOME', false, run.segment);
+  f.controls.terminalFields = { active_segments: [], cleaned_area: 0, cleaning_time: 0 };
+  f.controls.rowFields = { active_segments: [run.segment], cleaned_area: '4 m²', cleaning_time: '2 min' };
+  const result = await f.event();
+  assert.equal(factData(result).completion, 'inferred');
+  assert.equal(factData(result).release, 'released');
+});
+
+test('a subscription gap permanently retires the original completion source', async () => {
+  const registry = loadRegistry(JSON.parse(readFileSync('agents/jessica-vacuum/config/registry.v1.json', 'utf8')));
+  const at = '2026-01-01T00:00:00Z', now = Date.parse(at);
+  const history = { entity_id: COMPLETION_HISTORY_ENTITY, state: at, last_updated: at,
+    attributes: { '01-01 00:00': { timestamp: now / 1000 } } };
+  const source = createJessicaCompositeSource(registry, subject, () => now, async () => history);
+  const original = new AbortController();
+  await source.onSubscribed(original.signal, () => original.signal.throwIfAborted());
+  original.abort();
+  await assert.rejects(source.onSubscribed(new AbortController().signal, () => {}), /source_already_bound/);
+});
+
+for (const fault of ['two-new-rows', 'changed-room', 'running-other-room-without-task-sample', 'history-room', 'interruption', 'current-room-pause', 'foreign-return',
+  'rewritten-history', 'duration-exceeds-window', 'late-history-start', 'republished-impossible-duration', 'room-map-change',
+  'malformed-reported-duration', 'same-room-replacement', 'restart-before-terminal']) {
+  test('composite retains custody on ' + fault, { timeout: 20_000 }, async t => {
+    const f = await setup(t), run = await f.start('contradiction');
+    if (fault === 'same-room-replacement') f.serviceFrame('vacuum_clean_segment', { entity_id: entity, segments: run.segment });
+    if (fault === 'restart-before-terminal') await f.restart();
+    if (fault === 'rewritten-history') f.controls.rewriteRow = true;
+    if (fault === 'current-room-pause') f.controls.progressFields = { paused: true, cleaning_paused: 0 };
+    if (fault === 'room-map-change') f.controls.remapRoom = true;
+    if (fault === 'republished-impossible-duration') {
+      f.controls.omitDock = true;
+      f.controls.republish = true;
+      f.controls.rowFields = { cleaning_time: '5 min' };
+    }
+    if (fault === 'two-new-rows') f.controls.extraRow = true;
+    if (fault === 'changed-room') f.controls.terminalFields = { active_segments: [12] };
+    if (fault === 'running-other-room-without-task-sample') {
+      f.controls.progressFields = { active_segments: [12], running: true, task_status_device_observation: undefined };
+    }
+    if (fault === 'history-room') f.controls.rowFields = { active_segments: [12] };
+    if (fault === 'interruption') f.controls.rowFields = { interrupt_reason: 'Cancelled' };
+    if (fault === 'late-history-start') { f.controls.historyOffset = 241; t.mock.timers.tick(300_000); }
+    if (fault === 'duration-exceeds-window') f.controls.rowFields = { cleaning_time: '40 min' };
+    if (fault === 'malformed-reported-duration') f.controls.rowFields = { cleaning_time: '-40 min' };
+    f.terminal();
+    if (fault === 'foreign-return') f.taskFrame('BACK_HOME', false, 12);
+    const outcome = await f.event();
+    assert.equal(outcome.outcome.disposition, 'unresolved');
+    if (fault === 'republished-impossible-duration') {
+      t.mock.timers.tick(180_000);
+      assert.equal((await f.event()).outcome.disposition, 'unresolved');
+    }
+    assert.equal(outcome.facts.verified, false); assert.equal(f.messages.length, 1);
+    assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner, run.correlation.owner);
+    assert.equal((await f.lookup(`operation:${run.correlation.owner.operationId}`)).version, '3');
+  });
+}
+
+test('terminal task and history from different HA entities arrive during the pending dock admission', async t => {
+  const f = await setup(t), run = await f.start('concurrent-events'); f.terminal(); f.controls.dockFirst = true;
+  const outcome = await f.event();
+  assert.equal(factData(outcome).completion, 'inferred'); assert.equal(factData(outcome).release, 'released');
+  assert.equal(f.messages.length, 2);
+  assert.equal((await f.lookup(`operation:${run.correlation.owner.operationId}`)).version, '6');
+});
+
+test('archived release after restart fences a competing command and requires fresh readiness after the new task ends', async t => {
+  const f = await setup(t), run = await f.start('release-race'); f.terminal(); f.controls.ready = false;
+  await f.event(); await f.restart(); f.controls.ready = true;
+  f.controls.duringRead = () => f.serviceFrame('vacuum_clean_segment', { entity_id: entity, segments: run.segment });
+  assert.equal(factData((await f.event())).release, 'awaiting_readiness');
+  assert.equal(factData((await f.event())).release, 'awaiting_readiness');
+  assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner, run.correlation.owner);
+  t.mock.timers.tick(1000);
+  f.taskFrame('SEGMENT_CLEANING', false, run.segment);
+  t.mock.timers.tick(180_000); f.taskFrame('CHARGING', true, run.segment, { cleaning_time: 3, cleaned_area: 1 });
+  assert.equal(factData((await f.event())).release, 'released'); assert.equal(f.messages.length, 2);
+});

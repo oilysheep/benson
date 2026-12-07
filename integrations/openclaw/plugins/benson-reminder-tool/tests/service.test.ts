@@ -103,6 +103,13 @@ test('complete list task preserves full facts/prepared content, direct and obser
   for (const record of f.state.result.matches) assert.ok(carrier.result.content.text.includes(record.content));
   assert.deepEqual(JSON.parse(JSON.stringify(carrier.result)).facts.data.matches, f.state.result.matches);
   assert.equal(Object.hasOwn(carrier.result, 'runId'), false);
+  f.state.result.matches.length = 0;
+  f.state.result.matchCount = 0;
+  const empty = await task({ operation: 'list' });
+  assert.equal(f.calls.length, 2);
+  assert.equal(empty.outcome.disposition, 'handled');
+  assert(empty.content?.state === 'usable');
+  assert.match(empty.content.text, /לא נמצאו/);
 });
 test('malformed, duplicate, unknown-version or contradictory lists fail closed without backend diagnostic disclosure', async () => {
   const f = fixture();

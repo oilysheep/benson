@@ -78,3 +78,81 @@ test('HA dispatch is allowlisted and preserves scalar/ordered collection payload
   }
   assert.equal(effects.length, 2);
 });
+
+test('device reads bind selector, task, progress, charging and home geometry to the reviewed scope', async () => {
+  const f = fixture(), at = f.clock().toISOString(), map = f.evidence.map!;
+  const entity = 'vacuum.jesica_jesica', signals: Record<string, unknown> = {};
+  const geometry = { availability: 'available', sha256: 'de38293681d645b1b6ef43435140650b0857745e22beab905b2dbd4f2e69aa7c',
+    map_id: map.mapId, device_map_list_read_at: at, saved_map_loaded_at: at, visible_segment_ids: map.rooms.map(room => room.id),
+    hidden_segment_ids: [3, 9, 15, 17], no_go_count: 1, no_mop_count: 0, virtual_wall_count: 5 };
+  const attributes = { battery: 97, active_segments: null, current_segment: 8, has_error: false, suction_level: 'Standard',
+    selected_map_id: map.mapId, selected_map: map.mapName, rooms: { [map.mapName]: map.rooms },
+    shortcuts: Object.fromEntries(map.shortcuts.map(item => [String(item.id), {id:item.id,map_id:item.mapId,tasks:item.tasks}])),
+    task_status_device_observation: {value: 0, source_read_at: at}, selected_map_geometry_observation: geometry };
+  signals[entity] = {entity_id: entity, state:'docked', last_updated:at, attributes};
+  for (const [name, state] of Object.entries({ task_status: 'completed', cleaned_area: '1', cleaning_time: '2', charging_status: 'charging' })) {
+    const id = 'sensor.jesica_' + name;
+    signals[id] = {entity_id:id, state, last_updated:at};
+  }
+  const selector = {entity_id:'select.jesica_suction_level', state:'standard', last_updated:at, attributes:{options:['standard','strong']}};
+  signals[selector.entity_id] = selector;
+  const transport = { async get(path: string) { return signals[path.slice('/api/states/'.length)]; },
+    async post() { throw Error('unexpected POST'); } };
+  const read = (scope: Parameters<typeof createHaDevice>[1]) => createHaDevice(transport, scope, f.clock).read(f.authority);
+  const home = await read({segments:[],home:true});
+  assert.equal(home.taskDevice?.value, 0);
+  assert.deepEqual(home.homeGeometry?.hiddenSegmentIds, geometry.hidden_segment_ids);
+  assert.equal(home.homeGeometry?.noGoCount, 1);
+  assert.equal(home.homeGeometry?.virtualWallCount, 5);
+  const dock = await read({segments:[10], control:'dock'});
+  assert.equal(dock.taskStatus?.state,'completed');
+  assert.equal(dock.currentArea?.value,1);
+  assert.equal(dock.currentTime?.value,2);
+  assert.equal(dock.chargingStatus?.value,'charging');
+  const suction = await read({segments:[10],suction:'strong'});
+  assert.equal(suction.settings?.suction,'standard');
+  assert.equal(suction.deviceSuction,'standard');
+  assert.deepEqual(suction.options?.suction, selector.attributes.options);
+  assert.equal(suction.settingSources?.suction?.sourceUpdatedAt,at);
+  selector.attributes.options = ['standard'];
+  await assert.rejects(read({segments:[10],suction:'strong'}));
+  attributes.has_error = true;
+  assert.equal((await read({segments:[10]})).error, 'DEVICE_ERROR_OR_UNKNOWN');
+  delete signals['sensor.jesica_task_status'];
+  await assert.rejects(read({segments:[10]}));
+});
+
+test('home, suction and controls issue only the reviewed POST and target set', async () => {
+  const f = fixture(), posts: {path:string; body:unknown}[] = [];
+  const guard = {...f.authority, async assertMutationCurrent() {}};
+  const transport = { async get() { throw Error('unexpected GET'); }, async post(path:string, body:unknown) {
+    posts.push({path,body}); return {accepted:true};
+  }};
+  const device = (scope: Parameters<typeof createHaDevice>[1]) => createHaDevice(transport, scope);
+  const cmd = (operation: 'pause'|'dock'|'clean', targetKind: 'rooms'|'home'|null, segments:number[]) =>
+    ({kind:'command' as const, operation, targetKind, segments, workflowId:null});
+  const home = device({segments:[], home:true});
+  await assert.rejects(home.dispatch(cmd('clean','rooms',[8]), guard));
+  await assert.rejects(home.dispatch(cmd('dock',null,[]), guard));
+  assert.throws(() => device({segments:[],home:true,suction:'strong'}));
+  await home.dispatch(cmd('clean','home',[]), guard);
+  const suction = device({segments:[8],suction:'strong'});
+  await assert.rejects(suction.dispatch({kind:'setting',name:'suction',value:'quiet'},guard));
+  await suction.dispatch({kind:'setting',name:'suction',value:'strong'},guard);
+  for (const operation of ['pause','dock'] as const) {
+    const driver = device({segments:[8,7,10],control:operation,...operation === 'pause' ? {pauseSets:[[8,7]]} : {}});
+    for (const ids of [[8,10],[8,7,10],[8,8],[999]]) await assert.rejects(driver.dispatch(cmd(operation,null,ids),guard));
+    if (operation === 'dock') await assert.rejects(driver.dispatch(cmd(operation,null,[7,8]),guard));
+    await driver.dispatch(cmd(operation,null,operation === 'pause' ? [7,8] : [10]),guard);
+  }
+  assert.throws(() => device({segments:[7,8],control:'dock',pauseSets:[[7,8]]}));
+  const rooms = device({segments:[7,8]});
+  for (const ids of [[8,7],[7]]) await assert.rejects(rooms.dispatch(cmd('clean','rooms',ids),guard));
+  const vacuum = {entity_id:'vacuum.jesica_jesica'};
+  assert.deepEqual(posts, [
+    {path:'/api/services/vacuum/start',body:vacuum},
+    {path:'/api/services/select/select_option',body:{entity_id:'select.jesica_suction_level',option:'strong'}},
+    {path:'/api/services/vacuum/pause',body:vacuum},
+    {path:'/api/services/vacuum/return_to_base',body:vacuum},
+  ]);
+});

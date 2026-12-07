@@ -502,7 +502,7 @@ async function monitorProof(api: OpenClawPluginApi, business: BusinessProof) {
                 phases.push('request-candidate');
                 // Load the existing owners read-only; this fixture installs no
                 // Decision provider, policy or production admission issuer.
-                const classificationUrl = 'file:///routing/classification.mjs', policyUrl = 'file:///routing/policy.mjs';
+                const classificationUrl = 'file:///routing/classification.js', policyUrl = 'file:///routing/policy.js';
                 const classification = await import(classificationUrl) as {
                   classifyCurrentMessage(options: { currentMessage: string; rubric: unknown; signal: AbortSignal;
                     evaluate: OpenClawPluginApi['runtime']['decisions']['evaluate'] }): Promise<unknown>;
