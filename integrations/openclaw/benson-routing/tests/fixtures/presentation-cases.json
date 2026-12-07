@@ -17,12 +17,12 @@
       "section": "Global user-facing date and time format / User communication"
     },
     "jessicaResultValidator": {
-      "path": "agents/jessica-vacuum/lib/results.mjs",
+      "path": "agents/jessica-vacuum/lib/results.ts",
       "export": "validateResult"
     },
     "jessicaCompletionValidator": {
-      "path": "integrations/openclaw/plugins/benson-jessica-tool/dist/completion.js",
-      "tool": "jessica_validate_completion"
+      "path": "integrations/openclaw/benson-routing/core/completion.ts",
+      "export": "settleNativeDomainCompletion"
     },
     "reminderEnvelopeOwner": {
       "path": "agents/reminder-service/AGENTS.md",
@@ -36,7 +36,7 @@
       ]
     },
     "reminderDateFormatter": {
-      "path": "shared/benson-datetime.mjs",
+      "path": "shared/benson-datetime.ts",
       "function": "formatUserDatetime"
     }
   },

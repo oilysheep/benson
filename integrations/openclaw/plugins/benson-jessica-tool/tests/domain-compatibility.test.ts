@@ -774,3 +774,13 @@ test('registry rejects widened or inconsistent verified room sets', () => {
     invalid(copy => { present(capabilityOf(copy, name).verifiedRoomSets?.[0]).rooms = [...rooms]; });
   }
 });
+
+test('room argument bounds count UTF-16 units for both read and execute requests', () => {
+  for (const room of ['a'.repeat(80), 'a'.repeat(81), '😀'.repeat(40), '😀'.repeat(41),
+    '😀'.repeat(80), '😀'.repeat(81), '\ud800'.repeat(80), '\ud800'.repeat(81)]) {
+    for (const invoke of [() => parseReadRequest({ operation: 'room_settings', room }),
+      () => parseExecuteRequest({ operation: 'clean', target: { kind: 'rooms', rooms: [room] } })]) {
+      if (room.length <= 80) assert.doesNotThrow(invoke); else assert.throws(invoke);
+    }
+  }
+});

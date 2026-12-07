@@ -108,8 +108,9 @@ export function runIsolatedFixture(target: 'native-correlation' | 'main-intercep
       '--dir', '/npm-cache-seed', '--ro-bind', join(npmCache!, '_cacache'), '/npm-cache-seed/_cacache',
       '--ro-bind', join(repo, 'integrations/openclaw/patches/whatsapp-response-controller'), '/whatsapp-response-controller',
       '--dir', '/routing',
-      ...['classification.mjs', 'policy.mjs', 'rubric.json'].flatMap(file => [
-        '--ro-bind', join(repo, 'integrations/openclaw/benson-routing', file), `/routing/${file}`,
+      '--ro-bind', join(repo, 'integrations/openclaw/benson-routing/rubric.json'), '/routing/rubric.json',
+      ...['classification.js', 'policy.js'].flatMap(file => [
+        '--ro-bind', join(emittedRoot, 'integrations/openclaw/benson-routing', file), `/routing/${file}`,
       ]),
     ] : [],
     ...target === 'whatsapp-response-delivery' ? [

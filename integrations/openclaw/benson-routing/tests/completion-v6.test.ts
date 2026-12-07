@@ -1,15 +1,17 @@
+import { bindNativeCompletion, validateNativeCompletion } from '../core/completion-control.js';
 import { unitToolEvidence } from './fixtures/tool-evidence.js';
 import { readToolExecutionEvidence, retainToolExecutionEvidence } from '../core/tool-execution-evidence.js';
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import test, { describe } from 'node:test';
+import { COMPLETION_STATUSES } from '../core/contracts.js';
 import { createHash } from 'node:crypto';
 import { createCompletionAuthority, acceptAgentCompletion, reconstructCompletion, validateCompletion,
   completionProposalSchema, settleNativeDomainCompletion, type CompletionCustody } from '../core/completion.js';
 import type { NativeDomainNoToolCompletionInput } from '../core/completion.js';
-import { MAX_BYTES, MAX_WARNINGS } from '../core/value.js';
+import { MAX_BYTES, MAX_WARNINGS, MAX_RESPONSE_RESULTS, MAX_WORKFLOW_ADMISSIONS, MAX_RENDERED_TEXT } from '../core/value.js';
 import { BOUNDED_COMPLETION_SCHEMA_VERSION, COMPLETION_SCHEMA_VERSION, CURRENT_COMPLETION_SCHEMA_VERSION,
   SUCCESSOR_COMPLETION_SCHEMA_VERSION, type Binding6, type Completion6 } from '../core/completion-contracts.js';
-import { createCompletionDomainResult, createCompletionDomainResultV3 } from '../core/domain-result.js';
+import { createCompletionDomainResult, createCompletionDomainResultV3, validateDomainResult, DOMAIN_RESULT_OUTPUT_SCHEMA } from '../core/domain-result.js';
 import { renderJessicaDomainResult } from '../../../../agents/jessica-vacuum/lib/presentation.js';
 import { createResponseV3Envelope } from '../core/legacy-response.js';
 import { controlResponse } from '../core/response-control.js';
@@ -810,4 +812,940 @@ test('v6 rejects foreign ownership, ineligible continuation/delivery, nested or 
 test('Jessica adapter rejects unknown result-version opt-in without silent legacy fallback', () => {
   const g = native(); Reflect.set(g.input, 'resultVersion', 99);
   assert.throws(() => normalizeJessicaCompletion(g.input), /domain_result_version/);
+});
+
+describe('Native completion binding', () => {
+  const parentSessionKey = 'agent:main:whatsapp:direct:oren';
+  const parentSessionId = 'native-parent-session';
+  const parentRunId = 'native-parent-turn';
+  const childRunId = 'native-child-run';
+  const childSessionKey = 'agent:jessica-vacuum:subagent:native-child';
+  const requestId = 'channel-user:v1:canonical-source';
+  const commitment = { requestId, sessionId: parentSessionId, owner: 'main', phase: 'committed' };
+  const bindingInput = { commitment, sourceTurnId: requestId, parentSessionKey,
+    parentSessionId, parentRunId, childRunId, childSessionKey,
+    executionOwner: 'jessica-vacuum', completionTarget: 'CALLER' };
+  const result = { schemaVersion: 1, domainSchemaVersion: '1', taskId: 'native-task',
+    status: 'success', domain: 'jessica-vacuum', operation: 'status', verified: true,
+    data: { observedAt: '2026-09-27T07:00:00Z' }, warnings: [], error: null,
+    pendingContext: null, messageCandidate: null };
+  const native = (binding: ReturnType<typeof bindNativeCompletion>, overrides: object = {}) => ({ binding, commitment,
+    parentSession: { sessionKey: parentSessionKey, sessionId: parentSessionId },
+    child: { runId: childRunId, childSessionKey, requesterSessionKey: parentSessionKey,
+      requesterTurnRunId: parentRunId, agentId: 'jessica-vacuum',
+      execution: { status: 'terminal', outcome: { status: 'ok' } } },
+    task: { taskId: 'native-task', runId: childRunId, childSessionKey,
+      agentId: 'jessica-vacuum', runtime: 'subagent', status: 'succeeded' },
+    result, ...overrides });
+
+  test('CALLER receives only its bound child as a structured result', () => {
+    const binding = bindNativeCompletion(bindingInput);
+    const admission = validateNativeCompletion(native(binding));
+    assert.equal(admission.destination, 'CALLER');
+    assert.equal(admission.callerRunId, parentRunId);
+    assert.deepEqual(JSON.parse(JSON.stringify(admission.result)), result);
+    assert.equal(Object.hasOwn(admission, 'recipient'), false);
+    assert.equal(validateNativeCompletion(native(binding, {
+      task: { ...native(binding).task, status: 'running' },
+    })).taskId, 'native-task');
+  });
+
+  test('direct result stays in RESPONSE_CONTROLLER handoff without Main wrapper', () => {
+    const directCommitment = { ...commitment, owner: 'jessica-vacuum' };
+    const binding = bindNativeCompletion({ ...bindingInput, commitment: directCommitment,
+      completionTarget: 'RESPONSE_CONTROLLER', parentRunId: null });
+    const admission = validateNativeCompletion(native(binding, { commitment: directCommitment,
+      child: { ...native(binding).child, requesterTurnRunId: null } }));
+    assert.equal(admission.destination, 'RESPONSE_CONTROLLER');
+    assert.equal(binding.parentRunId, null);
+    assert.throws(() => bindNativeCompletion({ ...bindingInput, commitment: directCommitment,
+      completionTarget: 'RESPONSE_CONTROLLER' }), /binding_unavailable/);
+    assert.equal(admission.callerRunId, null);
+    assert.equal(admission.result.taskId, 'native-task');
+  });
+
+  test('foreign, stale, contradictory and unverified facts cannot enter completion', () => {
+    assert.throws(() => bindNativeCompletion({ ...bindingInput, sourceTurnId: 'another' }),
+      /binding_unavailable/);
+    assert.throws(() => bindNativeCompletion({ ...bindingInput, commitment: { ...commitment,
+      sessionId: 'replaced' } }), /binding_unavailable/);
+    const binding = bindNativeCompletion(bindingInput);
+    for (const sample of [
+      { parentSession: { sessionKey: parentSessionKey, sessionId: 'replaced' } },
+      { child: { ...native(binding).child, requesterTurnRunId: 'other-turn' } },
+      { child: { ...native(binding).child, requesterSessionKey: 'agent:other:main' } },
+      { task: { ...native(binding).task, status: 'queued' } },
+      { result: { ...result, taskId: 'other-task' } },
+      { result: { ...result, verified: false } },
+    ]) assert.throws(() => validateNativeCompletion(native(binding, sample)));
+  });
+});
+
+describe('Completion v5 reader', () => {
+  // Synthetic trusted-owner inputs exercise the inactive contract, not host custody.
+  const copy = (value: unknown) => JSON.parse(JSON.stringify(value));
+  const response = { state: 'usable', text: 'Cleaning started.', language: 'en' };
+  const facts = (changes: Record<string, unknown> = {}): Record<string, unknown> => ({ status: 'success', domain: 'jessica-vacuum',
+    domainSchemaVersion: '1', operation: 'clean', verified: true,
+    verificationScope: ['command_started'], data: { operationId: 'original-operation', started: true },
+    warnings: [], error: null, effects: [{ kind: 'command_started', operationId: 'original-operation' }],
+    uncertainty: [{ kind: 'physical_completion_not_established' }], pendingContext: null, ...changes });
+  const caller = (changes = {}) => ({ runId: 'main-run', runGeneration: 1, agentId: 'main',
+    sessionKey: 'agent:main:owner', sessionId: 'main-session', sessionGeneration: 1, ...changes });
+  const binding = (changes = {}) => ({ inputId: 'original-input', admissionId: 'admission-2',
+    conversationId: 'conversation-1', conversationGeneration: 1,
+    runId: 'domain-run', runGeneration: 1, agentId: 'jessica-vacuum',
+    sessionKey: 'agent:jessica-vacuum:child', sessionId: 'domain-session', sessionGeneration: 1,
+    domain: 'jessica-vacuum', taskId: 'task-1', caller: caller(), completionTarget: 'CALLER',
+    authorizationId: 'original-grant', parentContinuation: { eligible: true, reason: null },
+    deliveryPolicy: { eligible: false, reason: null }, ...changes });
+  const evidence = (changes = {}) => ({ schemaVersion: SUCCESSOR_COMPLETION_SCHEMA_VERSION,
+    kind: 'domain-task', binding: binding(), knownFacts: facts(), results: [],
+    coverage: 'complete', gaps: [], origin: 'agent', ...changes });
+  function accepted(native = evidence(), userResponse: unknown = response) {
+    const authority = createCompletionAuthority(native);
+    const record = native.origin === 'runtime' ? reconstructCompletion(authority) :
+      acceptAgentCompletion({ schemaVersion: SUCCESSOR_COMPLETION_SCHEMA_VERSION,
+        kind: native.kind, facts: native.knownFacts, userResponse }, authority);
+    assert.equal(record.schemaVersion, 5);
+    return { record, authority };
+  }
+  function child(index: number, changes: Record<string, unknown> & { binding?: object } = {}, userResponse: unknown = response) {
+    return accepted(evidence({ ...changes, binding: binding({ inputId: `input-${index}`,
+      admissionId: `admission-${index}`, runId: `domain-run-${index}`, taskId: `task-${index}`,
+      sessionKey: `agent:jessica-vacuum:${index}`, sessionId: `session-${index}`, ...changes.binding }) }), userResponse);
+  }
+  function main(results: unknown[] = [], changes: Record<string, unknown> & { binding?: object; knownFacts?: object } = {}) {
+    return accepted(evidence({ ...changes, kind: 'agent-run',
+      binding: binding({ ...caller(), admissionId: 'main-admission', taskId: null, domain: null,
+        caller: null, completionTarget: 'RESPONSE_CONTROLLER',
+        parentContinuation: { eligible: false, reason: null },
+        deliveryPolicy: { eligible: true, reason: null }, ...changes.binding }),
+      knownFacts: facts({ domain: null, domainSchemaVersion: null, operation: null,
+        verified: results.length ? true : 'not_applicable',
+        verificationScope: results.length ? ['retained_domain_results'] : [],
+        data: { answer: 'Owner-authored answer' }, effects: [], uncertainty: [], ...changes.knownFacts }), results }));
+  }
+  function roundTrip({ record, authority }: ReturnType<typeof accepted>) {
+    assert.deepEqual(copy(validateCompletion(copy(record), authority)), copy(record));
+    assert.ok(Object.isFrozen(record));
+  }
+
+  test('validated domain Run projects the same Domain Result structure without lifecycle fields', () => {
+    const value = accepted(evidence({ knownFacts: facts({ effects: [] }) }));
+    const result = createCompletionDomainResult(value.record, value.authority);
+    assert.deepEqual(Object.keys(result).sort(), Object.keys(DOMAIN_RESULT_OUTPUT_SCHEMA.properties).sort());
+    assert.equal(result.executionMode, 'agentic');
+    assert.equal(result.kind, 'benson.domain-result');
+    assert.equal(result.outcome.status, 'success');
+    assert.deepEqual(copy(result.content), response);
+    assert.deepEqual(copy(result.facts.data), copy(value.record.facts.data));
+    for (const key of ['binding', 'completion', 'runId', 'authorizationId']) assert.equal(Object.hasOwn(result, key), false);
+    assert.ok(Object.isFrozen(result.facts.data));
+    assert.throws(() => createCompletionDomainResult({ ...value.record, executionMode: 'deterministic' },
+      value.authority), /completion_shape/);
+    const different = accepted(evidence({ binding: binding({ runId: 'different-run' }) }));
+    assert.throws(() => createCompletionDomainResult(value.record, different.authority), /binding_mismatch/);
+    assert.throws(() => createCompletionDomainResult(value.record, {}), /authority_required/);
+    const workflow = main();
+    assert.throws(() => createCompletionDomainResult(workflow.record, workflow.authority), /version_or_kind/);
+  });
+
+  test('Domain Result retains business outcome when reporting fails and never invents a version', () => {
+    const knownFacts = facts({ effects: [], verified: 'unknown', verificationScope: [] });
+    delete knownFacts.verified;
+    delete knownFacts.domainSchemaVersion;
+    const value = accepted(evidence({ knownFacts, origin: 'runtime' }));
+    const result = createCompletionDomainResult(value.record, value.authority);
+    assert.equal(value.record.completion.outcome, 'FAILED');
+    assert.equal(result.outcome.status, 'success');
+    assert.equal(result.facts.verified, 'unknown');
+    assert.equal(result.domain, 'jessica-vacuum');
+    assert.equal(result.domainSchemaVersion, null);
+    assert.deepEqual(copy(result.evidence.gaps), copy(value.record.completion.gaps));
+    assert.equal(result.content?.state, 'unavailable');
+    assert.throws(() => validateDomainResult({ ...copy(result), evidence: { observations: [], gaps: [] } }),
+      /version_missing|semantics/);
+    const unrelated = copy(result);
+    unrelated.evidence.gaps = [{ code: 'UNRELATED', path: 'other', detail: 'Other problem' }];
+    assert.throws(() => validateDomainResult(unrelated), /version_missing|semantics/);
+  });
+
+  test('known and possible effects retain domain-owned details; missing effects require reconciliation', () => {
+    const value = accepted();
+    assert.throws(() => createCompletionDomainResult(value.record, value.authority), /projection_required/);
+    for (const status of ['known', 'possible']) {
+      const result = createCompletionDomainResult(value.record, value.authority, {
+        projectEffects: details => ({ status, refs: ['original-operation'], details,
+          reconciliation: { required: status === 'possible', reason: status === 'possible' ? 'DOMAIN_RECONCILIATION' : null } }),
+      });
+      assert.deepEqual(copy(result.effects.details), copy(value.record.facts.effects));
+      assert.deepEqual(copy(result.uncertainty), copy(value.record.facts.uncertainty));
+    }
+    assert.throws(() => createCompletionDomainResult(value.record, value.authority, {
+      projectEffects: () => ({ status: 'none', refs: [], details: [], reconciliation: { required: false, reason: null } }),
+    }), /details_mismatch/);
+    assert.throws(() => createCompletionDomainResult(value.record, value.authority, {
+      projectEffects: async details => ({ details }),
+    }), /synchronous/);
+    const knownFacts = facts(); delete knownFacts.effects;
+    const incomplete = accepted(evidence({ knownFacts, origin: 'runtime' }));
+    const result = createCompletionDomainResult(incomplete.record, incomplete.authority);
+    assert.equal(result.effects.status, 'possible');
+    assert.equal(result.effects.reconciliation.required, true);
+    assert.deepEqual(copy(result.effects.refs), []);
+    assert.throws(() => validateDomainResult({ ...copy(result), effects: {
+      status: 'none', refs: [], details: [], reconciliation: { required: false, reason: null } } }), /effects_evidence/);
+  });
+
+  test('not_applicable recovery preserves missing effects without claiming no effects', () => {
+    const knownFacts = facts({ status: 'not_applicable', verified: 'not_applicable', verificationScope: [] });
+    delete knownFacts.effects;
+    const value = accepted(evidence({ knownFacts, origin: 'runtime' }));
+    const result = createCompletionDomainResult(value.record, value.authority);
+    assert.equal(result.outcome.status, 'not_applicable');
+    assert.equal(result.facts.verified, 'not_applicable');
+    assert.equal(result.effects.status, 'possible');
+    assert.equal(result.effects.reconciliation.required, true);
+    assert.deepEqual(copy(result.evidence.gaps), copy(value.record.completion.gaps));
+    const unrelated = copy(result);
+    unrelated.evidence.gaps = [{ code: 'FACT_NOT_ESTABLISHED', path: 'facts.error', detail: 'Error missing' }];
+    assert.throws(() => validateDomainResult(unrelated), /domain_result_semantics/);
+    const known = copy(unrelated);
+    known.effects = { status: 'known', refs: ['original-operation'], details: [{ kind: 'command_started' }],
+      reconciliation: { required: false, reason: null } };
+    assert.throws(() => validateDomainResult(known), /domain_result_semantics/);
+  });
+
+  test('Domain Result preserves partial, unknown, clarification and failure without claiming success', () => {
+    const pendingContext = { schemaVersion: 1, value: { question: 'Which room?' },
+      binding: { requesterId: 'owner', conversationId: 'conversation-1' }, expiresAt: '2026-10-12T00:00:00Z' };
+    for (const status of ['partial', 'unknown', 'clarification_required', 'failure', 'not_applicable']) {
+      const value = accepted(evidence({ knownFacts: facts({ status, effects: [],
+        verified: status === 'not_applicable' ? 'not_applicable' : false,
+        verificationScope: [], error: status === 'failure' ? { code: 'DOMAIN_FAILURE' } : null,
+        pendingContext: status === 'clarification_required' ? pendingContext : null }) }));
+      const result = createCompletionDomainResult(value.record, value.authority);
+      assert.equal(result.outcome.status, status);
+      assert.deepEqual(copy(result.pendingContext), copy(value.record.facts.pendingContext));
+      assert.deepEqual(copy(result.failures.domain), copy(value.record.facts.error));
+    }
+  });
+
+  test('v5 is explicit; legacy versions/defaults and no-Run contracts are separate', () => {
+    assert.equal(COMPLETION_SCHEMA_VERSION, 3);
+    assert.equal(CURRENT_COMPLETION_SCHEMA_VERSION, 4);
+    assert.equal(SUCCESSOR_COMPLETION_SCHEMA_VERSION, 5);
+    for (const schemaVersion of [1, 2, 7, '5', null, undefined]) {
+      assert.throws(() => createCompletionAuthority(evidence({ schemaVersion })), /version_or_kind/);
+    }
+    const { schemaVersion: _omitted, ...implicit } = evidence();
+    assert.throws(() => createCompletionAuthority(implicit), /binding_shape/);
+    for (const kind of ['final-workflow', 'benson.no-run', 'benson.source-input']) {
+      assert.throws(() => createCompletionAuthority(evidence({ kind })), /native_evidence_invalid/);
+    }
+    const { authority } = accepted();
+    assert.throws(() => validateCompletion({ schemaVersion: 1, kind: 'benson.no-run' }, authority));
+  });
+
+  test('direct domain Run settles without a workflow/final wrapper or extra child', () => {
+    const value = accepted(evidence({ binding: binding({ caller: null,
+      completionTarget: 'RESPONSE_CONTROLLER', parentContinuation: { eligible: false, reason: null },
+      deliveryPolicy: { eligible: true, reason: null } }) }));
+    roundTrip(value);
+    assert.equal(value.record.kind, 'domain-task');
+    assert.equal(value.record.results.length, 0);
+    assert.equal(value.record.completion.outcome, 'NORMAL');
+    assert.deepEqual(copy(value.record.facts), facts());
+    assert.deepEqual(copy(value.record.userResponse), response);
+  });
+
+  test('headless actual Runs settle with neither continuation nor outbound eligibility', () => {
+    for (const origin of ['agent', 'runtime']) {
+      const value = accepted(evidence({ origin, binding: binding({ conversationId: null,
+        conversationGeneration: null, caller: null, completionTarget: 'NATIVE',
+        parentContinuation: { eligible: false, reason: 'NO_PARENT' },
+        deliveryPolicy: { eligible: false, reason: 'NO_NOTIFICATION_GRANT' } }) }));
+      roundTrip(value);
+      assert.equal(value.record.completion.outcome, origin === 'agent' ? 'NORMAL' : 'RECOVERED');
+      assert.equal(value.record.facts.status, 'success');
+      assert.equal(value.record.binding.deliveryPolicy.eligible, false);
+    }
+    roundTrip(main([], { origin: 'runtime', binding: { conversationId: null,
+      conversationGeneration: null, completionTarget: 'NATIVE',
+      deliveryPolicy: { eligible: false, reason: 'HEADLESS' } } }));
+  });
+
+  test('revoked parent/outbound eligibility does not erase settlement or possible effects', () => {
+    for (const completionTarget of ['CALLER', 'RESPONSE_CONTROLLER', 'NATIVE']) {
+      const value = accepted(evidence({ origin: 'runtime', coverage: 'incomplete',
+        binding: binding({ completionTarget,
+          parentContinuation: { eligible: false, reason: 'PARENT_CANCELLED' },
+          deliveryPolicy: { eligible: false, reason: 'AUTHORITY_REVOKED' } }),
+        knownFacts: facts({ effects: [{ kind: 'command_possible', operationId: 'original-operation' }] }) }));
+      roundTrip(value);
+      assert.equal(value.record.completion.outcome, 'FAILED');
+      assert.equal(value.record.facts.status, 'success');
+      assert.deepEqual(copy(value.record.facts.effects), [{ kind: 'command_possible', operationId: 'original-operation' }]);
+      assert.equal(value.record.userResponse.state, 'unavailable');
+    }
+  });
+
+  test('eligibility policies and trusted routing cannot redirect or invent a parent', () => {
+    for (const changes of [
+      { caller: null }, { caller: caller({ runId: 'domain-run' }) },
+      { caller: { ...caller(), workflowId: 'old-workflow' } },
+      { completionTarget: 'NATIVE' },
+      { deliveryPolicy: { eligible: true, reason: null } },
+      { parentContinuation: { eligible: 'true', reason: null } },
+      { parentContinuation: { eligible: false, reason: 'untyped reason' } },
+      { deliveryPolicy: { eligible: false } }, { completionTarget: 'AGENT_CHOSEN' },
+      { conversationId: null }, { conversationGeneration: null },
+    ]) assert.throws(() => accepted(evidence({ binding: binding(changes) })));
+    // A retained parent identity alone does not make a continuation eligible.
+    roundTrip(accepted(evidence({ binding: binding({ completionTarget: 'NATIVE',
+      parentContinuation: { eligible: false, reason: 'PARENT_TERMINAL' } }) })));
+  });
+
+  test('removed lifecycle fields are rejected in v5 without changing vendor program IDs', () => {
+    for (const field of ['workflowId', 'membershipRevision', 'acceptedIntentRevision',
+      'admissionSequence', 'role', 'finality', 'membershipState']) {
+      assert.throws(() => accepted(evidence({ binding: { ...binding(), [field]: 'obsolete' } })), /binding_shape/);
+    }
+    for (const field of ['workflow', 'semantics']) {
+      assert.throws(() => accepted({ ...evidence(), [field]: null }), /native_evidence_shape/);
+    }
+    const value = accepted(evidence({ knownFacts: facts({ data: { workflowId: 'vendor-saved-program' } }) }));
+    roundTrip(value);
+    assert.equal(copy(value.record.facts.data).workflowId, 'vendor-saved-program');
+  });
+
+  test('trusted input/domain/Run binding and original operation survive distinct fresh Runs', () => {
+    const first = accepted();
+    const second = accepted(evidence({ binding: binding({ runId: 'fresh-domain-run', runGeneration: 2,
+      sessionId: 'fresh-session', sessionGeneration: 2 }) }));
+    for (const value of [first, second]) {
+      roundTrip(value);
+      assert.equal(value.record.binding.inputId, 'original-input');
+      assert.equal(value.record.binding.authorizationId, 'original-grant');
+      assert.equal(copy(value.record.facts.data).operationId, 'original-operation');
+    }
+    for (const key of ['inputId', 'admissionId', 'authorizationId', 'runId', 'sessionId', 'taskId', 'agentId']) {
+      assert.throws(() => accepted(evidence({ binding: binding({ [key]: null }) })));
+      const forged = copy(first.record); forged.binding[key] = 'foreign';
+      assert.throws(() => validateCompletion(forged, first.authority));
+    }
+    assert.throws(() => accepted(evidence({ binding: binding({ domain: 'reminder' }) })), /domain_binding/);
+    assert.throws(() => accepted(evidence({ knownFacts: facts({ domain: 'reminder',
+      domainSchemaVersion: 'legacy-unversioned' }) })), /domain_binding/);
+    const reminder = accepted(evidence({ binding: binding({ domain: 'reminder', agentId: 'reminder-service' }),
+      knownFacts: facts({ domain: 'reminder', domainSchemaVersion: 'legacy-unversioned', operation: 'create' }) }));
+    roundTrip(reminder);
+  });
+
+  test('Main aggregates exact independently bound domain Run results, without membership or anchoring', () => {
+    const results = Array.from({ length: 16 }, (_, i) => child(i));
+    const value = main(results);
+    roundTrip(value);
+    assert.equal(value.record.kind, 'agent-run');
+    assert.equal(value.record.results.length, 16);
+    assert.deepEqual(copy(value.record.results), results.map(value => copy(value.record)));
+    // Distinct input/admission identities are retained; none is a first-member anchor.
+    assert.equal(value.record.binding.admissionId, 'main-admission');
+    assert.equal(value.record.results[0]?.binding.admissionId, 'admission-0');
+    assert.throws(() => main([...results, child(16)]), /native_evidence_invalid/);
+    assert.throws(() => main([results[0], results[0]]), /duplicate_task/);
+    assert.throws(() => main([results[0], child(1, { binding: { runId: 'domain-run-0' } })]), /duplicate_run/);
+    roundTrip(main()); // A Main answer need not manufacture a domain child Run.
+  });
+
+  test('child-to-parent correlation checks the full original native tuple', () => {
+    for (const key of ['runId', 'runGeneration', 'agentId', 'sessionKey', 'sessionId', 'sessionGeneration']) {
+      const foreign = caller({ [key]: key.endsWith('Generation') ? 2 : `foreign-${key}` });
+      assert.throws(() => main([child(1, { binding: { caller: foreign } })]), /result_correlation/);
+    }
+    for (const changes of [{ conversationId: 'foreign-conversation' }, { conversationGeneration: 2 },
+      { caller: null, completionTarget: 'NATIVE', parentContinuation: { eligible: false, reason: null } }]) {
+      assert.throws(() => main([child(1, { binding: changes })]), /result_correlation/);
+    }
+    // Reporting a retained child is independent of permission to continue its parent.
+    roundTrip(main([child(1, { binding: { completionTarget: 'NATIVE',
+      parentContinuation: { eligible: false, reason: 'PARENT_TERMINAL' } } })]));
+  });
+
+  test('owner-authored facts, native handles and completion quality cannot be forged', () => {
+    const { record, authority } = accepted();
+    assert.throws(() => validateCompletion(record, {}), /native_completion_authority_required/);
+    const proposal = { schemaVersion: 5, kind: 'domain-task', facts: facts(), userResponse: response };
+    assert.throws(() => acceptAgentCompletion({ ...proposal, binding: binding() }, authority), /agent_completion_shape/);
+    assert.throws(() => acceptAgentCompletion({ ...proposal, facts: facts({ effects: [] }) }, authority), /evidence_mismatch/);
+    for (const change of [(value: ReturnType<typeof accepted>["record"]) => { value.facts.effects = []; }, (value: ReturnType<typeof accepted>["record"]) => { value.facts.data = { invented: true }; },
+      (value: ReturnType<typeof accepted>["record"]) => { value.completion.outcome = 'RECOVERED'; },
+      (value: ReturnType<typeof accepted>["record"]) => { value.binding.deliveryPolicy.eligible = true; }]) {
+      const forged = copy(record); change(forged);
+      assert.throws(() => validateCompletion(forged, authority));
+    }
+    assert.throws(() => reconstructCompletion(authority), /origin_mismatch/);
+    const schema = completionProposalSchema(authority);
+    assert.equal(schema.properties.schemaVersion.const, 5);
+    assert.equal(schema.properties.kind.const, 'domain-task');
+    assert.equal(Reflect.get(schema, "additionalProperties"), false);
+    assert.equal(Object.hasOwn(schema.properties, 'binding'), false);
+  });
+
+  test('FAILED reconstruction retains known facts when evidence fields are missing', () => {
+    for (const field of ['domain', 'domainSchemaVersion', 'verificationScope', 'error', 'pendingContext']) {
+      const knownFacts = facts(); delete knownFacts[field];
+      assert.throws(() => accepted(evidence({ knownFacts })), /evidence_insufficient/);
+      const value = accepted(evidence({ origin: 'runtime', knownFacts }));
+      roundTrip(value);
+      assert.equal(value.record.completion.outcome, 'FAILED');
+      assert.equal(value.record.facts.status, 'success');
+      assert.deepEqual(copy(value.record.facts.effects), facts().effects);
+      assert.ok(value.record.completion.gaps.some(gap => gap.path === `facts.${field}`));
+    }
+  });
+
+  test('missing facts cannot relax the domain/schema established by the trusted binding', () => {
+    for (const [domain, agentId, schema, foreignDomain, foreignSchema] of [
+      ['jessica-vacuum', 'jessica-vacuum', '1', 'reminder', 'legacy-unversioned'],
+      ['reminder', 'reminder-service', 'legacy-unversioned', 'jessica-vacuum', '1'],
+    ]) {
+      for (const coverage of ['complete', 'incomplete']) {
+        const ownerBinding = binding({ domain, agentId });
+        const knownFacts = facts({ domain, domainSchemaVersion: foreignSchema });
+        delete knownFacts.domain; // Exact failing shape: only the domain fact is absent.
+        const original = copy(knownFacts);
+        assert.throws(() => accepted(evidence({ origin: 'runtime', coverage,
+          binding: ownerBinding, knownFacts })), /completion_domain_version/);
+        assert.deepEqual(knownFacts, original); // Reject without rewriting effects or facts.
+        const otherMissing = facts({ domain: foreignDomain, domainSchemaVersion: schema });
+        delete otherMissing.domainSchemaVersion;
+        assert.throws(() => accepted(evidence({ origin: 'runtime', coverage,
+          binding: ownerBinding, knownFacts: otherMissing })), /completion_domain_binding/);
+        const valid = facts({ domain, domainSchemaVersion: schema }); delete valid.domain;
+        const value = accepted(evidence({ origin: 'runtime', coverage,
+          binding: ownerBinding, knownFacts: valid }));
+        roundTrip(value);
+        assert.equal(value.record.completion.outcome, 'FAILED');
+        assert.equal(value.record.facts.domainSchemaVersion, schema);
+        assert.deepEqual(copy(value.record.facts.effects), valid.effects);
+      }
+    }
+  });
+
+  test('business outcome and completion quality remain independent through recovery', () => {
+    const scenarios = [facts(), facts({ status: 'partial', verified: false }),
+      facts({ status: 'failure', verified: false, error: { code: 'COMMAND_REJECTED' } }),
+      facts({ status: 'unknown', verified: 'unknown', uncertainty: [{ kind: 'effect_possible' }] })];
+    for (const knownFacts of scenarios) {
+      for (const coverage of ['complete', 'incomplete']) {
+        const value = accepted(evidence({ origin: 'runtime', coverage, knownFacts }));
+        roundTrip(value);
+        assert.equal(value.record.facts.status, knownFacts.status);
+        assert.deepEqual(copy(value.record.facts.effects), knownFacts.effects);
+        assert.equal(value.record.completion.outcome, coverage === 'complete' ? 'RECOVERED' : 'FAILED');
+        const forged = copy(value.record); forged.userResponse = response;
+        assert.throws(() => validateCompletion(forged, value.authority), /runtime_response_mismatch/);
+      }
+    }
+  });
+
+  test('malformed submissions cannot hide effects; independent reconstruction does not replay work', () => {
+    const recovered = accepted(evidence({ origin: 'runtime', coverage: 'incomplete' }));
+    const malformed = copy(recovered.record); delete malformed.userResponse;
+    assert.throws(() => validateCompletion(malformed, recovered.authority), /completion_shape/);
+    roundTrip(recovered);
+    assert.deepEqual(copy(reconstructCompletion(recovered.authority).facts.effects), facts().effects);
+    const failedChild = child(1, { origin: 'runtime', coverage: 'incomplete' });
+    assert.throws(() => main([failedChild]), /evidence_insufficient/);
+    const parent = main([failedChild], { origin: 'runtime' });
+    roundTrip(parent);
+    assert.equal(parent.record.completion.outcome, 'FAILED');
+    assert.deepEqual(copy(parent.record.results[0]), copy(failedChild.record));
+    assert.ok(parent.record.completion.gaps.some(gap => gap.code === 'CHILD_COMPLETION_INCOMPLETE'));
+  });
+
+  test('success cannot hide a failed business result or fabricate proof of empty execution', () => {
+    const failed = child(1, { knownFacts: facts({ status: 'failure', verified: false, error: { code: 'FAILED_COMMAND' } }) });
+    assert.throws(() => main([failed]), /success_hides_result/);
+    assert.throws(() => main([], { knownFacts: { verified: true, verificationScope: ['invented_execution'] } }),
+      /empty_execution_proof/);
+    roundTrip(main([failed], { knownFacts: { status: 'failure', verified: false, error: { code: 'DOMAIN_FAILED' } } }));
+  });
+
+  test('completion response budgets and malformed candidates fail closed', () => {
+    const { authority } = accepted();
+    const proposal = (userResponse: unknown) => ({ schemaVersion: 5, kind: 'domain-task', facts: facts(), userResponse });
+    for (const userResponse of [null, {}, { ...response, text: '' }, { ...response, text: ' ' },
+      { ...response, text: 'x'.repeat(4097) }, { ...response, language: 'xx' }, { state: 'unavailable' }]) {
+      assert.throws(() => acceptAgentCompletion(proposal(userResponse), authority));
+    }
+    roundTrip(accepted(evidence(), { ...response, text: 'x'.repeat(4096) }));
+  });
+
+  test('v5 preserves 256 KiB/depth-16 components and lossless 16-result aggregate capacity', () => {
+    const limit = 262144;
+    for (const origin of ['agent', 'runtime']) {
+      // The constructor also reserves its canonical recovery wording. Use the
+      // same wording so the final record itself reaches the component boundary.
+      const childAt = (length: number) => child(0, { origin, knownFacts: facts({
+        data: { segments: [...Array(15).fill('x'.repeat(16384)), 'x'.repeat(length)] } }) },
+        { state: 'unavailable', reason: { code: 'RUNTIME_WORDING_UNAVAILABLE',
+          detail: 'No owner-authored usable message is retained.' } });
+      let low = 0, high = 16384;
+      while (low < high) {
+        const middle = Math.ceil((low + high) / 2);
+        try { childAt(middle); low = middle; }
+        catch (error) { assert(error instanceof Error); assert.match(error.message, /json_bytes_exceeded/); high = middle - 1; }
+      }
+      const boundary = childAt(low);
+      assert.equal(Buffer.byteLength(JSON.stringify(boundary.record)), limit);
+      const projected = createCompletionDomainResult(boundary.record, boundary.authority, {
+        projectEffects: details => ({ status: 'known', refs: [], details,
+          reconciliation: { required: false, reason: null } }),
+      });
+      assert.deepEqual(copy(projected.facts.data), copy(boundary.record.facts.data));
+      assert.throws(() => childAt(low + 1), /json_bytes_exceeded/);
+      roundTrip(boundary);
+      const results = Array.from({ length: 16 }, (_, i) => child(i, { origin,
+        knownFacts: facts({ data: { segments: Array(15).fill('x'.repeat(16384)) } }) }));
+      const aggregate = main(results, { origin });
+      assert.ok(Buffer.byteLength(JSON.stringify(aggregate.record)) > 16 * 245760);
+      assert.ok(Buffer.byteLength(JSON.stringify(aggregate.record)) <= limit * 17 + 15);
+      roundTrip(aggregate);
+      assert.deepEqual(copy(aggregate.record.results), results.map(value => copy(value.record)));
+      // Child component depth 16 embeds losslessly at aggregate depth 18.
+      const deepAt = (depth: number) => {
+        let data: object = { effect: 'known' };
+        for (let i = 0; i < depth; i++) data = { nested: data };
+        return child(0, { origin, knownFacts: facts({ data }) });
+      };
+      roundTrip(main([deepAt(13)], { origin }));
+      assert.throws(() => deepAt(14), /json_too_deep/);
+    }
+  });
+
+  test('unknown domain versions, bounds and mixed completion generations cannot be upgraded silently', () => {
+    for (const changes of [{ domainSchemaVersion: 'future' },
+      { effects: Array.from({ length: 65 }, () => ({ kind: 'known' })) },
+      { uncertainty: Array.from({ length: 65 }, () => ({ kind: 'possible' })) }]) {
+      assert.throws(() => accepted(evidence({ knownFacts: facts(changes) })));
+    }
+    const result = child(1);
+    const downgraded = copy(result.record); downgraded.schemaVersion = 4;
+    assert.throws(() => validateCompletion(downgraded, result.authority));
+    assert.throws(() => main([{ record: downgraded, authority: result.authority }]));
+  });
+});
+
+describe('Version 3 and 4 completion recovery readers', () => {
+  const plain = (value: unknown) => JSON.parse(JSON.stringify(value));
+  const newFacts = (changes: Record<string,unknown> = {}) => ({ status: 'success', domain: 'jessica-vacuum',
+    domainSchemaVersion: '1', operation: 'clean', verified: true,
+    verificationScope: ['command_started'], data: { operationId: 'op-1', started: true },
+    warnings: [], error: null, effects: [{ kind: 'command_started', operationId: 'op-1' }],
+    uncertainty: [{ kind: 'physical_completion_not_established' }], pendingContext: null, ...changes });
+  const newBinding = (changes: Record<string,unknown> = {}) => ({ requestId: 'request-r02', workflowId: 'workflow-r02',
+    runId: 'run-r02', agentId: 'jessica-vacuum', sessionKey: 'agent:main:oren',
+    sessionId: 'session-r02', generation: 1, taskId: 'task-r02', callerRunId: 'caller-r02',
+    completionTarget: 'CALLER', finality: false, authorizationId: 'authorization-r02',
+    deliveryPolicy: { eligible: false, reason: null }, ...changes });
+  const unavailableResponse = { state: 'unavailable', reason: {
+    code: 'OWNER_MESSAGE_UNAVAILABLE', detail: 'Owner did not retain wording.' } };
+  const nativeEvidence = (changes: Record<string,unknown> = {}) => ({ kind: 'domain-task', binding: newBinding(),
+    knownFacts: newFacts(), results: [], coverage: 'complete', gaps: [], origin: 'agent', ...changes });
+  const proposal = (changes: Record<string,unknown> = {}) => ({ schemaVersion: COMPLETION_SCHEMA_VERSION,
+    kind: 'domain-task', facts: newFacts(), userResponse: { state: 'usable', text: 'Cleaning started.', language: 'en' },
+    ...changes });
+
+  const p02Facts = (changes: Record<string,unknown> = {}) => ({ status: 'success', domain: 'jessica-vacuum',
+    domainSchemaVersion: '1', operation: 'clean', verified: true,
+    verificationScope: ['command_started'], data: { operationId: 'operation-1', started: true },
+    warnings: [{ code: 'LIMITED_SCOPE' }], error: null,
+    effects: [{ kind: 'command_started', operationId: 'operation-1' }],
+    uncertainty: [{ kind: 'physical_completion_not_established' }], pendingContext: null, ...changes });
+
+  const p02Binding = (changes: Record<string,unknown> = {}) => ({ conversationId: 'conversation-1', conversationGeneration: 1,
+    admissionId: 'admission-1', admissionSequence: 1, workflowId: 'workflow-1',
+    membershipRevision: 1, acceptedIntentRevision: 1, runId: 'domain-run-1', runGeneration: 1,
+    agentId: 'jessica-vacuum', sessionKey: 'agent:jessica-vacuum:child-1', sessionId: 'child-session-1',
+    sessionGeneration: 1, taskId: 'task-1', role: 'domain-task',
+    caller: { workflowId: 'workflow-1', runId: 'original-owner-run', runGeneration: 1,
+      agentId: 'main', sessionKey: 'agent:main:owner', sessionId: 'owner-session', sessionGeneration: 1 },
+    completionTarget: 'CALLER', finality: false, authorizationId: 'authorization-1',
+    deliveryPolicy: { eligible: false, reason: null }, ...changes });
+
+  type BindingInput = ReturnType<typeof p02Binding>;
+  type EvidenceOptions = {binding?: BindingInput; knownFacts?: ReturnType<typeof p02Facts>} & Record<string,unknown>;
+  type Options = {binding?: Record<string,unknown>; facts?: Record<string,unknown>; evidence?: EvidenceOptions; userResponse?: unknown};
+  function p02Evidence(changes: EvidenceOptions = {}) {
+    const binding = changes.binding ?? p02Binding();
+    return { schemaVersion: CURRENT_COMPLETION_SCHEMA_VERSION,
+      kind: binding.role === 'domain-task' ? 'domain-task' : 'final-workflow', binding,
+      knownFacts: p02Facts(), results: [], coverage: 'complete', gaps: [], origin: 'agent',
+      workflow: { workflowId: binding.workflowId, conversationId: binding.conversationId,
+        conversationGeneration: binding.conversationGeneration, membershipRevision: binding.membershipRevision,
+        acceptedIntentRevision: binding.acceptedIntentRevision, membershipState: binding.finality ? 'closed' : 'open',
+        admissions: [{ admissionId: binding.admissionId, sequence: binding.admissionSequence }] },
+      semantics: binding.role === 'workflow-final' ? { ownerRunId: binding.runId,
+        ownerRunGeneration: binding.runGeneration, acceptedIntentRevision: binding.acceptedIntentRevision,
+        coverage: 'complete', value: (changes.knownFacts ?? p02Facts()).data } : null, ...changes };
+  }
+
+  function p02Accepted(native: ReturnType<typeof p02Evidence>, userResponse: unknown = { state: 'usable', text: 'Cleaning started.', language: 'en' }) {
+    const authority = createCompletionAuthority(native);
+    const record = native.origin === 'runtime' ? reconstructCompletion(authority) : acceptAgentCompletion({
+      schemaVersion: CURRENT_COMPLETION_SCHEMA_VERSION, kind: native.kind, facts: native.knownFacts, userResponse,
+    }, authority);
+    assert(record.schemaVersion === 4);
+    return { record, authority };
+  }
+
+  function p02Child(taskId: string, options: Options = {}) {
+    const binding = p02Binding({ taskId, runId: `run-${taskId}`, sessionKey: `agent:domain:${taskId}`,
+      sessionId: `session-${taskId}`, ...options.binding });
+    return p02Accepted(p02Evidence({ binding, knownFacts: p02Facts(options.facts),
+      ...options.evidence }), options.userResponse);
+  }
+
+  function p02Workflow(results: {record: ReturnType<typeof validateCompletion>; authority: ReturnType<typeof createCompletionAuthority>}[] = [], options: Options = {}) {
+    const binding = p02Binding({ taskId: null, role: 'workflow-final', runId: 'final-owner-run',
+      agentId: 'main', sessionKey: 'agent:main:owner', sessionId: 'owner-session',
+      caller: null, completionTarget: 'RESPONSE_CONTROLLER', finality: true,
+      deliveryPolicy: { eligible: true, reason: null }, ...options.binding });
+    const knownFacts = p02Facts({ domain: null, domainSchemaVersion: null, operation: null,
+      verified: results.length ? true : 'not_applicable',
+      verificationScope: results.length ? ['retained_child_results'] : [],
+      data: { answer: results.length ? 'Requested work started.' : 'Hello.' },
+      warnings: [], effects: [], uncertainty: [], ...options.facts });
+    return p02Accepted(p02Evidence({ binding, knownFacts, results, ...options.evidence }),
+      options.userResponse ?? { state: 'usable', text: results.length ? 'Requested work started.' : 'Hello.', language: 'en' });
+  }
+
+  test('R02 business statuses are independent of runtime finalization outcomes', () => {
+    const cases = {
+      success: newFacts(),
+      failure: newFacts({ status: 'failure', verified: false, verificationScope: [], error: { code: 'DEVICE_UNAVAILABLE' } }),
+      partial: newFacts({ status: 'partial', verified: false, verificationScope: [], error: { code: 'ROOM_FAILED' } }),
+      unknown: newFacts({ status: 'unknown', verified: 'unknown', verificationScope: [] }),
+      not_applicable: newFacts({ status: 'not_applicable', verified: 'not_applicable', verificationScope: [], effects: [] }),
+      clarification_required: newFacts({ status: 'clarification_required', verified: false, verificationScope: [], effects: [],
+        pendingContext: { schemaVersion: 1, value: { room: 'ambiguous', evidenceId: 'native-evidence-1' },
+          binding: { requesterId: 'oren', conversationId: 'agent:main:oren' }, expiresAt: '2026-09-29T12:00:00Z' } }),
+    };
+    for (const status of COMPLETION_STATUSES) {
+      const facts = cases[status];
+      const normalAuthority = createCompletionAuthority(nativeEvidence({ knownFacts: facts }));
+      const normal = acceptAgentCompletion(proposal({ facts }), normalAuthority);
+      const recoveryAuthority = createCompletionAuthority(nativeEvidence({ knownFacts: facts, origin: 'runtime' }));
+      const recovered = reconstructCompletion(recoveryAuthority);
+      const failedAuthority = createCompletionAuthority(nativeEvidence({ knownFacts: facts, origin: 'runtime', coverage: 'incomplete' }));
+      const failed = reconstructCompletion(failedAuthority);
+      for (const [record, authority, outcome] of [[normal, normalAuthority, 'NORMAL'],
+        [recovered, recoveryAuthority, 'RECOVERED'], [failed, failedAuthority, 'FAILED']] as const) {
+        assert.equal(record.facts.status, status);
+        assert.equal(record.completion.outcome, outcome);
+        assert.deepEqual(plain(record.facts), plain(facts));
+        assert.deepEqual(plain(validateCompletion(plain(record), authority)), plain(record));
+        if (outcome !== 'NORMAL') {
+          const injected = plain(record); injected.userResponse = proposal().userResponse;
+          assert.throws(() => validateCompletion(injected, authority), /runtime_response_mismatch/);
+        }
+      }
+    }
+  });
+
+  test('R02 missing meaning produces an evidence-preserving FAILED report, no guesses', () => {
+    const knownFacts = newFacts(); Reflect.deleteProperty(knownFacts, 'data');
+    const native = nativeEvidence({ knownFacts, origin: 'runtime' });
+    const authority = createCompletionAuthority(native);
+    native.knownFacts.effects.length = 0; // Native input is copied before any later change.
+    const failed = reconstructCompletion(authority);
+    assert.equal(failed.completion.outcome, 'FAILED');
+    assert.equal(failed.facts.status, 'success');
+    assert.equal(failed.facts.data, null);
+    assert.equal(failed.facts.effects.length, 1);
+    assert.ok(failed.completion.gaps.some((gap) => gap.path === 'facts.data'));
+    const forged = plain(failed); forged.completion = { outcome: 'RECOVERED', gaps: [] };
+    assert.throws(() => validateCompletion(forged, authority), /evidence_insufficient/);
+    assert.throws(() => createCompletionAuthority(nativeEvidence({ knownFacts })), /evidence_insufficient/);
+    const emptyAuthority = createCompletionAuthority(nativeEvidence({ knownFacts: {}, origin: 'runtime', coverage: 'incomplete' }));
+    const empty = reconstructCompletion(emptyAuthority);
+    assert.equal(empty.facts.status, 'unknown');
+    assert.equal(empty.facts.domain, null);
+    assert.equal(empty.facts.verified, 'unknown');
+    assert.equal(empty.completion.outcome, 'FAILED');
+    assert.throws(() => createCompletionAuthority(nativeEvidence({ binding: newBinding({ runId: null }), origin: 'runtime' })), /binding_identity/);
+  });
+
+  test('P02 v3 and v4 are strict transition readers, never implicit upgrades', () => {
+    const oldAuthority = createCompletionAuthority(nativeEvidence());
+    const oldRecord = acceptAgentCompletion(proposal(), oldAuthority);
+    const native = p02Evidence({ knownFacts: plain(oldRecord.facts) });
+    const { record, authority } = p02Accepted(native, plain(oldRecord.userResponse));
+    assert.equal(record.schemaVersion, 4);
+    assert.deepEqual(plain(record.facts), plain(oldRecord.facts));
+    assert.deepEqual(plain(record.userResponse), plain(oldRecord.userResponse));
+    assert.throws(() => validateCompletion(record, oldAuthority));
+    assert.throws(() => validateCompletion(oldRecord, authority));
+    for (const schemaVersion of [0, 1, 2, 5, '4', null]) {
+      assert.throws(() => createCompletionAuthority({ ...native, schemaVersion }));
+      assert.throws(() => acceptAgentCompletion({ schemaVersion, kind: native.kind,
+        facts: native.knownFacts, userResponse: oldRecord.userResponse }, authority), /version_or_kind/);
+    }
+    const noVersion = { ...native }; Reflect.deleteProperty(noVersion,'schemaVersion');
+    assert.throws(() => createCompletionAuthority(noVersion), /native_evidence_shape/);
+    const noResponse = { schemaVersion: 4, kind: 'domain-task', facts: native.knownFacts };
+    assert.throws(() => acceptAgentCompletion(noResponse, authority), /agent_completion_shape/);
+    assert.throws(() => acceptAgentCompletion({ ...noResponse, userResponse: null }, authority), /user_response_required/);
+  });
+
+  test('P02 every trusted identity and revision survives round-trip and rejects forgery', () => {
+    const native = p02Evidence();
+    const { record, authority } = p02Accepted(native);
+    assert.deepEqual(plain(validateCompletion(plain(record), authority)), plain(record));
+    for (const key of Object.keys(record.binding)) {
+      const forged = plain(record);
+      const value = forged.binding[key];
+      forged.binding[key] = typeof value === 'number' ? value + 1 : typeof value === 'boolean' ? !value : 'forged';
+      assert.throws(() => validateCompletion(forged, authority), key);
+    }
+    for (const fake of [{}, plain(authority), native]) {
+      assert.throws(() => validateCompletion(record, fake), /native_completion_authority_required/);
+    }
+    const restoredAuthority = createCompletionAuthority(p02Evidence());
+    assert.deepEqual(plain(validateCompletion(plain(record), restoredAuthority)), plain(record));
+    const model = { schemaVersion: 4, kind: 'domain-task', facts: p02Facts(), userResponse: record.userResponse };
+    for (const key of ['binding', 'workflow', 'semantics', 'completion', 'results']) {
+      assert.throws(() => acceptAgentCompletion({ ...model, [key]: plain(Reflect.get(native,key) ?? {}) }, authority), /agent_completion_shape/);
+    }
+  });
+
+  test('P02 membership evidence is ordered, complete, and mandatory for trusted references', () => {
+    const native = p02Evidence();
+    const changes = [
+      { workflowId: 'foreign' }, { conversationGeneration: 2 }, { membershipRevision: 2 },
+      { acceptedIntentRevision: 2 }, { admissions: [] },
+      { admissions: [{ admissionId: 'other', sequence: 1 }] },
+      { admissions: [{ admissionId: 'admission-1', sequence: 2 }] },
+      { admissions: [{ admissionId: 'admission-1', sequence: 1 }, { admissionId: 'admission-1', sequence: 2 }] },
+      { admissions: [{ admissionId: 'other', sequence: 2 }, { admissionId: 'admission-1', sequence: 1 }] },
+    ];
+    for (const change of changes) {
+      assert.throws(() => createCompletionAuthority({ ...native, workflow: { ...native.workflow, ...change } }));
+    }
+    for (const key of ['workflow', 'semantics']) {
+      const absent = { ...native }; Reflect.deleteProperty(absent,key);
+      assert.throws(() => createCompletionAuthority(absent), /native_evidence_shape/);
+    }
+    const admissions = Array.from({ length: MAX_WORKFLOW_ADMISSIONS }, (_, index) =>
+      ({ admissionId: `admission-${index + 1}`, sequence: index + 1 }));
+    createCompletionAuthority({ ...native, workflow: { ...native.workflow, admissions } });
+    assert.throws(() => createCompletionAuthority({ ...native, workflow: { ...native.workflow,
+      admissions: [...admissions, { admissionId: 'overflow', sequence: MAX_WORKFLOW_ADMISSIONS + 1 }] } }), /admissions_count/);
+    assert.equal(Object.hasOwn(p02Accepted(native).record, 'workflow'), false);
+  });
+
+  test('P02 roles use trusted task/workflow authority rather than fixed agent names', () => {
+    for (const agentId of ['jessica-vacuum', 'future-approved-agent']) {
+      const { record } = p02Accepted(p02Evidence({ binding: p02Binding({ agentId }) }));
+      assert.equal(record.kind, 'domain-task');
+    }
+    for (const change of [{ role: 'workflow-final' }, { taskId: null }, { sessionGeneration: 0 },
+      { runGeneration: 0 }, { caller: null }, { finality: true }]) {
+      assert.throws(() => createCompletionAuthority(p02Evidence({ binding: p02Binding(change) })));
+    }
+    const caller = p02Binding().caller;
+    assert.throws(() => createCompletionAuthority(p02Evidence({ binding: p02Binding({
+      caller: { ...caller, workflowId: 'foreign' } }) })), /caller_binding/);
+    assert.throws(() => createCompletionAuthority(p02Evidence({ knownFacts: p02Facts({ domainSchemaVersion: '2' }) })), /domain_version/);
+    const reminder = p02Accepted(p02Evidence({ knownFacts: p02Facts({ domain: 'reminder',
+      domainSchemaVersion: 'legacy-unversioned', operation: 'create' }),
+      binding: p02Binding({ agentId: 'reminder-service' }) })).record;
+    assert.equal(reminder.facts.domainSchemaVersion, 'legacy-unversioned');
+  });
+
+  test('P02 response and pending provenance remain explicit and bounded', () => {
+    const native = p02Evidence();
+    const authority = createCompletionAuthority(native);
+    const model = { schemaVersion: 4, kind: 'domain-task', facts: native.knownFacts };
+    for (const userResponse of [{ state: 'usable', text: '', language: 'en' },
+      { state: 'usable', text: 'x'.repeat(MAX_RENDERED_TEXT + 1), language: 'en' },
+      { state: 'unavailable' }, { state: 'missing' }]) {
+      assert.throws(() => acceptAgentCompletion({ ...model, userResponse }, authority));
+    }
+    for (const userResponse of [unavailableResponse,
+      { state: 'usable', text: 'א'.repeat(MAX_RENDERED_TEXT), language: 'he' }]) {
+      assert.deepEqual(plain(acceptAgentCompletion({ ...model, userResponse }, authority).userResponse), userResponse);
+    }
+    const unicodeResponse = { state: 'usable', text: '🧹'.repeat(MAX_RENDERED_TEXT / 2), language: 'en' };
+    const unicode = acceptAgentCompletion({ ...model, userResponse: unicodeResponse }, authority).userResponse;
+    assert(unicode.state === 'usable');
+    assert.equal(unicode.text.length, MAX_RENDERED_TEXT);
+    assert.throws(() => acceptAgentCompletion({ ...model, userResponse: {
+      ...unicodeResponse, text: unicodeResponse.text + '🧹' } }, authority), /candidate_invalid/);
+    const pendingContext = { schemaVersion: 1, value: { question: 'Which room?', evidenceId: 'admission-1' },
+      binding: { requesterId: 'oren', conversationId: 'conversation-1' }, expiresAt: '2026-10-04T12:00:00Z' };
+    const nativePending = p02Evidence({ knownFacts: p02Facts({ status: 'clarification_required', verified: false,
+      verificationScope: [], effects: [], pendingContext }) });
+    const pendingRecord = p02Accepted(nativePending).record;
+    assert.deepEqual(plain(pendingRecord.facts.pendingContext), pendingContext);
+    assert.throws(() => createCompletionAuthority({ ...nativePending, knownFacts: { ...nativePending.knownFacts,
+      pendingContext: { ...pendingContext, binding: { ...pendingContext.binding, conversationId: 'foreign' } } } }), /pending_conversation/);
+  });
+
+  test('P02 opaque native generations retain exact values and types without a Benson counter', () => {
+    const original = p02Binding();
+    const binding = p02Binding({ conversationGeneration: 'conversation-incarnation',
+      runGeneration: 'run-incarnation', sessionGeneration: 'session-incarnation',
+      caller: { ...original.caller, runGeneration: 'caller-run-incarnation', sessionGeneration: 'caller-session-incarnation' } });
+    const { record, authority } = p02Accepted(p02Evidence({ binding }));
+    assert.deepEqual(plain(record.binding), binding);
+    assert.deepEqual(plain(validateCompletion(plain(record), authority)), plain(record));
+    for (const key of ['conversationGeneration', 'runGeneration', 'sessionGeneration']) {
+      for (const value of [null, false, 0, -1, '', {}, 'x'.repeat(513)]) {
+        assert.throws(() => createCompletionAuthority(p02Evidence({ binding: { ...binding, [key]: value } })), /binding_generation/);
+      }
+    }
+    const numeric = p02Accepted(p02Evidence()).record;
+    const coerced = plain(numeric); coerced.binding.runGeneration = '1';
+    assert.throws(() => validateCompletion(coerced, createCompletionAuthority(p02Evidence())), /native_binding_mismatch/);
+  });
+
+  test('P02 joined admissions and separate execution sessions share one trusted workflow', () => {
+    const first = p02Child('first-task');
+    const second = p02Child('second-task', { binding: { admissionId: 'admission-2', admissionSequence: 2,
+      membershipRevision: 2, acceptedIntentRevision: 2, runGeneration: 2, sessionGeneration: 2 } });
+    const workflow = { workflowId: 'workflow-1', conversationId: 'conversation-1', conversationGeneration: 1,
+      membershipRevision: 3, acceptedIntentRevision: 2, membershipState: 'closed', admissions: [
+        { admissionId: 'admission-1', sequence: 1 }, { admissionId: 'admission-2', sequence: 2 },
+      ] };
+    const { record, authority } = p02Workflow([first, second], { binding: {
+      membershipRevision: 3, acceptedIntentRevision: 2 }, evidence: { workflow } });
+    assert.equal(record.schemaVersion, 4);
+    assert.equal(record.results[1]!.binding.admissionId, 'admission-2');
+    assert.notEqual(record.results[0]!.binding.sessionId, record.results[1]!.binding.sessionId);
+    assert.notEqual(record.binding.runId, record.results[0]!.binding.caller!.runId);
+    assert.deepEqual(plain(record.results), [plain(first.record), plain(second.record)]);
+    assert.deepEqual(plain(validateCompletion(plain(record), authority)), plain(record));
+    assert.equal(Object.hasOwn(record.binding, 'admissions'), false);
+    assert.throws(() => p02Workflow([first, second], { binding: {
+      admissionId: 'admission-2', admissionSequence: 2, membershipRevision: 3, acceptedIntentRevision: 2 },
+      evidence: { workflow } }), /final_admission_not_anchor/);
+  });
+
+  test('P02 final workflows accept bounded 0/1/many/max collections and preserve outcomes', () => {
+    for (const count of [0, 1, 3, MAX_RESPONSE_RESULTS]) {
+      const children = Array.from({ length: count }, (_, index) => p02Child(`task-${index}`));
+      for (const origin of ['agent', 'runtime']) {
+        const { record, authority } = p02Workflow(children, { evidence: { origin } });
+        assert.equal(record.results.length, count);
+        assert.equal(record.completion.outcome, origin === 'agent' ? 'NORMAL' : 'RECOVERED');
+        assert.deepEqual(plain(record.results), children.map((child) => plain(child.record)));
+        assert.deepEqual(plain(validateCompletion(plain(record), authority)), plain(record));
+      }
+    }
+    assert.throws(() => p02Workflow(Array.from({ length: MAX_RESPONSE_RESULTS + 1 }, (_, i) => p02Child(`overflow-${i}`))), /native_evidence_invalid/);
+    const child = p02Child('duplicate');
+    assert.throws(() => p02Workflow([child, child]), /duplicate_task/);
+    assert.throws(() => p02Workflow([], { facts: { verified: true, verificationScope: ['unproven'] } }), /empty_execution_proof/);
+    const future = p02Workflow([], { binding: { agentId: 'future-workflow-owner' } }).record;
+    assert.equal(future.kind, 'final-workflow');
+  });
+
+  test('P02 final acceptance rejects foreign, future, and unjoined child bindings', () => {
+    for (const binding of [{ workflowId: 'foreign' }, { conversationId: 'foreign' },
+      { conversationGeneration: 2 }, { membershipRevision: 2 }, { acceptedIntentRevision: 2 },
+      { admissionId: 'unjoined', admissionSequence: 2 },
+      { caller: { ...p02Binding().caller, agentId: 'foreign-owner' } }]) {
+      const child = p02Child('foreign-task', { binding: { ...binding,
+        ...(binding.workflowId ? { caller: { ...p02Binding().caller, workflowId: binding.workflowId } } : {}) } });
+      assert.throws(() => p02Workflow([child]));
+    }
+    const authority = createCompletionAuthority(nativeEvidence());
+    const oldChild = {authority, record: acceptAgentCompletion(proposal(),authority)};
+    assert.throws(() => p02Workflow([oldChild]));
+    const native = p02Evidence({ binding: p02Binding({ role: 'workflow-final', taskId: null,
+      caller: null, completionTarget: 'RESPONSE_CONTROLLER', finality: true }),
+      knownFacts: p02Facts({ domain: null, domainSchemaVersion: null, operation: null }) });
+    assert.throws(() => createCompletionAuthority({ ...native, workflow: {
+      ...native.workflow, membershipState: 'open' } }), /membership_not_closed/);
+  });
+
+  test('P02 child facts cannot reconstruct missing owner semantics or accepted intent', () => {
+    const child = p02Child('known-success');
+    for (const semantics of [null, { ownerRunId: 'final-owner-run', ownerRunGeneration: 1,
+      acceptedIntentRevision: 1, coverage: 'incomplete', value: null }]) {
+      const { record } = p02Workflow([child], { evidence: { origin: 'runtime', semantics } });
+      assert.equal(record.completion.outcome, 'FAILED');
+      assert.equal(record.facts.status, 'success');
+      assert.deepEqual(plain(record.results[0]), plain(child.record));
+      assert.ok(record.completion.gaps.some((gap) => gap.code === 'WORKFLOW_SEMANTICS_NOT_ESTABLISHED'));
+      assert.throws(() => p02Workflow([child], { evidence: { semantics } }), /evidence_insufficient/);
+    }
+    for (const change of [{ ownerRunId: 'stale' }, { ownerRunGeneration: 2 }, { acceptedIntentRevision: 2 }]) {
+      assert.throws(() => p02Workflow([child], { evidence: { origin: 'runtime', semantics: {
+        ownerRunId: 'final-owner-run', ownerRunGeneration: 1, acceptedIntentRevision: 1,
+        coverage: 'complete', value: { answer: 'Requested work started.' }, ...change } } }), /semantic_binding_mismatch/);
+    }
+    const complete = p02Workflow([child], { evidence: { origin: 'runtime' } }).record;
+    assert.equal(complete.completion.outcome, 'RECOVERED');
+    assert.equal(complete.facts.status, 'success');
+  });
+
+  test('P02 semantic coverage cannot replace the retained owner meaning itself', () => {
+    const child = p02Child('known-child');
+    for (const value of [null, {}]) {
+      const { record } = p02Workflow([child], { facts: { data: value }, evidence: { origin: 'runtime',
+        semantics: { ownerRunId: 'final-owner-run', ownerRunGeneration: 1, acceptedIntentRevision: 1,
+          coverage: 'complete', value } } });
+      assert.equal(record.completion.outcome, 'FAILED');
+      assert.deepEqual(plain(record.results[0]), plain(child.record));
+      assert.ok(record.completion.gaps.some((gap) => gap.code === 'WORKFLOW_SEMANTICS_NOT_ESTABLISHED'));
+    }
+    assert.throws(() => p02Workflow([child], { evidence: { origin: 'runtime', semantics: {
+      ownerRunId: 'final-owner-run', ownerRunGeneration: 1, acceptedIntentRevision: 1,
+      coverage: 'complete', value: { answer: 'Invented owner meaning.' } } } }), /semantic_evidence_mismatch/);
+  });
+
+  test('P02 composed byte bounds preserve every accepted large caller result', () => {
+    const data = { segments: Array(9).fill('x'.repeat(16384)) };
+    for (const [origin, coverage] of [['agent', 'complete'], ['runtime', 'complete'], ['runtime', 'incomplete']]) {
+      for (const count of [1, 3, MAX_RESPONSE_RESULTS]) {
+        const children = Array.from({ length: count }, (_, index) => p02Child(`large-${index}`, {
+          facts: { data }, evidence: { origin, coverage },
+        }));
+        const { record, authority } = p02Workflow(children, { evidence: { origin } });
+        assert.equal(record.completion.outcome, children[0]!.record.completion.outcome);
+        assert.deepEqual(plain(record.results), children.map(child => plain(child.record)));
+        assert.ok(Buffer.byteLength(JSON.stringify(record)) <= (count + 1) * 256 * 1024 + count - 1);
+        assert.deepEqual(plain(validateCompletion(plain(record), authority)), plain(record));
+      }
+    }
+    const small = p02Child('small');
+    assert.throws(() => p02Workflow([small], { facts: {
+      data: { segments: Array(16).fill('x'.repeat(16300)) },
+    }, userResponse: { state: 'usable', text: '\\'.repeat(4096), language: 'en' } }), /json_bytes_exceeded/);
+  });
+
+  test('P02 direct final projection preserves source facts, outcome, wording, and cancellation', () => {
+    for (const [origin, coverage] of [['agent', 'complete'], ['runtime', 'complete'], ['runtime', 'incomplete']]) {
+      const child = p02Child('direct-task', { binding: { caller: null,
+        completionTarget: 'RESPONSE_CONTROLLER', finality: true,
+        deliveryPolicy: { eligible: false, reason: 'CANCELLED' } }, evidence: { origin, coverage } });
+      const binding = { ...plain(child.record.binding), role: 'direct-final', taskId: null };
+      const knownFacts = { ...plain(child.record.facts), domain: null, domainSchemaVersion: null, operation: null };
+      const native = p02Evidence({ binding, knownFacts, results: [child], origin, semantics: null });
+      const { record, authority } = p02Accepted(native, plain(child.record.userResponse));
+      assert.equal(record.completion.outcome, child.record.completion.outcome);
+      assert.deepEqual(plain(record.results[0]), plain(child.record));
+      assert.deepEqual(plain(record.userResponse), plain(child.record.userResponse));
+      assert.equal(record.binding.deliveryPolicy.eligible, false);
+      assert.deepEqual(plain(validateCompletion(plain(record), authority)), plain(record));
+      assert.throws(() => createCompletionAuthority({ ...native, knownFacts: { ...knownFacts, data: { invented: true } } }), /direct_facts/);
+      const forged = plain(record); forged.userResponse = { state: 'usable', text: 'Rewritten.', language: 'en' };
+      assert.throws(() => validateCompletion(forged, authority), /direct_response/);
+    }
+  });
 });

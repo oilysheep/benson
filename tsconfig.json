@@ -18,6 +18,8 @@
   },
   "include": [
     "shared/**/*.ts",
+    "integrations/openclaw/patches/*.test.ts",
+    "agents/jessica-vacuum/tests/**/*.ts",
     "integrations/openclaw/benson-routing/**/*.ts",
     "integrations/openclaw/plugins/*/src/**/*.ts",
     "integrations/openclaw/plugins/*/tests/**/*.ts",
