@@ -237,7 +237,7 @@
 +		await writeCredsJsonAtomically(authDir, state.creds, bensonObserve);
  	};
 +	diagnostic.event('stage-entered', 'version');
- 	const { version } = await fetchLatestBaileysVersion();
+ 	const version = await resolveWaWebVersion(sessionLogger);
  	const waWebSocketUrl = resolveWaWebSocketUrl(opts.waWebSocketUrl) ?? resolveEnvWaWebSocketUrl();
  	const fetchAgent = createNodeProxyAgent({
 @@ -355,6 +525,7 @@

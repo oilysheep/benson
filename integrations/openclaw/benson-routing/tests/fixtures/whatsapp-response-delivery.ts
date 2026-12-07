@@ -1410,12 +1410,18 @@ globalThis.__diagnosticFactory=(o)=>{constructors++;options=o;if(scenario==='syn
  if(scenario==='monitor-close')setImmediate(()=>sock.ev.emit('connection.update',{connection:'open'}));
  else if(scenario.startsWith('monitor')&&scenario!=='monitor-408')setImmediate(()=>sock.ev.emit('connection.update',{connection:'close',lastDisconnect:{error:orig}}));
  return sock;};
+let liveLookups=0, fallbackLookups=0;
+globalThis.__diagnosticLiveVersion=({signal})=>{
+ assert(signal instanceof AbortSignal);liveLookups++;globalThis.__diagnosticVersion?.();
+ return {isLatest:scenario!=='monitor-428',version:[2,3000,2]};
+};
+globalThis.__diagnosticFallbackVersion=()=>{fallbackLookups++;return {version:[2,3000,1]};};
 globalThis.__diagnosticWire={constructions:0,closes:0};
 const wireSource=\`import {EventEmitter} from 'node:events';export default class Wire extends EventEmitter {static OPEN=1;static CONNECTING=0;static CLOSING=2;static CLOSED=3;constructor(){super();this.readyState=0;globalThis.__diagnosticWire.constructions++;globalThis.__diagnosticWire.instance=this;} close(){globalThis.__diagnosticWire.closes++;this.readyState=3;queueMicrotask(()=>this.emit('close',1000,Buffer.from('SENTINEL_AUTH_NEVER_LOG')));}send(data,cb){cb?.();}}\`;
 registerHooks({resolve(specifier,ctx,next){if(scenario.startsWith('baileys')&&specifier==='ws'&&ctx.parentURL?.endsWith('/Client/websocket.js'))return {url:'data:text/javascript,'+encodeURIComponent(wireSource),shortCircuit:true};return next(specifier,ctx);},load(url,ctx,next){
  if((scenario==='logging-failure'||scenario==='queue-logging-failure')&&new URL(url).pathname.endsWith('/plugin-sdk/runtime-env.js')){let source=String(next(url,ctx).source);assert(source.includes('r as getChildLogger'));source=source.replace('r as getChildLogger','r as bensonActualLogger');return {format:'module',shortCircuit:true,source:source+\`\\nfunction getChildLogger(...args){if(args[0]?.module==='web-connection-diagnostic')return{info(){globalThis.__diagnosticLogFailures++;throw new Error('synthetic logger failure')}};return bensonActualLogger(...args);}\`};}
- if(scenario.startsWith('baileys')&&new URL(url).pathname.endsWith('/session.runtime-B9asd-5r.mjs'))return{format:'module',shortCircuit:true,source:\`import {makeWASocket,initAuthCreds,DEFAULT_CONNECTION_CONFIG} from '/candidate/whatsapp/node_modules/baileys/lib/index.js';export const a=makeWASocket;export const s=async()=>({state:{creds:initAuthCreds(),keys:{get:async()=>({}),set:async()=>{}}}});export const r=async()=>({version:[2,3000,1]});export const i=k=>k;export const n=(...args)=>DEFAULT_CONNECTION_CONFIG.makeSignalRepository(...args);export const t=JSON;export const o={BufferJSON:{replacer:(_key,value)=>value}};\`};
- if(new URL(url).pathname.endsWith('/session.runtime-B9asd-5r.mjs'))return{format:'module',shortCircuit:true,source:\`export const a=o=>globalThis.__diagnosticFactory(o);export const s=async()=>({state:{creds:{},keys:{get:async()=>({}),set:async()=>{}}}});export const r=async()=>{globalThis.__diagnosticVersion?.();return {version:[2,3000,1]}};export const i=k=>k;export const n=()=>({});export const t=JSON;export const o={BufferJSON:{replacer:(_key,value)=>value}};\`};
+ if(scenario.startsWith('baileys')&&new URL(url).pathname.endsWith('/session.runtime-B9asd-5r.mjs'))return{format:'module',shortCircuit:true,source:\`import {makeWASocket,initAuthCreds,DEFAULT_CONNECTION_CONFIG} from '/candidate/whatsapp/node_modules/baileys/lib/index.js';export const a=makeWASocket;export const s=async()=>({state:{creds:initAuthCreds(),keys:{get:async()=>({}),set:async()=>{}}}});export const fetchLatestWaWebVersion=globalThis.__diagnosticLiveVersion;export const r=globalThis.__diagnosticFallbackVersion;export const i=k=>k;export const n=(...args)=>DEFAULT_CONNECTION_CONFIG.makeSignalRepository(...args);export const t=JSON;export const o={BufferJSON:{replacer:(_key,value)=>value}};\`};
+ if(new URL(url).pathname.endsWith('/session.runtime-B9asd-5r.mjs'))return{format:'module',shortCircuit:true,source:\`export const a=o=>globalThis.__diagnosticFactory(o);export const s=async()=>({state:{creds:{},keys:{get:async()=>({}),set:async()=>{}}}});export const fetchLatestWaWebVersion=globalThis.__diagnosticLiveVersion;export const r=globalThis.__diagnosticFallbackVersion;export const i=k=>k;export const n=()=>({});export const t=JSON;export const o={BufferJSON:{replacer:(_key,value)=>value}};\`};
  if(scenario==='queue-current'&&new URL(url).pathname.endsWith('/socket-close-BvdLXlbQ.mjs')){const loaded=next(url,ctx),text=String(loaded.source),needle='const seen = new Set();';assert.equal(text.split(needle).length,2);return{format:'module',shortCircuit:true,source:text.replace(needle,needle+' globalThis.__diagnosticSeen=seen;')};}
  return next(url,ctx);
 }});
@@ -1486,6 +1492,8 @@ if(scenario==='queue-current'||scenario==='queue-logging-failure'){
  const keeper=setInterval(()=>{},1000);
  let error;try{await monitor.t(false,listenerFactory,true,async()=>{}, {log(){},error(){},exit(){throw new Error('unexpected exit')}},abort.signal,tuning);}catch(e){error=e;}finally{clearInterval(keeper);}
  assert.equal(sleeps,0);assert.equal(constructors,1);
+ assert.equal(liveLookups,1);assert.equal(fallbackLookups,scenario==='monitor-428'?1:0);
+ assert.deepEqual(options.version,[2,3000,scenario==='monitor-428'?1:2]);
  if(scenario==='monitor-untyped')assert.equal(error,unknown);else assert.equal(error,undefined);
  await logger.n();const rows=records(),final=states.at(-1);
  assert.equal(rows.filter(r=>r.event==='setup-entered').length,1);
@@ -1594,7 +1602,7 @@ const events=[];
 globalThis.__bensonTopologyConstruct=()=>{constructors++; abort?.abort(); throw Object.assign(new Error('synthetic constructor rejection'),{output:{statusCode:428}});};
 registerHooks({load(url,ctx,next){
  if(new URL(url).pathname.endsWith('/session.runtime-B9asd-5r.mjs')) return {format:'module',shortCircuit:true,source:
- 'export const a=(...args)=>globalThis.__bensonTopologyConstruct(...args); export const s=async()=>({state:{creds:{},keys:{get:async()=>({}),set:async()=>{}}}}); export const r=async()=>({version:[2,3000,1]}); export const i=keys=>keys; export const n=()=>({}); export const t=JSON; export const o={};'};
+ 'export const a=(...args)=>globalThis.__bensonTopologyConstruct(...args); export const s=async()=>({state:{creds:{},keys:{get:async()=>({}),set:async()=>{}}}}); export const fetchLatestWaWebVersion=async()=>({isLatest:true,version:[2,3000,2]}); export const r=async()=>({version:[2,3000,1]}); export const i=keys=>keys; export const n=()=>({}); export const t=JSON; export const o={};'};
  return next(url,ctx);
 }});
 const cfg={plugins:{allow:['whatsapp'],load:{paths:['/candidate/whatsapp']},entries:{whatsapp:{enabled:true}},slots:{memory:'none'}},channels:{whatsapp:{enabled:true,dmPolicy:'allowlist',allowFrom:['+15550000001'],accounts:{default:{authDir:'/tmp/synthetic-auth'}},sendReadReceipts:false}}};

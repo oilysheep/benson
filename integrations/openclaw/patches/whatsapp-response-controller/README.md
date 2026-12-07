@@ -33,8 +33,9 @@ Patch ID: `connection-diagnostics-2026.10.10`. The separate temporary upstream
 mode, installed-host/dependency pins and limits. Existing accepted Response patch
 and manifest remain unchanged. This is not a Core/SDK or Baileys patch.
 
-Target host/plugin:2026.10.10; Baileys7.0.0-rc14; ws8.22.0. Stack only on the
-accepted Response patch. Four native targets, relative to the official plugin:
+Target host/plugin:2026.10.10; Baileys7.0.0-rc14; ws8.22.0. The prerequisites are the accepted Response patch and the two pinned G5
+WhatsApp Web version-resolver files in the manifest. The runtime bridge is a
+read-only dependency. Four native targets are relative to the official plugin:
 
 | Target | Contract |
 | --- | --- |
@@ -121,7 +122,7 @@ G2 lifecycle and G1(b) reliability remain OPEN; publication grants no activation
 Recovery: before separately approved installation, verify all four installed
 preimages/modes/owners, protect exact copies outside active directories and
 confirm service disabled/inactive. Restore only these four preimages while
-stopped, preserving the accepted Response patch and all native auth/history.
+stopped, preserving the accepted Response integration, G5 resolver and native auth/history.
 Any separately approved temporary service setting must be restored and verified
 independently. Unknown bytes/version/provenance or incomplete recovery blocks
 exposure. File restoration does not undo external effects.

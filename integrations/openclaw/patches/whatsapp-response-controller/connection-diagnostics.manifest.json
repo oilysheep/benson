@@ -13,14 +13,21 @@
   "requires": {
     "artifact": "2026.10.10.patch",
     "sha256": "41b33921a0ed6b05c32dcd6804581ea4a1c25d897272820219ebd29f59ad5c2a",
-    "manifestSha256": "be8bd96fb3cf2319b80fc4327101dbc29a395b3bce8bf663e07f1cb1482d7de3"
+    "manifestSha256": "be8bd96fb3cf2319b80fc4327101dbc29a395b3bce8bf663e07f1cb1482d7de3",
+    "versionResolver": {
+      "upstreamCommit": "b6794d03e3d0a7165b168988ed5128491c9092e5",
+      "files": {
+        "dist/.setup/session.runtime-B9asd-5r.mjs": "35507e210c0cb761cf73d1c720a633796f5608db112c8b274e4f8d6bbcba38b6",
+        "dist/.setup/socket-close-BvdLXlbQ.mjs": "8fbe77715c6edf13ca1f36994084febf8ea93bd55043f60c30cc70874f5f262c"
+      }
+    }
   },
-  "artifactSha256": "ef053a585d500f6ed65c7c1c344f02c4c5a2a7ab092558e589dc453acb93888e",
+  "artifactSha256": "fc9db5ce5784d8559a2ab3723c94856f69ca1a9e596981bdefe225fdae22693a",
   "files": [
     {
       "target": "dist/.setup/socket-close-BvdLXlbQ.mjs",
-      "beforeSha256": "cbaf38b5c0329b5696564950a5caeaecd4eed86666c29fc6aaaca85805cdaafd",
-      "afterSha256": "cc10bf554891e29635938ff7751f51019bdb1411ec9a70fa7939b75ef00e1e04",
+      "beforeSha256": "8fbe77715c6edf13ca1f36994084febf8ea93bd55043f60c30cc70874f5f262c",
+      "afterSha256": "c227ce7e2be5d78b70af191beb193add84f1b2439d392cb84834f326061ae587",
       "mode": "0664"
     },
     {
@@ -169,6 +176,12 @@
           }
         ]
       }
+    },
+    "postG5": {
+      "artifactSha256": "fc9db5ce5784d8559a2ab3723c94856f69ca1a9e596981bdefe225fdae22693a",
+      "evidence": ".checkpoints/k15-post-g5-6qeksho9/validation.json",
+      "validationSha256": "03bf7bd639a495e55b0592325e258c4e56082b8e423826afd18d16ae6c2c9e5f",
+      "scope": "Offline composition on the installed K14 and G5 resolver baseline. Four native no-retry scenarios include primary and fallback version selection. All four rollback preimages and metadata were restored in a disposable directory."
     }
   }
 }
