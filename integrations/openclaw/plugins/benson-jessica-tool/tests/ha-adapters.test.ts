@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHaTransport, readHaCredential } from '../../../../../agents/jessica-vacuum/lib/adapters/ha-transport.js';
 import { createHaDevice } from '../../../../../agents/jessica-vacuum/lib/adapters/ha-device.js';
-import { projectMap } from '../../../../../agents/jessica-vacuum/lib/ha-read.js';
+import { projectMap, projectSensorCollection, projectStatus, selectSensors } from '../../../../../agents/jessica-vacuum/lib/ha-read.js';
 import type { MutationGuard } from '../../../../../agents/jessica-vacuum/lib/ports.js';
 import { fixture } from './fixtures/domain-state.js';
 test('shared credential acquisition carries cancellation without reading a real secret', async () => {
@@ -13,6 +13,38 @@ test('shared credential acquisition carries cancellation without reading a real 
     fetchImpl: async () => new Response('{}') });
   await transport.get('/api/states/vacuum.jesica_jesica', f.authority);
   assert.equal(received, f.authority.signal);
+});
+test('retiring the invocation during credential acquisition prevents the HA read', async () => {
+  const f = fixture();
+  let requests = 0;
+  const transport = createHaTransport({ async readCredential() { f.retire(); return 'fixture-only'; },
+    async fetchImpl() { requests++; return new Response('{}'); } });
+  await assert.rejects(transport.get('/api/states/vacuum.jesica_jesica', f.authority));
+  assert.equal(requests, 0);
+});
+test('HA status and maintenance retain typed values, source time and unavailable readings', () => {
+  const f = fixture(), observedAt = f.clock().toISOString();
+  const old = new Date(f.clock().getTime() - 60_000).toISOString();
+  const future = new Date(f.clock().getTime() + 1).toISOString();
+  const vacuum = { entity_id: 'vacuum.jesica_jesica', state: 'docked', last_updated: old,
+    attributes: { battery: 100, current_segment: 8 } };
+  const status = projectStatus(vacuum, observedAt);
+  assert.equal(status.batteryLevel, 100);
+  assert.equal(status.currentSegment, 8);
+  assert.ok('locationMeaning' in status);
+  assert.equal(status.locationMeaning, 'map_localization');
+  assert.equal(status.sourceUpdatedAt, old);
+  assert.throws(() => projectStatus({ ...vacuum, last_updated: future }, observedAt), { code: 'READ_INVALID' });
+
+  const filter = { entity_id: 'sensor.jesica_filter_left', state: '16', attributes: {}, last_updated: old };
+  const maintenance = (state: typeof filter) => projectSensorCollection(selectSensors([state]), 'maintenance', observedAt);
+  const items = maintenance(filter);
+  assert.deepEqual(items.find(item => item.name === 'filterPercent'), { name: 'filterPercent', value: 16, unit: '%',
+    availability: 'available', sourceUpdatedAt: old, sourceKind: 'ha_cached_entity' });
+  assert.deepEqual(items.find(item => item.name === 'dustBag'), { name: 'dustBag', value: null, unit: null,
+    availability: 'unavailable', sourceUpdatedAt: null, sourceKind: 'ha_cached_entity' });
+  assert.throws(() => maintenance({ ...filter, last_updated: future }), { code: 'READ_INVALID' });
+  assert.throws(() => maintenance({ ...filter, state: '101' }), { code: 'READ_INVALID' });
 });
 test('HA map projection retains only canonical selected-map fields before closed validation', () => {
   const f = fixture(), map = f.evidence.map;

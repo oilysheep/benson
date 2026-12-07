@@ -127,42 +127,19 @@ test('action-bound native state refuses revoked writes, claims and awaited reads
 
 test('observe-device before history read fences concurrent finish/release and duplicate admission', async t => {
   const f = fixture(t), a = await f.open(), b = await f.open();
-  await a.call({ action: 'reserve' });
+  const admission = await a.call({ action: 'candidateReserve' });
   const before = await b.call({ action: 'observe', key: DEVICE });
-  assert.equal(await b.call({ action: 'lookup', key: 'request:fixture-request' }), undefined);
+  assert.equal(await b.call({ action: 'lookup', key: `request:${admission.active.requestKey}` }), undefined);
   const released = await a.call({ action: 'finishRelease' });
   assert.equal((await b.call({ action: 'cas', key: DEVICE, comparison: before.comparison,
     intent: { operation: 'update', action: 'set', value: before.value } })).status, 'conflict');
+  const reopened = await f.open();
+  assert.deepEqual(await reopened.call({ action: 'lookup', key: DEVICE }), released);
+  assert.equal((await reopened.call({ action: 'candidateReserve' })).kind, 'completed');
+  // Keep the separate, historical assertion about the losing connection's immediate cached view.
   assert.deepEqual(await b.call({ action: 'lookup', key: DEVICE }), released);
-  assert.equal((await b.call({ action: 'reserve' })).kind, 'completed');
+  assert.equal((await b.call({ action: 'candidateReserve' })).kind, 'completed');
 });
-
-test('process loss after dispatch claim retains the resource and uncertainty barrier', async t => {
-  const f = fixture(t), a = await f.open();
-  await a.call({ action: 'reserve' });
-  assert.equal((await a.call({ action: 'claimMutation' })).changed, true);
-  await a.stop(true);
-  const b = await f.open(), snapshot = await b.call({ action: 'snapshot' });
-  assert.equal(snapshot.active.phase, 'dispatching');
-  assert.notEqual(snapshot.resource.inFlight, null);
-  assert.notEqual(snapshot.resource.owner, null);
-  assert.equal(snapshot.duplicate.kind, 'duplicate');
-  assert.equal((await b.call({ action: 'claimMutation' })).changed, false);
-});
-
-for (const writes of [1, 2, 3, 4]) {
-  test(`restart after finalization write ${writes} preserves canonical outcome and retained ownership`, async t => {
-    const f = fixture(t), a = await f.open();
-    assert.deepEqual(await a.call({ action: 'finishUntil', writes }), { writes });
-    await a.stop(true);
-    const b = await f.open(), recovered = await b.call({ action: 'recoverFinish' });
-    assert.equal(recovered.final.data.outcome, 'started');
-    assert.equal(recovered.snapshot.active, null);
-    assert.notEqual(recovered.snapshot.resource.owner, null);
-    assert.equal(recovered.snapshot.duplicate.kind, 'completed');
-    assert.deepEqual(recovered.snapshot.history.result, recovered.final);
-  });
-}
 
 test('TS03 adapter preserves the legacy native namespace and all four key families', async t => {
   const f = fixture(t), a = await f.open();
@@ -237,19 +214,21 @@ test('TS03 migrated operation owner retains the physical/uncertain dispatch barr
   assert.equal((await b.call({ action: 'candidateClaim' })).changed, false);
 });
 
-for (const writes of [1, 2, 3, 4]) {
-  test(`TS03 migrated finalization recovers after native write ${writes} and preserves retained owner`, async t => {
-    const f = fixture(t), a = await f.open();
-    assert.deepEqual(await a.call({ action: 'candidateFinishUntil', writes }), { writes });
-    await a.stop(true);
-    const b = await f.open(), recovered = await b.call({ action: 'candidateRecover' });
-    assert.equal(recovered.final.data.outcome, 'not_sent');
-    assert.equal(recovered.active, null);
-    assert.ok(recovered.resource.owner);
-    assert.equal(recovered.duplicate.kind, 'completed');
-    assert.deepEqual(recovered.history.result, recovered.final);
-    assert.deepEqual(recovered.sync, recovered.async);
-  });
+for (const outcome of ['started', 'not_sent']) {
+  for (const writes of [1, 2, 3, 4]) {
+    test(`finalization of ${outcome} recovers after native write ${writes} and preserves retained ownership`, async t => {
+      const f = fixture(t), a = await f.open();
+      assert.deepEqual(await a.call({ action: 'candidateFinishUntil', writes, outcome }), { writes });
+      await a.stop(true);
+      const b = await f.open(), recovered = await b.call({ action: 'candidateRecover', outcome });
+      assert.equal(recovered.final.data.outcome, outcome);
+      assert.equal(recovered.active, null);
+      assert.ok(recovered.resource.owner);
+      assert.equal(recovered.duplicate.kind, 'completed');
+      assert.deepEqual(recovered.history.result, recovered.final);
+      assert.deepEqual(recovered.sync, recovered.async);
+    });
+  }
 }
 
 test('legacy idle migration uses pinned native admission, preserves history and survives restart', async t => {

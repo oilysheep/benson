@@ -15,6 +15,10 @@ test('pause/dock require positive fresh progress, exact segments and a new physi
     f.evidence.chargingStatus = { observedAt: now, sourceUpdatedAt: old, value: 'not_charging' };
     const plan = createDomainCore(f.registry, f.policy).prepareExecute({ operation }, f.identity, f.evidence, f.clock());
     const before = preconditions(plan, f.evidence, f.clock(), registry);
+    assert.equal(before.progress?.name, 'area');
+    const timed = { ...f.evidence, currentArea: null, currentTime: { observedAt: now, sourceUpdatedAt: now, value: 1 } };
+    assert.equal(preconditions(plan, timed, f.clock(), registry).progress?.name, 'time');
+    assert.throws(() => preconditions(plan, { ...timed, currentTime: null }, f.clock(), registry), { code: 'STATE_UNVERIFIED' });
     const active: Active = { ...f.intent, plan, before, resourceGeneration: 1, revision: 2, phase: 'verifying', dispatch: 'accepted', dispatchStartedAt: now };
     const step = { kind: 'command', operation, targetKind: null, segments: [room.segmentId], workflowId: null } as const;
     assert.equal(verifyStep(active, { ...step, segments: [...step.segments] }, f.evidence, f.clock(), registry).kind, 'pending');
@@ -23,7 +27,11 @@ test('pause/dock require positive fresh progress, exact segments and a new physi
     // A cached signal cannot prove the transition even if the vacuum state changed.
     assert.equal(verifyStep(active, { ...step, segments: [...step.segments] }, f.evidence, f.clock(), registry).kind, 'pending');
     if (operation === 'pause') f.evidence.taskStatus = { state: 'room_cleaning_paused', observedAt: after, sourceUpdatedAt: after };
-    else f.evidence.chargingStatus = { value: 'charging', observedAt: after, sourceUpdatedAt: after };
+    else {
+      f.evidence.chargingStatus = { value: 'charging', observedAt: after, sourceUpdatedAt: after };
+      const returning = { ...f.evidence, status: { ...f.evidence.status, state: 'returning' } };
+      assert.equal(verifyStep(active, { ...step, segments: [...step.segments] }, returning, f.clock(), registry).kind, 'pending');
+    }
     assert.equal(verifyStep(active, { ...step, segments: [...step.segments] }, f.evidence, f.clock(), registry).kind, 'verified');
   }
 });

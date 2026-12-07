@@ -42,6 +42,36 @@ test('four finalization write boundaries recover on restart without releasing ph
     assert.equal((await restarted.reserve({ ...f.intent, requestKey: 'deliberate-new-request' })).kind, 'busy');
   }
 });
+test('a previous step or stale revision cannot claim, settle, change, or finalize the current step', async () => {
+  const f = fixture(), state = f.state;
+  const setting = (await state.claimMutation(await reserved(f), f.clock())).active;
+  assert.ok(setting);
+  const verified = (await state.settleMutation(setting, true)).active;
+  assert.ok(verified);
+  const prepared = (await state.transition(verified, ['verifying'], value => ({ ...value, phase: 'prepared', stepIndex: 1 }))).active;
+  assert.ok(prepared);
+  assert.equal((await state.claimMutation(setting, f.clock())).changed, false);
+  const command = (await state.claimMutation(prepared, f.clock())).active;
+  assert.ok(command);
+  assert.equal(await state.mutationCurrent(setting), false);
+  assert.equal(await state.mutationCurrent(command), true);
+  assert.equal((await state.settleMutation(setting, true)).changed, false);
+  const settled = (await state.settleMutation(command, true)).active;
+  assert.ok(settled);
+  const current = (await state.transition(settled, ['verifying'], value => ({ ...value, lastObservation: f.evidence.status }))).active;
+  assert.ok(current);
+  assert.equal(current.revision, settled.revision + 1);
+  const postimage = structuredClone(f.store.data);
+  for (const stale of [settled, { ...current, resourceGeneration: current.resourceGeneration + 1 },
+    { ...current, stepIndex: current.stepIndex + 1 }, { ...current, phase: 'uncertain' as const }]) {
+    assert.equal((await state.transition(stale, ['verifying'], value => ({ ...value, phase: 'prepared' }))).changed, false);
+    await assert.rejects(state.finish(stale, failed(f)), /ownership changed|terminal state is invalid/u);
+    assert.deepEqual(f.store.data, postimage);
+  }
+  const final = await state.finish(current, failed(f));
+  assert.deepEqual(await state.finish(settled, { ...final, warnings: [{ code: 'STALE', message: 'Stale result' }] }), final);
+  assert.equal((await state.resource()).owner?.operationId, current.operationId);
+});
 test('history created after observation invalidates admission CAS; no mutation retry', async () => {
   const f = fixture(); let entered = false;
   f.store.beforeLookup = async key => {
@@ -66,6 +96,12 @@ test('release requires exact owner and literal domain predicate, never terminal 
   const f = fixture(), active = await reserved(f); await f.state.finish(active, failed(f));
   const owner = (await f.state.resource()).owner; assert.ok(owner);
   assert.equal(await f.state.releaseResource(owner, { state: 'docked', run: 'terminal' }), false);
+  // @ts-expect-error an async predicate also fails closed if supplied by an untyped caller
+  const asynchronous = createOperationState(f.store, { verifyRelease: async () => true });
+  assert.equal(await asynchronous.releaseResource(owner, 'fixture-physical-terminal'), false);
+  const unavailable = createOperationState(f.store, { verifyRelease() { throw new Error('fixture verifier unavailable'); } });
+  await assert.rejects(unavailable.releaseResource(owner, 'fixture-physical-terminal'), /fixture verifier unavailable/);
+  assert.deepEqual((await f.state.resource()).owner, owner);
   const fixtureRelease = createOperationState(f.store, { verifyRelease: (_, evidence) => evidence === 'fixture-physical-terminal' });
   assert.equal(await fixtureRelease.releaseResource({ ...owner, generation: owner.generation + 1 }, 'fixture-physical-terminal'), false);
   assert.equal(await fixtureRelease.releaseResource(owner, 'fixture-physical-terminal'), true);
