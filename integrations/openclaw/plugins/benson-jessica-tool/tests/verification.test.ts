@@ -192,8 +192,9 @@ describe('Room canary evidence', () => {
     verified.data.rooms = ['living_room', 'hallway'];
     verified.data.observation.activeSegments = [7, 8];
     verified.data.observation.currentSegment = 8;
-    assert.deepEqual(checkOutcomeRoom({ registry: scoped, claim, device: null,
-      history: { version: '1', result: verified } }, canary).segmentIds, [8, 7]);
+    const after = { registry: scoped, claim, device: null, history: { version: '1', result: verified } };
+    assert.deepEqual(checkOutcomeRoom(after, canary).segmentIds, [8, 7]);
+    assert.throws(() => checkOutcomeRoom(after, { ...canary, subject: 'ilana' }), /requester scope differs/);
     const live = { map, status: { state: 'cleaning', activeSegments: [7, 8] },
       taskStatus: { state: 'room_cleaning', sourceUpdatedAt: at, observedAt: at }, error: null };
     assert.deepEqual(checkLiveOutcomeRoom({ registry: scoped, claim, evidence: live,

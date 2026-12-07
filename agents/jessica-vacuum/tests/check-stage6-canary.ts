@@ -86,9 +86,8 @@ function targetOutput(rooms: Room[]) {
     { rooms: rooms.map((room) => room.slug), segmentIds: rooms.map((room) => room.segmentId) };
 }
 
-export async function checkPreflight({ registry, claim, device, evidence, now = new Date() }: CanaryInputs, canary = CANARY) {
+function checkedRoomScope(registry: Registry, canary: Canary, rooms: Room[]) {
   const scope = registry.underTest;
-  const rooms = targetRooms(registry, canary);
   assert(scope && scope.id === canary.id && scope.maxDispatches === 1);
   if (rooms.length === 1) {
     assert.equal(scope.capability, 'clean_single_room');
@@ -99,7 +98,13 @@ export async function checkPreflight({ registry, claim, device, evidence, now = 
     assert.deepEqual([...scope.rooms].sort(), rooms.map((room) => room.slug).sort(),
       'Under-test target set differs');
   }
-  if (canary.subject) assert.equal(scope.subject, canary.subject, 'Under-test requester scope differs');
+  if (canary.subject !== undefined) assert.equal(scope.subject, canary.subject, 'Under-test requester scope differs');
+  return scope;
+}
+
+export async function checkPreflight({ registry, claim, device, evidence, now = new Date() }: CanaryInputs, canary = CANARY) {
+  const rooms = targetRooms(registry, canary);
+  const scope = checkedRoomScope(registry, canary, rooms);
   assert(Date.parse(scope.expiresAt) > now.getTime(), 'Under-test scope has expired');
   assert.equal(registry.capabilities.find((item) => item.name === scope.capability)?.support, 'reported');
   assert.equal(claim, null, 'Under-test dispatch was already claimed');
@@ -124,6 +129,7 @@ export function checkOutcome({ registry, claim, device, history }: DurableInputs
   const data = actionResult(result);
   assert.equal(result.status, 'success', `Canary did not verify: ${result.error?.code ?? result.status}`);
   const rooms = targetRooms(registry, canary);
+  if (canary.subject !== undefined) checkedRoomScope(registry, canary, rooms);
   const expectedPlan = { operation: 'clean', targetKind: 'rooms', rooms: rooms.map((room) => ({ slug: room.slug, segmentId: room.segmentId })),
     settings: null, underTestId: canary.id, roomTaskSignal: true };
   const observedAt = data.observation?.observedAt;
