@@ -173,7 +173,7 @@ function runConnectionDiagnosticFixture(saveStageOnly = false, noRetryOnly = fal
   const original = JSON.parse(read(join(owner, 'manifest.json'))) as { integrity: string; target: string; beforeSha256: string; afterSha256: string };
   const manifest = JSON.parse(read(join(owner, 'connection-diagnostics.manifest.json'))) as {
     id: string; version: string; hostVersion: string; baileysVersion: string; artifactSha256: string;
-    requires: { sha256: string; manifestSha256: string };
+    requires: { sha256: string; manifestSha256: string; versionResolver: { files: Record<string, string> } };
     files: { target: string; beforeSha256: string; afterSha256: string; mode: string }[];
     hostFiles: Record<string, string>; baileysFiles: Record<string, string>;
   };
@@ -202,6 +202,14 @@ function runConnectionDiagnosticFixture(saveStageOnly = false, noRetryOnly = fal
       reverse ? '--reverse' : '--forward', '-p1', '-d', root, '--input', join(owner, artifact)], { stdio: 'pipe' });
     assert.equal(hash(join(root, original.target)), original.beforeSha256);
     apply('2026.10.10.patch'); assert.equal(hash(join(root, original.target)), original.afterSha256);
+    // Reconstruct the installed G5 resolver on the disposable K14 package.
+    const resolver = manifest.requires.versionResolver.files;
+    assert.deepEqual(Object.keys(resolver).sort(), ['dist/.setup/session.runtime-B9asd-5r.mjs', 'dist/.setup/socket-close-BvdLXlbQ.mjs']);
+    for (const [file, expected] of Object.entries(resolver)) {
+      const bytes = readFileSync(join(publicPlugin, file));
+      assert.equal(createHash('sha256').update(bytes).digest('hex'), expected);
+      writeFileSync(join(root, file), bytes);
+    }
     // Official archive mode differs from the verified installed cohort; model
     // that exact installed mode only in this disposable package.
     for (const file of manifest.files) {
