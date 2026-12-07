@@ -17,10 +17,6 @@ export interface ResponseV3Options extends Partial<PresentationOptions> {
   assertResponseCurrent(response: Readonly<ResponseV3>): unknown;
   renderDomainResult?(result: DomainResult, options: PresentationOptions): Presentation;
 }
-export interface ResponseV4Options extends Partial<PresentationOptions> {
-  assertResponseCurrent(response: Readonly<ResponseV4>): unknown;
-  renderDomainResult?(result: AnyDomainResult, options: PresentationOptions): Presentation;
-}
 type DomainResponse = ResponseV3 | ResponseV4;
 interface DomainResponseOptions extends Partial<PresentationOptions> {
   assertResponseCurrent(response: Readonly<DomainResponse>): unknown;

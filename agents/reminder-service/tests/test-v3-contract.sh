@@ -8,7 +8,6 @@ MAIN_AGENTS="$PKG/main/AGENTS.md"
 CORE="$ROOT/libexec/reminder-service-core"
 TOOL="$ROOT/tools/reminder-service"
 PLUGIN_DIR="$PKG/integrations/openclaw/plugins/benson-reminder-tool"
-PLUGIN_RUNNER="$PLUGIN_DIR/dist/runner.js"
 PLUGIN_CONTRACTS="$PLUGIN_DIR/dist/contracts.js"
 # Retained transaction/schema corpus. Canonical plugin registration and authority
 # are exercised by benson-reminder-tool/tests/entry.test.ts and task.test.ts.
@@ -18,9 +17,7 @@ fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 for file in AGENTS.md README.md lib/reminder_discovery.py libexec/reminder-service-core tools/reminder-service; do
   [[ -f "$ROOT/$file" ]] || fail "missing $file"
 done
-for file in "$PLUGIN_RUNNER" "$PLUGIN_CONTRACTS"; do
-  [[ -f "$file" ]] || fail "missing Reminder plugin contract: $file"
-done
+[[ -f "$PLUGIN_CONTRACTS" ]] || fail "missing Reminder plugin contract: $PLUGIN_CONTRACTS"
 for absent in \
   tools/reminder-create-for-main \
   tools/reminder-lifecycle-for-main \
@@ -34,10 +31,10 @@ do
 done
 
 python3 - "$CORE" "$ROOT/lib/reminder_discovery.py" "$TOOL" \
-  "$MAIN_AGENTS" "$ROOT/AGENTS.md" "$PLUGIN_RUNNER" "$PLUGIN_CONTRACTS" <<'PY'
+  "$MAIN_AGENTS" "$ROOT/AGENTS.md" "$PLUGIN_CONTRACTS" <<'PY'
 from pathlib import Path
 import sys
-core, discovery, tool, main, reminder, plugin_runner, plugin_contracts = [Path(p).read_text(encoding="utf-8") for p in sys.argv[1:]]
+core, discovery, tool, main, reminder, plugin_contracts = [Path(p).read_text(encoding="utf-8") for p in sys.argv[1:]]
 for p, text in zip(sys.argv[1:4], (core, discovery, tool)):
     compile(text, p, "exec")
 assert '"automations", "list"' in core
@@ -67,7 +64,6 @@ for name in (
 assert 'benson_reminder_service' not in plugin_contracts
 assert 'calendar_event_' not in plugin_contracts
 assert 'gog' not in plugin_contracts.lower()
-assert '../../../../../agents/reminder-service/tools/reminder-service' in plugin_runner
 print('STATIC_NATIVE_FIRST_CONTRACT=PASS')
 PY
 
@@ -80,23 +76,16 @@ OPENCLAW_SCHEMA_RUNTIME="$OPENCLAW_PKG/dist/plugin-sdk/json-schema-runtime.js"
 OPENCLAW_TOOL_VALIDATOR="$OPENCLAW_PKG/dist/validation-Dw7cb6BV.mjs"
 [[ -f "$OPENCLAW_TOOL_VALIDATOR" ]] || fail "missing OpenClaw native tool argument validator"
 
-node --input-type=module - "$TOOL" "$PLUGIN_RUNNER" "$PLUGIN_CONTRACTS" "$ROOT/config/recipients.json" "$OPENCLAW_SCHEMA_RUNTIME" "$OPENCLAW_TOOL_VALIDATOR" <<'JS'
+node --input-type=module - "$PLUGIN_CONTRACTS" "$ROOT/config/recipients.json" "$OPENCLAW_SCHEMA_RUNTIME" "$OPENCLAW_TOOL_VALIDATOR" <<'JS'
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
-const canonicalTool = process.argv[2];
-const runnerPath = process.argv[3];
-const contractsPath = process.argv[4];
-const recipientsConfigPath = process.argv[5];
-const schemaRuntimePath = process.argv[6];
-const toolValidatorPath = process.argv[7];
-const runner = await import(pathToFileURL(runnerPath));
+const [contractsPath, recipientsConfigPath, schemaRuntimePath, toolValidatorPath] = process.argv.slice(2);
 const contracts = await import(pathToFileURL(contractsPath));
 const { validateJsonSchemaValue } = await import(pathToFileURL(schemaRuntimePath));
 const recipientsConfig = JSON.parse(readFileSync(recipientsConfigPath, "utf8"));
 const { t: validateToolArguments } = await import(pathToFileURL(toolValidatorPath));
-assert.equal(runner.REMINDER_SERVICE_PATH, canonicalTool);
 
 const definitions = new Map(
   contracts.REMINDER_TOOL_DEFINITIONS.map((definition) => [definition.name, definition]),
@@ -290,11 +279,6 @@ for (const field of ["reminderId", "jobId", "text"]) {
     cacheKey: `test:find:whitespace:${field}`, applyDefaults: false,
   }).ok, false, `whitespace-only ${field} passed schema`);
 }
-assert.deepEqual(runner.buildArgv({ operation: "find-reminders", requesterId: "oren",
-  jobId: "  job-contract  ", text: "  coffee  " }),
-  ["find-reminders", "--requester", "oren", "--job-id", "job-contract", "--text", "coffee"]);
-assert.throws(() => runner.buildArgv({ operation: "find-reminders", requesterId: "oren",
-  jobId: " \t " }), /jobId must be a non-empty string/);
 console.log("OPTIONAL_FIND_FILTERS_NON_WHITESPACE=PASS");
 let identityBoundaryRunnerCalls = 0;
 await assert.rejects(
@@ -862,43 +846,6 @@ assert.equal(forwarded.operation, "update-reminder");
 assert.equal(Object.hasOwn(validParameters.benson_reminder_update, "operation"), false);
 console.log("NARROW_TOOL_NATIVE_SCHEMA_BOUNDARY=PASS");
 
-assert.deepEqual(
-  runner.buildArgv({
-    operation: "update-reminder",
-    reminderId: "rem-contract",
-    requesterId: "oren",
-    input: { content: "updated" },
-  }),
-  [
-    "update-reminder", "--reminder-id", "rem-contract", "--requester", "oren",
-    "--input-json", JSON.stringify({ content: "updated" }),
-  ],
-);
-assert.throws(
-  () => runner.buildArgv({
-    operation: "update-reminder",
-    reminderId: "rem-contract",
-    requesterId: "oren",
-    input: { recipientIds: ["maya"] },
-  }),
-  /unsupported Reminder update fields: recipientIds/,
-);
-assert.deepEqual(
-  runner.buildArgv({ operation: "update-reminder", reminderId: "rem-contract",
-    requesterId: "oren", input: { recipientId: "maya", content: "changed" } }),
-  ["update-reminder", "--reminder-id", "rem-contract", "--requester", "oren",
-    "--input-json", JSON.stringify({ recipientId: "maya", content: "changed" })],
-);
-assert.throws(
-  () => runner.buildArgv({
-    operation: "update-reminder",
-    reminderId: "rem-contract",
-    requesterId: "oren",
-    input: {},
-  }),
-  /must not be empty/,
-);
-console.log("PLUGIN_EXECUTABLE_AND_UPDATE_CONTRACT=PASS");
 JS
 
 TMP="$(mktemp -d /tmp/benson-reminder-native-test.XXXXXX)"

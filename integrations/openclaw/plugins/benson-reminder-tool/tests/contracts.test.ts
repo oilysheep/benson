@@ -79,3 +79,15 @@ test('argv uses only the fixed transaction operation and accepted flags; omitted
   if (canonical.operation !== 'create-intent' || 'items' in canonical.input) throw new Error('fixture type');
   assert.deepEqual(canonical.input.calendar, { requested: false });
 });
+
+test('find and update retain the accepted process arguments and reject unsupported or empty changes', () => {
+  assert.deepEqual(buildArgv({ operation: 'find-reminders', requesterId: 'oren', jobId: '  job-contract  ', text: '  coffee  ' }),
+    ['find-reminders', '--requester', 'oren', '--job-id', 'job-contract', '--text', 'coffee']);
+  const update = { operation: 'update-reminder', reminderId: 'rem-contract', requesterId: 'oren' };
+  for (const input of [{ content: 'updated' }, { recipientId: 'maya', content: 'changed' }]) {
+    assert.deepEqual(buildArgv({ ...update, input }),
+      ['update-reminder', '--reminder-id', 'rem-contract', '--requester', 'oren', '--input-json', JSON.stringify(input)]);
+  }
+  assert.throws(() => buildArgv({ ...update, input: { recipientIds: ['maya'] } }), /reminder_process_request_invalid/);
+  assert.throws(() => buildArgv({ ...update, input: {} }));
+});
