@@ -349,15 +349,15 @@ Map/admin requests use reviewed map references and prepared change references fr
 
 | Owner | Required extension |
 | --- | --- |
-| `J/lib/schemas.mjs` | Bounded discriminated requests, numeric bounds/steps, settings lifetime, per-room settings, named targets, task references; validate all new schema keywords mechanically. |
-| `J/lib/domain-core.mjs` | Intent resolution, capability/availability/compatibility checks, explicit room vs program choice, deterministic immutable plans, including scheduled action semantics. No IO or native scheduler/job-persistence ownership. |
-| `J/lib/registry.mjs`, `J/config/registry.v1.json` | Reviewed capability/room/program/preset/entity bindings and acceptance evidence, conditional guards, operation-specific map/geometry generation and device/firmware provenance. Extend/version this owner instead of introducing a second registry. |
-| `J/lib/policy.mjs`, `J/config/policy.v1.json` | Preserve family equality for ordinary controls. Add narrowly defined administrative authorization only after Oren's decision; deny unknown classes. |
-| `J/lib/ha-read.mjs`, `J/lib/ha-control.mjs` | Allowlisted HA reads and typed action dispatch, installed service contract mappings, source provenance, desired-state station handling. Retire canary-only assumptions locally without restoring CLI. |
-| `J/lib/results.mjs`, `J/lib/errors.mjs` | Structured partial/uncertain effects, richer typed reads and action evidence, new specific outcomes while retaining common envelope meaning. |
-| `P/dist/tool.js`, `execute-tool.js` | Native tool schemas derived from accepted registry scope; trusted interactive/scheduled/event authority through separately proven bindings; no fabricated requester or LLM-selected raw IDs. |
-| `P/dist/executor.js`, `operation-state.js` | Transaction stages, single-device fencing, original operation identity across Runs, task correlation, reconciliation, restoration and at-most-once dispatch claims. Keep `jessica-operations-v1` as owner; ED05 pending entries extend/version this owner only. |
-| `P/dist/identity.js`, `completion.js`, `index.js` | Preserve roster agreement and last-tool evidence check; extend variant validation without weakening final-envelope/tool-result matching. Native hook registration if required and supported. |
+| `J/lib/schemas.ts` | Bounded discriminated requests, numeric bounds/steps, settings lifetime, per-room settings, named targets, task references; validate all new schema keywords mechanically. |
+| `J/lib/domain-core.ts` | Intent resolution, capability/availability/compatibility checks, explicit room vs program choice, deterministic immutable plans, including scheduled action semantics. No IO or native scheduler/job-persistence ownership. |
+| `J/lib/registry.ts`, `J/config/registry.v1.json` | Reviewed capability/room/program/preset/entity bindings and acceptance evidence, conditional guards, operation-specific map/geometry generation and device/firmware provenance. Extend/version this owner instead of introducing a second registry. |
+| `J/lib/policy.ts`, `J/config/policy.v2.json` | Preserve family equality for ordinary controls. Add narrowly defined administrative authorization only after Oren's decision; deny unknown classes. |
+| `J/lib/ha-read.ts`, `J/lib/adapters/ha-device.ts`, `J/lib/adapters/ha-transport.ts` | Allowlisted HA reads and typed action dispatch, installed service contract mappings, source provenance, desired-state station handling. Retire canary-only assumptions locally without restoring CLI. |
+| `J/lib/results.ts`, `J/lib/errors.ts` | Structured partial/uncertain effects, richer typed reads and action evidence, new specific outcomes while retaining common envelope meaning. |
+| `P/src/tool.ts`, `P/src/execute-tool.ts` | Native tool schemas derived from accepted registry scope; trusted interactive/scheduled/event authority through separately proven bindings; no fabricated requester or LLM-selected raw IDs. |
+| `J/lib/executor.ts`, `J/lib/operation-state.ts`, `P/src/state.ts` | Transaction stages, single-device fencing, original operation identity across Runs, task correlation, reconciliation, restoration and at-most-once dispatch claims. Keep `jessica-operations-v1` as owner; ED05 pending entries extend/version this owner only. |
+| `J/lib/identity.ts`, `P/src/completion.ts`, `P/src/index.ts` | Preserve roster agreement and last-tool evidence check; extend variant validation without weakening final-envelope/tool-result matching. Native hook registration if required and supported. |
 | `J/AGENTS.md`, `J/DEPLOYMENT.md` | Update only accepted tool-selection guidance and truthful persistence/completion semantics as capabilities are promoted. Keep runtime instructions short; this plan is engineering documentation, not runtime prompt content. |
 | Existing domain/plugin tests and canary checkers | Extend canonical test owners; reusable bounded canary evidence checks replace repeated manual orchestration. No tests that merely mirror JSON literals. |
 
@@ -931,11 +931,14 @@ For R08, ED04 invokes FC7's deterministic condition/policy through common admiss
 
 ### 10.1 Existing test owners and commands
 
-Run from `B`. These are future implementation validation commands; this planning session does not claim they were executed:
+Run the affected suites from a development checkout with its own build output. The TypeScript tests import the same compiled modules as the plugin.
 
 ```sh
-node --test agents/jessica-vacuum/tests/domain-core.test.mjs agents/jessica-vacuum/tests/ha-control.test.mjs
-node --test integrations/openclaw/plugins/benson-jessica-tool/tests/adapter.test.mjs integrations/openclaw/plugins/benson-jessica-tool/tests/executor.test.mjs integrations/openclaw/plugins/benson-jessica-tool/tests/completion.test.mjs
+node build/typescript.mjs
+tests=output/typescript/integrations/openclaw/plugins/benson-jessica-tool/tests
+node --test "$tests/domain-compatibility.test.js" "$tests/ha-adapters.test.js" "$tests/entry.test.js"
+node --test "$tests/execute-tool.test.js" "$tests/executor.test.js" "$tests/state.test.js" "$tests/verification.test.js"
+node --test integrations/openclaw/plugins/benson-jessica-tool/tests/completion.test.mjs agents/jessica-vacuum/tests/ha-control.test.mjs
 node --test agents/jessica-vacuum/tests/stage6-acceptance.test.mjs agents/jessica-vacuum/tests/stage7-acceptance.test.mjs
 ```
 

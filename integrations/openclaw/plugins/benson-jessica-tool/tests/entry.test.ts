@@ -8,6 +8,8 @@ import { loadCanonicalIdentityContract } from '../../benson-reminder-tool/src/id
 import { plain } from '../../../benson-routing/core/value.js';
 import { validateDomainResultEnvelope } from '../../../benson-routing/core/domain-result.js';
 import { VACUUM_ENTITY } from '../../../../../agents/jessica-vacuum/lib/ha-read.js';
+import { assertRosterPolicyAgreement, resolveTrustedIdentity } from '../../../../../agents/jessica-vacuum/lib/identity.js';
+import { authorize, loadPolicy } from '../../../../../agents/jessica-vacuum/lib/policy.js';
 
 // Exercise the actual entry and canonical HA adapter with its existing injected
 // ports. Only the test module graph replaces credential/HTTP acquisition.
@@ -23,7 +25,35 @@ const hooks = registerHooks({ load(url, context, next) {
 const entry = (await import('../src/index.js')).default;
 hooks.deregister();
 
-function fixture(registrationMode: 'full' | 'tool-discovery' = 'full') {
+test('every approved family route has the same control policy and group identity requires a trusted sender', () => {
+  const path = 'agents/reminder-service/config/recipients.json';
+  const identities = loadCanonicalIdentityContract(path);
+  const config: unknown = JSON.parse(readFileSync(path, 'utf8'));
+  assert(plain(config) && Array.isArray(config.recipients));
+  const roster = { accountId: identities.accountId, approvedIds: identities.trustedRequesterIds,
+    subjectForRoute: identities.requesterForPrivateRoute };
+  const policy = loadPolicy(JSON.parse(readFileSync('agents/jessica-vacuum/config/policy.v2.json', 'utf8')));
+  assert(policy.version === '2');
+  assert.equal(roster.approvedIds.length, 5);
+  assertRosterPolicyAgreement(roster, policy);
+  const route = { channel: 'whatsapp', accountId: roster.accountId, to: 'family@g.us', senderId: '' };
+  for (const subject of roster.approvedIds) {
+    const person = config.recipients.find(entry => plain(entry) && entry.id === subject);
+    assert(plain(person) && typeof person.to === 'string');
+    const to = person.to;
+    const direct = resolveTrustedIdentity({ ...route, to }, roster);
+    const group = resolveTrustedIdentity({ ...route, senderId: to }, roster);
+    for (const identity of [direct, group]) assert.equal(authorize(policy, identity, 'control').subject, subject);
+    assert.throws(() => resolveTrustedIdentity({ ...route, to, senderId: 'foreign' }, roster), { code: 'IDENTITY_UNTRUSTED' });
+  }
+  assert.throws(() => resolveTrustedIdentity(route, roster), { code: 'IDENTITY_UNTRUSTED' });
+  assert.throws(() => resolveTrustedIdentity({ ...route, to: 'unknown' }, roster), { code: 'IDENTITY_UNTRUSTED' });
+  assert.throws(() => assertRosterPolicyAgreement({ ...roster, approvedIds: roster.approvedIds.slice(1) }, policy));
+  const missingControl = { ...policy, rules: policy.rules.filter(rule => rule.subject !== roster.approvedIds[0] || rule.actionClass !== 'control') };
+  assert.throws(() => assertRosterPolicyAgreement(roster, missingControl));
+});
+
+function fixture(registrationMode: 'full' | 'tool-discovery' = 'full', haResponse: 'valid' | 'unavailable' | 'malformed' = 'valid') {
   const identities = loadCanonicalIdentityContract();
   const config: unknown = JSON.parse(readFileSync('agents/reminder-service/config/recipients.json', 'utf8'));
   assert(plain(config) && Array.isArray(config.recipients));
@@ -38,8 +68,9 @@ function fixture(registrationMode: 'full' | 'tool-discovery' = 'full') {
   Reflect.set(globalThis, port, { async readCredential() { authority(); state.credentials++; return 'synthetic-fixture-only'; },
     async fetchImpl(url: string, options: RequestInit) {
       authority(); assert.equal(options.method, 'GET'); state.reads++;
+      if (haResponse === 'unavailable') return new Response(null, { status: 503 });
       const value = url.endsWith(`/api/states/${VACUUM_ENTITY}`)
-        ? { entity_id: VACUUM_ENTITY, state: 'docked', attributes: { battery: 90, active_segments: [], current_segment: null },
+        ? { entity_id: VACUUM_ENTITY, state: 'docked', attributes: { battery: haResponse === 'malformed' ? 999 : 90, active_segments: [], current_segment: null },
           last_updated: new Date(Date.now() - 1_000).toISOString() } : [];
       if (state.retireOnRead) state.current = false;
       return new Response(JSON.stringify(value), { status: 200 });
@@ -106,13 +137,40 @@ test('Jessica tool-discovery registers inert schemas and retains live Response a
 
 test('Jessica status composes canonical HA read, authorization, domain result and retained Response custody', async () => {
   const f = fixture();
-  const carrier = await f.tool.execute('status-call', { operation: 'status' });
-  const result = validateDomainResultEnvelope(carrier.details);
+  const catalog = { async search(query: string) {
+    assert.equal(query, 'jessica_task operation status');
+    return [async function jessica_task(request: { operation: 'status' }) {
+      return (await f.tool.execute('status-call', request)).details;
+    }];
+  } };
+  const hits = await catalog.search('jessica_task operation status');
+  const tool = hits.find(hit => hit.name === 'jessica_task');
+  assert.ok(tool);
+  const result = validateDomainResultEnvelope(await tool({ operation: 'status' }));
   assert.equal(result.executionMode, 'deterministic'); assert.equal(result.outcome.status, 'success');
   assert.equal(result.facts.verified, true); assert.equal(result.effects.status, 'none');
+  assert.ok(result.content?.state === 'usable');
+  assert.match(result.content.text, /Home Assistant/u);
+  assert.match(result.content.text, /90%/u);
   assert.equal(f.state.reads, 2); assert.equal(f.state.credentials, 2);
   assert.deepEqual(f.state.records, [result]); assert.equal(f.state.retained.length, 1);
+  await f.tool.execute('status-call', { operation: 'status' });
+  assert.equal(f.state.reads, 4);
   f.state.retained[0]!(); f.state.current = false; assert.throws(f.state.retained[0]!, /retired/);
+});
+
+test('unavailable and malformed HA status return a handled domain failure without effects', async () => {
+  for (const fault of ['unavailable', 'malformed'] as const) {
+    const f = fixture('full', fault);
+    const result = validateDomainResultEnvelope((await f.tool.execute('status-call', { operation: 'status' })).details);
+    assert.equal(result.outcome.disposition, 'failed');
+    assert.equal(result.facts.verified, false);
+    assert.equal(result.effects.status, 'none');
+    assert.equal(result.failures?.domain?.sideEffects, 'none');
+    assert.ok(result.failures?.handling?.code);
+    assert.equal(result.failures.handling.code, result.failures.domain?.code);
+    assert.equal(f.state.reads, 1);
+  }
 });
 
 for (const fault of ['missing-source', 'untrusted', 'retired', 'retired-during-read', 'history-v1', 'history-v2'] as const) {

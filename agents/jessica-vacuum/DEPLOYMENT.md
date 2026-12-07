@@ -22,6 +22,8 @@ Future changes should be made to the Benson-owned source and deployed only
 after the relevant stage's validation and acceptance. Treat the copies in
 `/usr/local/bin` as deployed artifacts, not editing targets.
 
+The Stage 2–8 sections below record historical deployment and rollback procedures. The current Jessica plugin builds from `lib/*.ts` and `integrations/openclaw/plugins/benson-jessica-tool/src/`. The pre-retirement JavaScript paths in these sections are recoverable from commit `16f734e8e7fd`. Current G5 acceptance and recovery are in [Implementation Plan §1.5](../../BENSON_DECISION_ROUTING_IMPLEMENTATION_PLAN.md#15-generic-foundation-v1--approved-delivery-priority-2026-10-10).
+
 ## Stage 2 domain core
 
 `lib/` contains closed request/result validation, a map-bound room resolver,

@@ -1,0 +1,63 @@
+[
+  {
+    "key": "device:jessica-vacuum",
+    "value": {
+      "version": "2",
+      "active": null,
+      "resource": {
+        "generation": 1,
+        "owner": {
+          "requestKey": "fixture-request",
+          "operationId": "fixture-operation",
+          "requestEpoch": "fixture-epoch",
+          "requesterId": "fixture-subject",
+          "generation": 1
+        },
+        "inFlight": null,
+        "uncertain": false
+      }
+    }
+  },
+  {
+    "key": "operation:fixture-operation",
+    "value": {
+      "version": "1",
+      "operationId": "fixture-operation",
+      "result": {
+        "schemaVersion": "1",
+        "domain": "jessica-vacuum",
+        "status": "success",
+        "data": {
+          "operationId": "fixture-operation",
+          "outcome": "started"
+        }
+      }
+    }
+  },
+  {
+    "key": "request:fixture-request",
+    "value": {
+      "version": "1",
+      "requestHash": "fixture-request-digest",
+      "planHash": "fixture-plan-digest",
+      "result": {
+        "schemaVersion": "1",
+        "domain": "jessica-vacuum",
+        "status": "success",
+        "data": {
+          "operationId": "fixture-operation",
+          "outcome": "started"
+        }
+      }
+    }
+  },
+  {
+    "key": "under-test:fixture-capability",
+    "value": {
+      "version": "1",
+      "requestKey": "fixture-request",
+      "operationId": "fixture-operation",
+      "claimedAt": "1970-01-01T00:00:00.000Z"
+    }
+  }
+]

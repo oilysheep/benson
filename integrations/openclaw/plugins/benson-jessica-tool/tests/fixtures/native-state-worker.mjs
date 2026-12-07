@@ -1,15 +1,16 @@
 // Disposable TS01 native fixture. Missing public factory declarations are not shimmed.
 import assert from 'node:assert/strict';
 import { createPluginStateKeyedStore, createPluginStateSyncKeyedStore } from 'openclaw/plugin-sdk/plugin-state-store-runtime';
-import { createOperationState, JESSICA_STATE_OPTIONS } from '../../dist/operation-state.js';
+import legacyRows from './legacy-native-rows.json' with { type: 'json' };
 import { createNativeJessicaState } from '../../../../../../output/typescript/integrations/openclaw/plugins/benson-jessica-tool/src/state.js';
-import { createOperationState as createCandidateOperationState, migrateLegacyJessicaIdle } from '../../../../../../output/typescript/agents/jessica-vacuum/lib/operation-state.js';
+import { createOperationState, migrateLegacyJessicaIdle } from '../../../../../../output/typescript/agents/jessica-vacuum/lib/operation-state.js';
 import { validateResult } from '../../../../../../output/typescript/agents/jessica-vacuum/lib/results.js';
 import { fixture as domainFixture } from '../../../../../../output/typescript/integrations/openclaw/plugins/benson-jessica-tool/tests/fixtures/domain-state.js';
 
 assert.ok(process.env.OPENCLAW_STATE_DIR?.startsWith('/tmp/benson-ts01-state-'));
 const plugin = 'benson-jessica-tool';
-const options = { ...JESSICA_STATE_OPTIONS, env: process.env };
+// The original sync writer used this namespace. Keep the reader/writer compatibility check independent.
+const options = { namespace: 'jessica-operations-v1', maxEntries: 10_000, overflowPolicy: 'reject-new', env: process.env };
 const sync = createPluginStateSyncKeyedStore(plugin, options);
 const store = createPluginStateKeyedStore(plugin, options);
 let invocationActive = true, pluginActive = true;
@@ -21,8 +22,9 @@ const nativeState = { openKeyedStore: opts => createPluginStateKeyedStore(plugin
   { ...opts, env: process.env }, () => { if (!pluginActive) throw new Error('fixture-plugin-stopped'); }) };
 const adapter = createNativeJessicaState(nativeState, authority);
 const observations = new Map();
-const candidate = () => createCandidateOperationState(adapter);
-const candidateIntent = domainFixture().intent;
+const candidate = () => createOperationState(adapter);
+const domain = domainFixture();
+const candidateIntent = domain.intent;
 const candidateResult = validateResult({ schemaVersion: '1', domain: 'jessica-vacuum', operation: 'clean', status: 'failure', verified: false,
   data: { operationId: candidateIntent.operationId, rooms: candidateIntent.plan.rooms.map(room => room.slug), outcome: 'not_sent',
     dispatch: 'not_attempted', observation: null, appliedSettings: {} }, warnings: [], pendingContext: null,
@@ -32,14 +34,12 @@ for (const method of ['observe', 'compareAndApply', 'registerIfAbsent', 'withCur
   assert.equal(typeof store[method], 'function', `missing public state primitive ${method}`);
 }
 const DEVICE = 'device:jessica-vacuum';
-const intent = { version: '1', requestKey: 'fixture-request', operationId: 'fixture-operation',
-  requestEpoch: 'fixture-epoch', requesterId: 'fixture-subject', requestHash: 'fixture-request-digest',
-  planHash: 'fixture-plan-digest', phase: 'prepared', stepIndex: 0 };
-const result = { schemaVersion: '1', domain: 'jessica-vacuum', status: 'success',
-  data: { operationId: intent.operationId, outcome: 'started' } };
-const state = () => createOperationState(sync, { verifyRelease: (owner, evidence) =>
-  evidence?.kind === 'fixture-release' && evidence.generation === owner.generation &&
-  evidence.operationId === owner.operationId });
+const startedAt = domain.clock().toISOString();
+const started = validateResult({ schemaVersion: '1', domain: 'jessica-vacuum', operation: 'clean', status: 'success', verified: true,
+  data: { operationId: candidateIntent.operationId, rooms: [domain.room.slug], outcome: 'started', dispatch: 'accepted',
+    observation: { observedAt: startedAt, sourceUpdatedAt: startedAt, state: 'cleaning', activeSegments: [domain.room.segmentId],
+      currentSegment: domain.room.segmentId, taskStatus: { state: 'room_cleaning', sourceUpdatedAt: startedAt } }, appliedSettings: {} },
+  warnings: [], error: null, pendingContext: null }, candidateIntent.plan, domain.clock());
 
 async function execute(command) {
   switch (command.action) {
@@ -170,6 +170,15 @@ async function execute(command) {
       const owner = candidate();
       return owner.claimMutation(await owner.active(), new Date(0));
     }
+    case 'finishRelease': {
+      const owner = createOperationState(adapter, { verifyRelease: (held, proof) =>
+        proof?.kind === 'fixture-release' && proof.generation === held.generation && proof.operationId === held.operationId });
+      await owner.finish(await owner.active(), started);
+      const held = (await owner.resource()).owner;
+      assert.ok(held);
+      assert.equal(await owner.releaseResource(held, { kind: 'fixture-release', generation: held.generation, operationId: held.operationId }), true);
+      return store.lookup(DEVICE);
+    }
     case 'candidateSnapshot': {
       const owner = candidate();
       return { active: await owner.active(), resource: await owner.resource(), history: await owner.history(candidateIntent.requestKey),
@@ -181,18 +190,18 @@ async function execute(command) {
       assert.ok(reservation.active);
       let writes = 0;
       const committed = value => { if (++writes === command.writes) throw new Error('fixture-candidate-crash-boundary'); return value; };
-      const interrupted = createCandidateOperationState({ ...adapter,
+      const interrupted = createOperationState({ ...adapter,
         async compareAndSet(...args) { return committed(await adapter.compareAndSet(...args)); },
         async registerIfAbsent(...args) { return committed(await adapter.registerIfAbsent(...args)); },
       });
-      await assert.rejects(interrupted.finish(reservation.active, candidateResult), /fixture-candidate-crash-boundary/);
+      await assert.rejects(interrupted.finish(reservation.active, command.outcome === 'started' ? started : candidateResult), /fixture-candidate-crash-boundary/);
       return { writes };
     }
     case 'candidateRecover': {
       const owner = candidate();
       const current = await owner.active();
       const final = (await owner.history(candidateIntent.requestKey))?.result ?? current?.result;
-      assert.deepEqual(final, candidateResult);
+      assert.deepEqual(final, command.outcome === 'started' ? started : candidateResult);
       if (current) await owner.finish(current, final);
       return { final, active: await owner.active(), resource: await owner.resource(),
         history: await owner.history(candidateIntent.requestKey), duplicate: await owner.reserve(candidateIntent),
@@ -208,54 +217,9 @@ async function execute(command) {
       for (const { key, value } of command.entries) await store.register(key, value);
       return { sync: sync.entries(), async: await store.entries() };
     case 'seed': {
-      const owner = state();
-      assert.equal(owner.reserve(intent).kind, 'reserved');
-      assert.equal(owner.claimUnderTest('fixture-capability', intent.requestKey, intent.operationId, new Date(0)), true);
-      owner.finish(owner.active(), result);
+      // Captured from the retired sync writer in a disposable namespace at 16f734e.
+      for (const { key, value } of legacyRows) sync.register(key, value);
       return { sync: sync.entries(), async: await store.entries() };
-    }
-    case 'reserve': return state().reserve(intent);
-    case 'claimMutation': {
-      const owner = state();
-      return owner.claimMutation(owner.active(), new Date(0));
-    }
-    case 'finishRelease': {
-      const owner = state();
-      owner.finish(owner.active(), result);
-      const retained = owner.resource().owner;
-      assert.equal(owner.releaseResource(retained, { kind: 'fixture-release',
-        operationId: retained.operationId, generation: retained.generation }), true);
-      return store.lookup(DEVICE);
-    }
-    case 'snapshot': {
-      const owner = state();
-      return { active: owner.active(), resource: owner.resource(), history: owner.history(intent.requestKey),
-        duplicate: owner.reserve(intent), operation: owner.operation(intent.operationId) };
-    }
-    case 'finishUntil': {
-      const owner = state();
-      owner.reserve(intent);
-      let writes = 0;
-      const committed = (value) => {
-        writes += 1;
-        if (writes === command.writes) throw new Error('fixture-crash-boundary');
-        return value;
-      };
-      const interrupted = createOperationState({
-        lookup: (...args) => sync.lookup(...args),
-        update: (...args) => committed(sync.update(...args)),
-        registerIfAbsent: (...args) => committed(sync.registerIfAbsent(...args)),
-      });
-      assert.throws(() => interrupted.finish(interrupted.active(), result), /fixture-crash-boundary/);
-      return { writes };
-    }
-    case 'recoverFinish': {
-      const owner = state();
-      const final = owner.history(intent.requestKey)?.result ?? owner.active()?.result;
-      assert.deepEqual(final, result);
-      if (owner.active()) owner.finish(owner.active(), result);
-      return { final, snapshot: { active: owner.active(), resource: owner.resource(),
-        history: owner.history(intent.requestKey), duplicate: owner.reserve(intent) } };
     }
     case 'revocation': {
       await store.observe(DEVICE);
