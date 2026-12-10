@@ -1,0 +1,288 @@
+--- a/dist/agent-runner-run-3xhrTB12.mjs
++++ b/dist/agent-runner-run-3xhrTB12.mjs
+@@ -38,7 +38,7 @@
+ import { _ as resolveDefaultAgentId, r as resolveAgentConfig } from "./agent-scope-config-fjA2T9Gz.mjs";
+ import { o as measureDiagnosticsTimelineSpan } from "./diagnostics-timeline-CPYKmKBU.mjs";
+ import { Ct as AgentActivityItemSchema } from "./sessions-D1v--wwY.mjs";
+-import { t as GatewayDrainingError } from "./gateway-work-admission-kHo3f3-G.mjs";
++import { l as getGatewayRestartDrainSignal, t as GatewayDrainingError } from "./gateway-work-admission-kHo3f3-G.mjs";
+ import { c as resolveSessionStorePathCore } from "./paths-Bprr747h.mjs";
+ import { t as createDedupeCache } from "./dedupe-CKIZ4EZw.mjs";
+ import { t as normalizeChatType } from "./chat-type-qwvaeaJu.mjs";
+@@ -578,9 +578,9 @@
+ 	}
+ }
+ async function handleReplyAgentRunError(error, context) {
+-	const { resolveVisibleReplyDelivery, isHeartbeat, replyExpectation, isRestartRecoveryArmed, replyOperation, resolvedVerboseLevel, returnWithQueuedFollowupDrain, sessionCtx } = context;
++	const { resolveVisibleReplyDelivery, isHeartbeat, replyExpectation, isRestartRecoveryArmed, replyOperation, isFinalReplyFenced, resolvedVerboseLevel, returnWithQueuedFollowupDrain, sessionCtx } = context;
+ 	if (isReplyOperationSuperseded(replyOperation)) return { text: SILENT_REPLY_TOKEN };
+-	if (replyOperation.result?.kind === "aborted" && replyOperation.result.code === "aborted_by_user") return returnWithQueuedFollowupDrain({ text: SILENT_REPLY_TOKEN });
++	if (isFinalReplyFenced()) return returnWithQueuedFollowupDrain(void 0);
+ 	if (resolveReplyOperationAbortReason(replyOperation, error) === "restart") {
+ 		replyOperation.abortForRestart();
+ 		if (await isRestartRecoveryArmed() || isReplyOperationSuperseded(replyOperation) || resolveReplyOperationAbortReason(replyOperation) === "user") return returnWithQueuedFollowupDrain({ text: SILENT_REPLY_TOKEN });
+@@ -4834,7 +4834,7 @@
+ //#region src/auto-reply/reply/agent-runner-completion.ts
+ /** One retained terminal owner, including no-send and exceptional completion. */
+ async function withAgentTurnCompletion(params, consume) {
+-	const { storePath, sessionKey, entry, operation } = params;
++	const { storePath, sessionKey, entry, operation, isFinalReplyFenced } = params;
+ 	if (!storePath || !sessionKey || !entry) return consume(void 0);
+ 	const writer = params.writer ?? entry;
+ 	const expected = {
+@@ -4900,18 +4900,32 @@
+ 			async complete(pendingFinalDelivery) {
+ 				if (finished) {
+ 					if (pendingFinalDelivery) throw new Error("Final delivery custody is already settled");
+-					return snapshot.entry;
++					return { entry: snapshot.entry };
+ 				}
+ 				finished = true;
+ 				await refresh();
+ 				let restartClaimCleanup = params.prepareRestartClaimCleanup?.(snapshot.entry);
+ 				let { reducers } = project();
+-				if (reducers.length === 0 && !pendingFinalDelivery && !restartClaimCleanup) return snapshot.entry;
++				if (reducers.length === 0 && !pendingFinalDelivery && !restartClaimCleanup) return { entry: snapshot.entry };
+ 				const committed = {};
+-				const outcome = await runSessionActorCommand(actor, authority, async (current) => {
++				let finalDeliveryRefused = false;
++				let admittedFinalDelivery;
++				const runCompletion = () => runSessionActorCommand(actor, authority, async (current) => {
+ 					snapshot = current ?? actor.snapshot(authority) ?? await actor.read(authority);
+ 					({reducers} = project());
+ 					restartClaimCleanup = params.prepareRestartClaimCleanup?.(snapshot.entry);
++					const finalDelivery = pendingFinalDelivery && !finalDeliveryRefused && !isFinalReplyFenced() ? pendingFinalDelivery : void 0;
++					admittedFinalDelivery = finalDelivery;
++					const commandAuthority = finalDelivery ? {
++						...authority,
++						authorize(stage, facts) {
++							authority.authorize(stage, facts);
++							if (stage === "commit" && facts.entry?.pendingFinalDelivery?.intentId === finalDelivery.intentId && isFinalReplyFenced()) {
++								finalDeliveryRefused = true;
++								throw new Error("Terminal final-delivery admission closed");
++							}
++						}
++					} : authority;
+ 					return actor.completeTurn({
+ 						commandId: randomUUID(),
+ 						phaseId: `complete:${operationKey}`,
+@@ -4922,27 +4936,30 @@
+ 							lifecycleRevision: expected.lifecycleRevision ?? null,
+ 							writerRunId: expected.writerRunId,
+ 							expectedState: buildRestartRecoveryExpectedState(snapshot.entry),
+-							...pendingFinalDelivery ? { lifecycle: { updatedAt: Date.now() } } : {}
++							...finalDelivery ? { lifecycle: { updatedAt: Date.now() } } : {}
+ 						},
+-						pendingFinalDelivery,
++						pendingFinalDelivery: finalDelivery,
+ 						restartClaimCleanup: restartClaimCleanup?.operation
+-					}, authority, { committed: (receipt) => {
++					}, commandAuthority, { committed: (receipt) => {
+ 						committed.receipt = receipt.receipt;
+ 						restartClaimCleanup?.committed();
+ 					} });
+ 				});
++				let outcome = await runCompletion();
++				// A refused final-delivery commit leaves terminal accounting to the retained writer.
++				if (finalDeliveryRefused && outcome.kind === "rolled-back" && !committed.receipt) outcome = await runCompletion();
+ 				if (committed.receipt) {
+ 					snapshot = committed.receipt.postimage;
+ 					params.publish(snapshot.entry);
+ 				}
+-				if (outcome.kind === "rolled-back" && outcome.reason !== "stale-state" && !pendingFinalDelivery && reducers.every((reducer) => reducer.kind === "usage")) {
++				if (outcome.kind === "rolled-back" && outcome.reason !== "stale-state" && !admittedFinalDelivery && reducers.every((reducer) => reducer.kind === "usage")) {
+ 					await refresh();
+ 					logVerbose(`failed to persist usage update: ${outcome.error.message}`);
+-					return snapshot.entry;
++					return { entry: snapshot.entry };
+ 				}
+ 				if (outcome.kind !== "committed") throw new SqliteWorkerError(outcome.error.message, outcome.kind === "unknown" ? "outcome-unknown" : "unavailable");
+ 				if (outcome.failure) throw new Error(outcome.failure.message);
+-				return snapshot.entry;
++				return { entry: snapshot.entry, finalDeliveryAdmitted: admittedFinalDelivery !== void 0 };
+ 			}
+ 		};
+ 		let value;
+@@ -5576,6 +5593,7 @@
+ 	const { autoCompactionCount, runResult, verboseEnabled } = accounting;
+ 	const { completion } = context;
+ 	const { completedSourceReplyDelivery, guardedReplyPayloads, responseUsageLine } = prepared;
++	if (context.isFinalReplyFenced()) return;
+ 	let { activeSessionEntry } = prepared;
+ 	let finalPayloads = guardedReplyPayloads;
+ 	const prefixNotices = [];
+@@ -5616,6 +5634,7 @@
+ 		resolvedBlockStreamingBreak,
+ 		preflightCompactionApplied
+ 	});
++	if (context.isFinalReplyFenced()) return;
+ 	const isHookBlockedRun = runResult.meta?.error?.kind === "hook_block";
+ 	const rawAssistantText = isHookBlockedRun ? void 0 : runResult.meta?.finalAssistantRawText ?? runResult.meta?.finalAssistantVisibleText;
+ 	if (prefixNotices.length > 0) finalPayloads = [...prefixNotices, ...finalPayloads];
+@@ -5693,7 +5712,7 @@
+ 				opts
+ 			});
+ 			if (!completion) throw new Error("Pending final delivery has no admitted completion actor");
+-			const persistedPendingFinalDelivery = await completion.complete({
++			const { entry: persistedPendingFinalDelivery, finalDeliveryAdmitted } = await completion.complete({
+ 				...pendingText && commandOwnerReference === void 0 ? {
+ 					kind: "replayable",
+ 					text: pendingText
+@@ -5703,11 +5722,12 @@
+ 				context: pendingFinalDeliveryContext,
+ 				createdAt: Date.now()
+ 			});
++			if (!finalDeliveryAdmitted) return;
+ 			if (persistedPendingFinalDelivery?.sessionId !== expectedSessionId || persistedPendingFinalDelivery.pendingFinalDelivery?.intentId !== pendingFinalDeliveryIntentId) throw new Error("pending final delivery session changed or was deleted");
+ 			activeSessionEntry = persistedPendingFinalDelivery;
+ 		}
+ 	}
+-	activeSessionEntry = await completion?.complete() ?? activeSessionEntry;
++	activeSessionEntry = (await completion?.complete())?.entry ?? activeSessionEntry;
+ 	const result = returnWithQueuedFollowupDrain(finalPayloads.length <= 1 ? finalPayloads[0] : finalPayloads);
+ 	scheduleReplySessionMaintenance({
+ 		context,
+@@ -6536,7 +6556,7 @@
+ }
+ /** Queue custody, not a second scheduler, owns every automatic Goal turn. */
+ async function enqueueGoalContinuation(params) {
+-	const eligible = () => !params.operation.abortSignal.aborted && params.operation.result?.kind !== "failed" && params.operation.result?.kind !== "aborted" && !isFollowupRunAborted(params.base) && getFollowupQueueDepth(params.queueKey) === 0;
++	const eligible = () => !params.isFinalReplyFenced?.() && !params.operation.abortSignal.aborted && params.operation.result?.kind !== "failed" && params.operation.result?.kind !== "aborted" && !isFollowupRunAborted(params.base) && getFollowupQueueDepth(params.queueKey) === 0;
+ 	if (!isGoalContinuationOutcome(params.result) || !eligible()) return false;
+ 	const { listUnsettledRequesterChildren } = await import("./subagent-registry-CZLw1jFU.mjs");
+ 	if ((await listUnsettledRequesterChildren({
+@@ -6618,9 +6638,10 @@
+ 			}
+ 		}
+ 	};
++	if (!eligible()) return false;
+ 	const enqueued = enqueueFollowupRun(params.queueKey, nudge, params.settings, "message-id", params.runFollowup, false);
+ 	if (enqueued) runAfterReplyOperationClear(params.operation, () => {
+-		if (params.operation.result?.kind !== "completed") cancellation.abort();
++		if (params.operation.result?.kind !== "completed" || params.isFinalReplyFenced?.()) cancellation.abort();
+ 	});
+ 	return enqueued;
+ }
+@@ -6635,6 +6656,7 @@
+ 		entry: context.activeSessionEntry,
+ 		writer: context.execution.sessionWriter,
+ 		operation: context.replyOperation,
++		isFinalReplyFenced: context.isFinalReplyFenced,
+ 		prepareRestartClaimCleanup: context.prepareRestartClaimCleanup,
+ 		publish(entry) {
+ 			context.activeSessionEntry = entry;
+@@ -6646,6 +6668,7 @@
+ 			completion
+ 		};
+ 		const accounting = await accountAgentTurn(current);
++		if (context.isFinalReplyFenced(accounting.runResult.meta?.aborted)) return { result: void 0, accounting };
+ 		const prepared = await prepareReplyAgentPayloads({
+ 			context: current,
+ 			accounting
+@@ -6681,6 +6704,7 @@
+ 			accounting
+ 		};
+ 	});
++	if (context.isFinalReplyFenced()) return context.returnWithQueuedFollowupDrain(void 0);
+ 	if (!context.isHeartbeat && context.sessionKey && context.storePath && context.execution.status === "ok" && completedAccounting.activeSessionEntry?.goal?.status === "active") await enqueueGoalContinuation({
+ 		base: context.followupRun,
+ 		result: completedAccounting.runResult,
+@@ -6693,6 +6717,7 @@
+ 		settings: context.resolvedQueue,
+ 		sourceRunId: context.runId,
+ 		operation: context.replyOperation,
++		isFinalReplyFenced: context.isFinalReplyFenced,
+ 		runFollowup: context.runFollowupTurn
+ 	});
+ 	return context.returnWithQueuedFollowupDrain(result);
+@@ -8533,7 +8558,7 @@
+ }
+ async function executePreparedReplyAgentRun(input) {
+ 	const context = { ...input };
+-	const { activeSessionStore, admitUserTurn, beginBeforeAgentReply, checkpointBeforeAgentReply, defaultModel, followupRun, getActiveSessionEntry, opts, replyOperation, replyThreadingOverride, returnWithQueuedFollowupDrain, sendDirectCompactionNotice, sessionCtx, sessionKey, setActiveSessionEntry, setRunFollowupTurn, storePath, toolProgressDetail, traceAgentPhase, turnAdoptionLifecycle, typing, typingMode, typingSignals } = context;
++	const { activeSessionStore, admitUserTurn, beginBeforeAgentReply, checkpointBeforeAgentReply, defaultModel, followupRun, getActiveSessionEntry, isFinalReplyFenced, opts, replyOperation, replyThreadingOverride, returnWithQueuedFollowupDrain, sendDirectCompactionNotice, sessionCtx, sessionKey, setActiveSessionEntry, setRunFollowupTurn, storePath, toolProgressDetail, traceAgentPhase, turnAdoptionLifecycle, typing, typingMode, typingSignals } = context;
+ 	let activeSessionEntry = getActiveSessionEntry();
+ 	await typingSignals.signalRunStart();
+ 	const preflightAdmission = readPendingUserTurnTranscriptAdmission(followupRun.userTurnTranscriptRecorder);
+@@ -8675,6 +8700,7 @@
+ 	});
+ 	if (operationSuperseded) return { text: SILENT_REPLY_TOKEN };
+ 	if (runOutcome.outcome.kind !== "settled") {
++		if (isFinalReplyFenced()) return returnWithQueuedFollowupDrain(void 0);
+ 		if (runOutcome.outcome.kind === "rejected" && !replyOperation.result && resolveReplyOperationRunState(opts)?.replyCompletion?.outcome !== "pending") replyOperation.fail("run_failed", /* @__PURE__ */ new Error("reply operation exited with final payload"));
+ 		return returnWithQueuedFollowupDrain(runOutcome.outcome.kind === "rejected" ? markPostCompactionModelFailurePayload(runOutcome.outcome.postCompactionModelFailure, runOutcome.outcome.payload) : { text: SILENT_REPLY_TOKEN });
+ 	}
+@@ -9032,6 +9058,7 @@
+ //#endregion
+ //#region src/auto-reply/reply/agent-runner-run.ts
+ async function runReplyAgent(params) {
++	const restartDrainSignal = getGatewayRestartDrainSignal();
+ 	const { followupRun, queueKey, resolvedQueue, shouldSteer, shouldFollowup, hasQueuedFollowups = false, isActive, isRunActive, opts, typing, sessionEntry, sessionStore: activeSessionStore, sessionKey, runtimePolicySessionKey, storePath, defaultModel, resolvedVerboseLevel, toolProgressDetail, isNewSession, blockStreamingEnabled, blockReplyChunking, sessionCtx, typingMode, resetTriggered = false, replyOperation: providedReplyOperation } = params;
+ 	followupRun.operatorAuthority?.assertCurrent();
+ 	const resolveGatewayContext = providedReplyOperation ? getGatewayContextResolver(providedReplyOperation) : readChannelContextGatewayContextResolver(sessionCtx) ?? getPluginRuntimeGatewayRequestScope()?.resolveGatewayContext;
+@@ -9366,6 +9393,11 @@
+ 		}
+ 	}
+ 	bindReplyOperationTyping(replyOperation, typing);
++	let finalReplyFenced = false;
++	const isFinalReplyFenced = (runAborted) => {
++		finalReplyFenced ||= runAborted === true || replyOperation.abortSignal.aborted || replyOperation.result?.kind === "aborted" || restartDrainSignal.aborted;
++		return finalReplyFenced;
++	};
+ 	let runFollowupTurn = queuedRunFollowupTurn;
+ 	let shouldDrainQueuedFollowupsAfterClear = false;
+ 	const returnWithQueuedFollowupDrain = (value) => {
+@@ -9396,10 +9428,11 @@
+ 		},
+ 		storePath
+ 	});
++	let result;
+ 	try {
+ 		if (!providedReplyOperation && opts?.onReplyOperationOwned?.(replyOperation) === true) callerOwnedReplyOperation = replyOperation;
+ 		await replyOperation.bindToolAuthoritySnapshotAsync(prepareReplyToolAuthority(followupRun, void 0, captureReplyOperationSessionReader(replyOperation)));
+-		return prependCompactionNotices(await executePreparedReplyAgentRun({
++		result = await executePreparedReplyAgentRun({
+ 			...params,
+ 			activeSessionStore,
+ 			admitUserTurn,
+@@ -9412,6 +9445,7 @@
+ 			resolveVisibleReplyDelivery,
+ 			activeIsNewSession: isNewSession,
+ 			getActiveSessionEntry: () => activeSessionEntry,
++			isFinalReplyFenced,
+ 			isHeartbeat,
+ 			isRestartRecoveryArmed,
+ 			opts: runOpts,
+@@ -9436,20 +9470,21 @@
+ 			traceAgentPhase,
+ 			turnAdoptionLifecycle,
+ 			typingSignals
+-		}), pendingCompactionNotices, replyOperation);
++		});
+ 	} catch (error) {
+ 		recordReplyOperationAgentTurn(followupRun.replyOperationRunStates, replyOperation);
+-		return prependCompactionNotices(await handleReplyAgentRunError(error, {
++		result = await handleReplyAgentRunError(error, {
+ 			resolveVisibleReplyDelivery,
+ 			userTurnAccepted: followupRun.userTurnTranscriptRecorder?.hasPersisted() === true,
+ 			isHeartbeat,
+ 			replyExpectation,
+ 			isRestartRecoveryArmed,
++			isFinalReplyFenced,
+ 			replyOperation,
+ 			resolvedVerboseLevel,
+ 			returnWithQueuedFollowupDrain,
+ 			sessionCtx
+-		}), pendingCompactionNotices, replyOperation);
++		});
+ 	} finally {
+ 		await cleanupReplyAgentRun({
+ 			blockReplyPipeline,
+@@ -9464,6 +9499,7 @@
+ 			typing
+ 		});
+ 	}
++	return isFinalReplyFenced() ? void 0 : prependCompactionNotices(result, pendingCompactionNotices, replyOperation);
+ }
+ //#endregion
+ export { runReplyAgent };

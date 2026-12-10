@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { DatabaseSync } from 'node:sqlite';
 import type { OpenClawPluginApi, OpenClawPluginToolFactory } from 'openclaw/plugin-sdk/plugin-entry';
 import { createReplyDispatcher, dispatchInboundMessage, getReplyFromConfig } from 'openclaw/plugin-sdk/reply-runtime';
 import { captureRuntimeConfigAsyncReader } from 'openclaw/plugin-sdk/runtime-config-snapshot';
@@ -423,9 +424,11 @@ export async function directTaskEntryExposureWorker() {
 
 export async function residentWorker(bootstrapPlugins: (cfg: OpenClawPluginApi['config']) =>
   Promise<(run: () => Promise<void>) => Promise<void>>, flushLogs: () => Promise<void>,
-  dispatchCall?: { id: string; args: Record<string, unknown> }, nativeToolSearch = false, g2 = false, g2Case = 'positive') {
+  dispatchCall?: { id: string; args: Record<string, unknown> }, nativeToolSearch = false, g2 = false, g2Case = 'positive',
+  gatewayDrain?: () => void) {
   isolated();
-  assert(['positive', 'cancelled-before-delivery', 'stale-before-delivery', 'revoked-before-delivery'].includes(g2Case));
+  assert(['positive', 'cancelled-inflight', 'gateway-drain-inflight', 'cancelled-before-delivery', 'stale-before-delivery', 'revoked-before-delivery'].includes(g2Case));
+  const interruptsRead = (name: string) => name === 'cancelled-inflight' || name === 'gateway-drain-inflight';
   const identities = loadCanonicalIdentityContract('/repo/agents/reminder-service/config/recipients.json');
   const config: unknown = JSON.parse(readFileSync('/repo/agents/reminder-service/config/recipients.json', 'utf8'));
   assert(plain(config) && Array.isArray(config.recipients));
@@ -435,9 +438,59 @@ export async function residentWorker(bootstrapPlugins: (cfg: OpenClawPluginApi['
   const requestText = dispatchCall ? dispatchCall.args.request : text;
   assert.equal(typeof requestText, 'string');
   for (const path of ['/tmp/resident-jessica', '/tmp/resident-routing', '/tmp/main-workspace', '/tmp/jessica-workspace']) mkdirSync(path, { recursive: true });
+  const logFile = '/tmp/g1b-native.log', prefix = 'benson.jessica_g1b ';
+  let logStart = 0, interruptedPendingRead = false;
+  async function readObservations() {
+    await flushLogs();
+    const log = existsSync(logFile) ? readFileSync(logFile).subarray(logStart).toString('utf8') : '';
+    return log.split('\n').filter(Boolean).flatMap(line => {
+      const row: unknown = JSON.parse(line); assert(plain(row));
+      // Native rows contain numeric argument copies and a materialized message.
+      // Count the message once per row, never deduplicate events.
+      if (typeof row.message !== 'string' || !row.message.startsWith(prefix)) return [];
+      const observation: unknown = JSON.parse(row.message.slice(prefix.length));
+      assert(plain(observation)); return [observation];
+    });
+  }
+  const fingerprint = (value: unknown) => { assert.equal(typeof value, 'string'); return createHash('sha256').update(String(value)).digest('hex'); };
+  const execution = (value: Record<string, unknown>) => ({ agentId: value.agentId,
+    sessionKeySha256: fingerprint(value.sessionKey), sessionIdSha256: fingerprint(value.sessionId), runIdSha256: fingerprint(value.runId) });
+  function assertReadBinding(observation: Record<string, unknown>) {
+    const { original, parent: parents, child: children, mainRuns, sourceGuards } = residentCase();
+    assert.equal(parents.length, 1); assert.equal(children.length, 1); assert.equal(sourceGuards.length, 1);
+    const [parent] = parents, [child] = children;
+    assert(plain(parent) && plain(child) && plain(child.parent) && plain(child.child));
+    assert.equal(child.parent.sessionId, parent.sessionId); assert.equal(child.parent.toolCallId, parent.callId);
+    assert.deepEqual(mainRuns, [child.parent.runId]);
+    assert.deepEqual(Object.keys(observation).sort(), ['child', 'parent', 'phase', 'read', 'requester', 'version']);
+    assert.equal(observation.version, 1);
+    assert.deepEqual(observation.parent, { ...execution(child.parent), toolName: 'jessica_task', toolCallIdSha256: fingerprint(parent.callId) });
+    assert.deepEqual(observation.child, { ...execution(child.child), toolName: 'jessica_read', toolCallIdSha256: fingerprint(child.callId) });
+    assert.deepEqual(observation.requester, { senderIdSha256: fingerprint(original.SenderId), channel: 'whatsapp',
+      accountIdSha256: fingerprint(identities.accountId), toSha256: fingerprint(personTo) });
+  }
   const io = residentPort;
   Reflect.set(globalThis, io, { async readCredential() {
-    if (residentCase().name === 'cancelled-inflight') residentCase().abort.abort(new Error('resident cancellation'));
+    if (interruptsRead(residentCase().name)) {
+      // The read remains pending on this port until its persisted admission
+      // is matched to the independently observed live native binding.
+      const observations = await readObservations();
+      assert.deepEqual(observations.map(value => value.phase), ['read_admitted']);
+      const [admission] = observations; assert(admission);
+      assertReadBinding(admission);
+      assert.deepEqual(admission.read, { operation: 'status' });
+      const current = residentCase();
+      current.sourceGuards.forEach(guard => guard());
+      current.guards.forEach(guard => guard());
+      assert.equal(current.backend, 0); assert.equal(current.results, 0);
+      assert(!current.abort.signal.aborted);
+      if (current.name === 'gateway-drain-inflight') {
+        assert(gatewayDrain);
+        gatewayDrain();
+        assert(!current.abort.signal.aborted, 'The fixture parent must remain live through Gateway drain');
+      } else current.abort.abort(new Error('resident cancellation'));
+      interruptedPendingRead = true;
+    }
     return 'synthetic-fixture-only';
   }, async fetchImpl(url: string, options: RequestInit) {
     assert.equal(options.method, 'GET'); residentCase().backend++;
@@ -494,12 +547,13 @@ export async function residentWorker(bootstrapPlugins: (cfg: OpenClawPluginApi['
     if (g2 && !main && done) {
       const message = input.messages.findLast(m => plain(m) && m.role === 'tool'); assert(plain(message));
       assert.equal(typeof message.content, 'string');
-      const value = validateResult(JSON.parse(String(message.content)), null, new Date());
-      final = JSON.stringify({schemaVersion:6,kind:'domain-task',facts:{
-        domain:value.domain,domainSchemaVersion:value.schemaVersion,operation:value.operation,
-        status:value.status,verified:value.verified,verificationScope:value.verified?['status_read']:[],
-        data:value.data,warnings:value.warnings,error:value.error,pendingContext:null,effects:[],uncertainty:[]
-      },userResponse:{state:'usable',text:'Jessica נמצאת בתחנת העגינה.',language:'he'}});
+      const read: unknown = JSON.parse(String(message.content));
+      assert(plain(read) && plain(read.facts));
+      assert.deepEqual(Object.keys(read).sort(), ['facts', 'schemaVersion']);
+      assert.equal(read.schemaVersion, 2);
+      assert.equal(read.facts.operation, 'status');
+      final = JSON.stringify({schemaVersion:6,kind:'domain-task',facts:read.facts,
+        userResponse:{state:'usable',text:'Jessica נמצאת בתחנת העגינה.',language:'he'}});
     }
     const delta = done ? { content: final } : {
       tool_calls: [{ index: 0, id: main ? 'resident-parent-call' : 'resident-child-call', type: 'function', function: {
@@ -515,7 +569,6 @@ export async function residentWorker(bootstrapPlugins: (cfg: OpenClawPluginApi['
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const address = server.address(); assert(address && typeof address !== 'string');
-  const logFile = '/tmp/g1b-native.log';
   const cfg: OpenClawPluginApi['config'] = { logging: { level: 'info', consoleLevel: 'silent', file: logFile },
     cron: { enabled: false }, discovery: { mdns: { mode: 'off' } },
     agents: { ownership: 'explicit', defaults: { systemAgent: { agentId: 'main' }, workspace: '/tmp/main-workspace',
@@ -542,8 +595,9 @@ export async function residentWorker(bootstrapPlugins: (cfg: OpenClawPluginApi['
       'missing-observer', 'throwing-observer', 'revoked-after-backend', 'foreign-requester', 'missing-binding',
       'unauthorized-tool', 'revoked-binding']) {
       await flushLogs();
-      const logStart = existsSync(logFile) ? readFileSync(logFile).length : 0;
-      const positiveRead = g2 || ['positive', 'missing-observer', 'throwing-observer'].includes(name);
+      logStart = existsSync(logFile) ? readFileSync(logFile).length : 0;
+      interruptedPendingRead = false;
+      const positiveRead = g2 ? !interruptsRead(name) : ['positive', 'missing-observer', 'throwing-observer'].includes(name);
       const original = { Body: requestText as string, RawBody: requestText as string, From: personTo, To: personTo, Provider: 'whatsapp', Surface: 'whatsapp',
         AccountId: identities.accountId, SenderId: name === 'foreign-requester' ? '+15550000999' : personTo,
         SessionKey: `agent:main:resident-${randomUUID()}`, MessageSid: randomUUID() };
@@ -558,6 +612,11 @@ export async function residentWorker(bootstrapPlugins: (cfg: OpenClawPluginApi['
       dispatcher.appendBeforeDeliver((value, info) => {
         if (!controller) return null;
         deliveryChecks++;
+        if (g2 && interruptsRead(name)) {
+          const admitted = controller.beforeNativeDeliver(value, info) as typeof value | null;
+          deliveryAdmissions.push(admitted !== null);
+          return admitted;
+        }
         if (g2 && deliveryChecks > 1) {
           // Native dispatch may propose a fallback after the first candidate
           // is vetoed. It is not a request replay; the same once-only Response
@@ -604,6 +663,38 @@ export async function residentWorker(bootstrapPlugins: (cfg: OpenClawPluginApi['
       for (const guard of [...residentCase().guards, ...residentCase().sourceGuards]) assert.throws(guard, name + ': retired authority');
       if (controller && (!g2 || name === 'positive')) assert.equal(controller.beforeNativeDeliver({ text: 'Unapproved fallback' }, { kind: 'final' }), null);
       if (g2) {
+        assert.equal(interruptedPendingRead, interruptsRead(name));
+        if (interruptsRead(name) || name === 'positive') {
+          const observations = await readObservations();
+          assert.deepEqual(observations.map(value => value.phase), interruptsRead(name) ? ['read_admitted'] : ['read_admitted', 'read_validated']);
+          const [admission, validated] = observations; assert(admission);
+          assertReadBinding(admission); assert.deepEqual(admission.read, { operation: 'status' });
+          if (validated) {
+            assertReadBinding(validated);
+            assert.deepEqual(validated.read, { operation: 'status', status: 'success', verified: true });
+          }
+        }
+        if (interruptsRead(name)) {
+          if (name === 'cancelled-inflight') assert.match(residentCase().rejections.join('\n'), /resident cancellation/);
+          if (name === 'gateway-drain-inflight') {
+            const main = new DatabaseSync('/tmp/state/agents/main/agent/openclaw-agent.sqlite', { readOnly: true });
+            try {
+              const row = main.prepare('SELECT entry_json FROM session_nodes WHERE session_key = ? AND entry_valid = 1')
+                .get(original.SessionKey);
+              assert(row && typeof row.entry_json === 'string', 'Retain the interrupted Main entry');
+              const entry: unknown = JSON.parse(row.entry_json);
+              assert(plain(entry));
+              assert(entry.pendingFinalDelivery == null, 'Interrupted Main must leave no pending final for native recovery');
+            } finally { main.close(); }
+          }
+          assert.deepEqual(deliveryAdmissions, Array.from({ length: deliveryChecks }, () => false));
+          assert.equal(residentCase().mainRuns.length, 1);
+          assert.deepEqual(residentCase().taskResults, []);
+          console.log(JSON.stringify({ case: 'g2-full-entry-status', result: 'PASS', scenario: name, interruptedPendingRead,
+            backendReads: residentCase().backend, toolResults: residentCase().results, taskResults: residentCase().taskResults.length,
+            deliveryChecks, deliveryAdmissions, sink: sink.length }));
+          continue;
+        }
         assert(deliveryChecks >= 1, 'Actual native delivery admission must be reached');
         assert(deliveryGuardVerified, 'Native delivery guard outcome must be observed');
         assert.deepEqual(deliveryAdmissions, name === 'positive' ? [true] : Array.from({ length: deliveryChecks }, () => false));
@@ -639,23 +730,21 @@ export async function residentWorker(bootstrapPlugins: (cfg: OpenClawPluginApi['
         'revoked-binding': /native_response_authority_retired/,
       };
       if (expectedFailure[name]) assert.match(residentCase().rejections.join('\n'), expectedFailure[name]!, name + ': exact rejecting boundary');
-      const prefix = 'benson.jessica_g1b ';
-      await flushLogs();
-      const log = existsSync(logFile) ? readFileSync(logFile).subarray(logStart).toString('utf8') : '';
-      const observations = log.split('\n').filter(Boolean).flatMap(line => {
-        const row: unknown = JSON.parse(line); assert(plain(row));
-        // Native rows contain numeric argument copies and a materialized
-        // message. Count the message once per row, never deduplicate events.
-        return typeof row.message === 'string' && row.message.startsWith(prefix)
-          ? [JSON.parse(row.message.slice(prefix.length)) as unknown] : [];
-      });
-      const reads = observations.filter(value => plain(value) && value.phase === 'read_validated');
-      const refusals = observations.filter(value => plain(value) && value.phase === 'g2_blocked');
+      const observations = await readObservations();
+      const admissions = observations.filter(value => value.phase === 'read_admitted');
+      const reads = observations.filter(value => value.phase === 'read_validated');
+      const refusals = observations.filter(value => value.phase === 'g2_blocked');
+      assert.equal(admissions.length, ['positive', 'cancelled-inflight', 'revoked-after-backend'].includes(name) ? 1 : 0, name);
+      assert.equal(interruptedPendingRead, name === 'cancelled-inflight', name);
+      for (const admission of admissions) {
+        assertReadBinding(admission);
+        assert.deepEqual(admission.read, { operation: 'status' });
+      }
       // A refusal alone is not read success. Lost/failed logging never counts as
       // evidence even when native execution itself returned a valid tool result.
       assert.equal(reads.length, name === 'positive' ? 1 : 0, name + ': native read observation');
       assert.equal(refusals.length, ['positive', 'unauthorized-tool'].includes(name) ? 1 : 0, name + ': native G2 observation');
-      const evidenceComplete = reads.length === 1 && refusals.length === 1;
+      const evidenceComplete = admissions.length === 1 && reads.length === 1 && refusals.length === 1;
       assert.equal(evidenceComplete, name === 'positive', name + ': observation completeness');
       for (const observation of observations) {
         const serialized = JSON.stringify(observation);
@@ -673,25 +762,18 @@ export async function residentWorker(bootstrapPlugins: (cfg: OpenClawPluginApi['
         assert(residentCase().rejections.some(s => s.includes('G2_BLOCKED')));
         assert(residentCase().rejections.some(s => s.includes('native_task_result_missing')));
         if (name === 'positive') {
-          const fingerprint = (value: unknown) => { assert.equal(typeof value, 'string'); return createHash('sha256').update(String(value)).digest('hex'); };
-          const execution = (value: Record<string, unknown>) => ({ agentId: value.agentId,
-            sessionKeySha256: fingerprint(value.sessionKey), sessionIdSha256: fingerprint(value.sessionId), runIdSha256: fingerprint(value.runId) });
-          const read = reads[0], refusal = refusals[0]; assert(plain(read) && plain(refusal));
-          assert.equal(read.version, 1); assert.equal(refusal.version, 1);
-          assert.deepEqual(read.parent, { ...execution(child.parent), toolName: 'jessica_task', toolCallIdSha256: fingerprint(parent.callId) });
-          assert.deepEqual(read.child, { ...execution(child.child), toolName: 'jessica_read', toolCallIdSha256: fingerprint(child.callId) });
-          assert.deepEqual(read.requester, { senderIdSha256: fingerprint(original.SenderId), channel: 'whatsapp',
-            accountIdSha256: fingerprint(identities.accountId), toSha256: fingerprint(personTo) });
+          const read = reads[0], refusal = refusals[0]; assert(read && refusal);
+          assertReadBinding(read); assert.equal(refusal.version, 1);
           assert.deepEqual(read.read, { operation: 'status', status: 'success', verified: true });
           assert.deepEqual(refusal.child, execution(child.child));
           assert.deepEqual(refusal.parent, { agentId: 'main', sessionKeySha256: fingerprint(parent.sessionKey),
             sessionIdSha256: fingerprint(parent.sessionId), toolName: 'jessica_task', toolCallIdSha256: fingerprint(parent.callId) });
-          assert.deepEqual(observations.map(value => { assert(plain(value)); return value.phase; }), ['read_validated', 'g2_blocked']);
+          assert.deepEqual(observations.map(value => value.phase), ['read_admitted', 'read_validated', 'g2_blocked']);
         }
       }
       console.log(JSON.stringify({ case: `resident-${name}`, result: 'PASS', backendHttpReads: residentCase().backend,
         toolResults: residentCase().results, mainRuns: residentCase().mainRuns, parent: residentCase().parent, child: residentCase().child, retiredGuards: residentCase().guards.length + residentCase().sourceGuards.length,
-        rejections: residentCase().rejections, sink: sink.length, nativeLogObservations: observations,
+        rejections: residentCase().rejections, sink: sink.length, nativeLogObservations: observations, interruptedPendingRead,
         runtimeEvidence: evidenceComplete ? 'ISOLATED_NATIVE_CAPTURE_PASS' : 'UNPROVEN', G2: 'BLOCKED' }));
     }
     });

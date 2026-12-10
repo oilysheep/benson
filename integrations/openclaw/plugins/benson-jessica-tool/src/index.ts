@@ -167,7 +167,11 @@ export function createJessicaToolEntry({ deviceFor = segment => createHaDevice(c
       // never model arguments; diagnostics grant no authority or completion.
       const task: Parameters<typeof createJessicaTaskToolFactory>[0]['task'] =
         'captureRequesterDelegation' in context && typeof context.captureRequesterDelegation === 'function' ? {
-          source() { return currentNativeTurn(api, context).source(context); },
+          source() {
+            const evidence = currentNativeTurn(api, context).source(context, { fenceGatewayDrain: true });
+            if (!evidence.drainSignal) throw new Error('native_gateway_drain_signal_unavailable');
+            return evidence;
+          },
           async run(request, work) {
             const authority = work.execution.authority;
             authority.assertCurrent();
