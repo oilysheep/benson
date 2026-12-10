@@ -1,0 +1,34 @@
+{
+  "id": "foreground-main-final-lifecycle-2026.10.10",
+  "status": "SCOPED_PRODUCTION_ACCEPTED_TEMPORARY_INSTALL_RESTORED",
+  "package": "openclaw",
+  "version": "2026.10.10",
+  "bensonBaseCommit": "e1879244cd3ef0f6024089aee9109111827f01b1",
+  "artifact": "openclaw-2026.10.10-main-final-lifecycle.patch",
+  "artifactSha256": "90857902fdf87339139922bc52066929a650daa93926e9e783465bac970c4378",
+  "files": [
+    {
+      "path": "dist/agent-runner-run-3xhrTB12.mjs",
+      "beforeSha256": "5344d4c454b85aea9255f33a267df9100a23c4aa8a6a68cdd9e457025972534c",
+      "afterSha256": "8df9d810b22689ae7183a5fdde73a97311f2f6007364e01f53567dff1cca0c8d",
+      "mode": "664"
+    }
+  ],
+  "hostFiles": {
+    "package.json": "24211af07f7be872b714cd2181008b8bc9981a07608e531c3d70fddd3672c28b",
+    "dist/gateway-work-admission-kHo3f3-G.mjs": "1b608bacb466fb1cd14ed0524214156d4f4e663d623485cd5f0f04e1e83477cc",
+    "dist/session-actor-durable-BcxBXS2b.mjs": "c9b16c1330220eca70c01813ab777e2ff84dbeaa2cbc04bbcffb11dca035cfcc",
+    "dist/session-actor-memory-owner-C3pnd6d2.mjs": "0c1463b9f7040f019c76cd921fef40e5919eb9fc5bd3c3bc50e40de81ef57cfd"
+  },
+  "contract": "The foreground Main terminal owner latches trusted Run abort, operation abort and the admitted Gateway generation drain fence. The latched refusal prevents replayable final preparation, actor commit and later visible handoff while retaining native accounting and already committed recovery ownership.",
+  "compatibility": "Exact version, package, host and target pins. The scoped §11.65 execution package pins the other required overlays and runtime dependencies, including K15 and K16. Native persistence and recovery schemas are unchanged. Pre-Run handled replies and queued follow-up admission retain their separate owners.",
+  "rollback": "Any future activation requires exact separate Core and operational approval. Restore only the pinned afterimage to its stopped action-time beforeimage under the existing recovery gate. Preserve native history and reconcile possible effects before restoring or retrying.",
+  "validation": {
+    "isolatedQualificationSha256": "2ece9fe0692136357df79aa80832b4cee1551098c1d5fa685f39730c48e5d6b2",
+    "isolatedIndependentReviewSha256": "5f6145525acef99848b7ea8dc493d2950fc45a64e1bd620aaf855c75589ad14d",
+    "goalFenceQualificationSha256": "d1eee11c4a4df478a3e3e4a17c119707876406ec6582e01c716eec4de29cf471",
+    "rollbackQualificationSha256": "b2f13ef60f655e6e54c05ea0a0c76f6f53b689a8b30c08b89d470af79355d1d0",
+    "successorExecutionPackageSha256": "df33a41956fdd4c262ef0a1dc7cef0f5902b47fb309a57db1cf9de4e23e12a48",
+    "independentSuccessorAcceptanceSha256": "a94d38be4318c71e0c997c62a1f3513d8d15ff861fea6406679e63efc7cbaba4"
+  }
+}

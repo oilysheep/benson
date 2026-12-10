@@ -35,8 +35,10 @@ type NativeRequesterContext = OpenClawPluginToolContext<2> & {
     signal: AbortSignal; assertCurrent(): void;
   };
 };
+type ReadObservation = { phase: 'read_admitted'; read: Pick<Result, 'operation'> } |
+  { phase: 'read_validated'; read: Pick<Result, 'operation' | 'status' | 'verified'> };
 type DelegatedReadSource = Pick<TaskDependencies, 'identity' | 'authority'> & {
-  observeRead?(callId: string, result: Pick<Result, 'operation' | 'status' | 'verified'>): void;
+  observeRead?(callId: string, observation: ReadObservation): void;
 };
 /** Call only after the existing Main task owner has authorized the original
  * request. The host, rather than these arguments, determines the principal.
@@ -67,7 +69,7 @@ export function resolveJessicaRequesterDelegation(context: OpenClawPluginToolCon
     synchronous(context.assertInvocationCurrent(), 'jessica_requester_authority_must_be_synchronous');
     synchronous(native.assertCurrent(), 'jessica_requester_authority_must_be_synchronous');
   } };
-  return { identity, authority, observeRead(callId, result) {
+  return { identity, authority, observeRead(callId, { phase, read }) {
     // Owner-only diagnostic facts, never a grant, receipt or settlement seal.
     // Recheck the live native scope before projecting its private binding.
     // Missing/failed logging leaves proof unavailable; it cannot change access.
@@ -77,13 +79,14 @@ export function resolveJessicaRequesterDelegation(context: OpenClawPluginToolCon
       const execution = (value: typeof native.child) => ({ agentId: value.agentId,
         sessionKeySha256: fingerprint(value.sessionKey), sessionIdSha256: fingerprint(value.sessionId),
         runIdSha256: fingerprint(value.runId) });
-      log?.(`benson.jessica_g1b ${JSON.stringify({ version: 1, phase: 'read_validated',
+      log?.(`benson.jessica_g1b ${JSON.stringify({ version: 1, phase,
         parent: { ...execution(native.parent), toolName: native.parent.toolName, toolCallIdSha256: fingerprint(native.parent.toolCallId) },
         child: { ...execution(native.child), toolName: 'jessica_read', toolCallIdSha256: fingerprint(callId) },
         requester: { senderIdSha256: fingerprint(native.requester.senderId),
           channel: native.requester.deliveryContext.channel, accountIdSha256: fingerprint(native.requester.deliveryContext.accountId),
           toSha256: fingerprint(native.requester.deliveryContext.to) },
-        read: { operation: result.operation, status: result.status, verified: result.verified },
+        read: phase === 'read_admitted' ? { operation: read.operation }
+          : { operation: read.operation, status: read.status, verified: read.verified },
       })}`);
     } catch { /* No raw exception, context, authority handle or request content. */ }
   } };
@@ -128,6 +131,11 @@ export function createJessicaReadToolFactory(options: {
         authorize(options.policy, identity, 'read');
         const request = parseReadRequest(raw);
         if (!operations.includes(request.operation)) throw new TypeError('jessica_read_operation_disabled');
+        if (options.source?.observeRead) {
+          try { options.source.observeRead(callId, { phase: 'read_admitted', read: { operation: request.operation } }); }
+          catch { /* Observation is not authorization. */ }
+          assertInvocationCurrent(authority);
+        }
         const value = await options.read(request, identity, authority);
         assertInvocationCurrent(authority);
         const result = validateResult(value, null, (options.clock ?? (() => new Date()))());
@@ -148,7 +156,8 @@ export function createJessicaReadToolFactory(options: {
           content: [{ type: 'text', text: JSON.stringify({ schemaVersion: 2, facts }) }] } : serialized;
         // Only a validated/serialized result can produce this diagnostic. The
         // final live guard still owns release, including observer side effects.
-        try { options.source?.observeRead?.(callId, result); } catch { /* Observation is not authorization. */ }
+        try { options.source?.observeRead?.(callId, { phase: 'read_validated', read: result }); }
+        catch { /* Observation is not authorization. */ }
         assertInvocationCurrent(authority);
         return output;
       },
@@ -170,7 +179,7 @@ export function createJessicaTaskToolFactory(options: {
     assertResultCurrent?: () => void;
   };
   task?: {
-    source(context: OpenClawPluginToolContext<2>): CurrentRequestEvidence;
+    source(context: OpenClawPluginToolContext<2>): CurrentRequestEvidence & { drainSignal?: AbortSignal };
     history?(context: OpenClawPluginToolContext<2>, callId: string): Promise<Parameters<typeof bindJessicaTaskPending>[1] & { assertRetainedCurrent(): void }>;
     run(request: TaskEnvelope, work: { callId: string; source: CurrentRequestProjection; execution: ExecutionContext;
       pending?: ReturnType<typeof bindJessicaTaskPending> }):
@@ -250,10 +259,11 @@ export function createJessicaTaskToolFactory(options: {
           if (!callerSessionKey || !callerSessionId) throw new Error('jessica_task_caller_unavailable');
           const task = validateTaskEnvelope(request);
           const evidence = synchronous(options.task.source(context), 'jessica_task_source_must_be_synchronous');
+          const taskSignal = evidence.drainSignal ? AbortSignal.any([authority.signal, evidence.drainSignal]) : authority.signal;
           const current = createCurrentRequestContext({ ...evidence, assertCurrent() {
             assertInvocationCurrent(authority); return evidence.assertCurrent();
           } });
-          const source = current.projectCurrentRequest({ signal: authority.signal });
+          const source = current.projectCurrentRequest({ signal: taskSignal });
           if (source.status !== 'available') throw new Error('jessica_task_source_unavailable');
           const binding = source.context.conversation;
           const senderId = context.requesterSenderId, channel = route.channel, accountId = route.accountId, to = route.to;
@@ -266,7 +276,7 @@ export function createJessicaTaskToolFactory(options: {
             if (context.sessionKey !== callerSessionKey || context.sessionId !== callerSessionId ||
               context.requesterSenderId !== senderId || context.deliveryContext?.channel !== channel ||
               context.deliveryContext.accountId !== accountId || context.deliveryContext.to !== to) throw new Error('jessica_task_caller_changed');
-            if (current.revalidateProjection(source, { signal: authority.signal }).status !== 'available') throw new Error('jessica_task_source_retired');
+            if (current.revalidateProjection(source, { signal: taskSignal }).status !== 'available') throw new Error('jessica_task_source_retired');
             const fresh = resolveTrustedIdentity({ channel, accountId, to, senderId: senderId ?? '' }, options.roster);
             if (fresh.senderId !== identity.senderId || fresh.channelKind !== identity.channelKind) throw new Error('jessica_task_identity_changed');
             authorize(options.policy, fresh, 'read');
@@ -282,7 +292,7 @@ export function createJessicaTaskToolFactory(options: {
           } else if (task.version === 2) fail('jessica_pending_history_unavailable');
           assertCurrent();
           const handoff = await options.task.run(task, { callId, source, ...pending ? { pending } : {},
-            execution: { identity, requestEpoch: source.context.current.entryId, authority: { signal: authority.signal, assertCurrent } } });
+            execution: { identity, requestEpoch: source.context.current.entryId, authority: { signal: taskSignal, assertCurrent } } });
           assertCurrent();
           if (released.has(handoff.authority)) throw new Error('jessica_completion_already_released');
           const completion = validateCompletion(handoff.completion, handoff.authority);
@@ -294,7 +304,11 @@ export function createJessicaTaskToolFactory(options: {
           result = project(completion, handoff.authority, { projectEffects: () => handoff.effects });
           if (pending) result = pending.project(result);
           const retainedPending = pending;
-          assertCompletionCurrent = () => { validateCompletion(handoff.completion, handoff.authority); retainedPending?.assertCurrent(); };
+          assertCompletionCurrent = () => {
+            evidence.drainSignal?.throwIfAborted();
+            validateCompletion(handoff.completion, handoff.authority);
+            retainedPending?.assertCurrent();
+          };
           assertCurrent(); released.add(handoff.authority);
         }
         const serialized = synchronous(options.jsonResult(result, callId, assertCompletionCurrent), 'jessica_task_serialization_must_be_synchronous');

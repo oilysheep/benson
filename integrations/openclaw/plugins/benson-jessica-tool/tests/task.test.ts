@@ -479,7 +479,8 @@ test('domain read presentation preserves raw v1 for other reads and failures', a
   }
 });
 
-for (const mode of ['success', 'missing-log', 'throwing-log', 'retired', 'cancelled', 'invalid-result', 'logger-revocation'] as const) {
+for (const mode of ['success', 'missing-log', 'throwing-log', 'retired', 'cancelled', 'invalid-request',
+  'invalid-result', 'entry-logger-revocation', 'logger-revocation'] as const) {
   test(`delegated read diagnostic preserves privacy and live guards (unit mock): ${mode}`, async () => {
     const f = domainFixture(), abort = new AbortController(), messages: string[] = [];
     let live = true, reads = 0;
@@ -496,7 +497,8 @@ for (const mode of ['success', 'missing-log', 'throwing-log', 'retired', 'cancel
       subjectForRoute: (route: string) => route === 'fixture-private' ? 'oren' : null };
     const source = resolveJessicaRequesterDelegation(context, roster, mode === 'missing-log' ? undefined : message => {
       if (mode === 'throwing-log') throw Error('sensitive logger failure must not escape');
-      messages.push(message); if (mode === 'logger-revocation') live = false;
+      messages.push(message);
+      if (mode === 'entry-logger-revocation' || mode === 'logger-revocation' && messages.length === 2) live = false;
     });
     assert(source);
     const tool = createJessicaReadToolFactory({ roster, source, registryConfig: f.registry, policy: loadPolicy(f.policy), clock: f.clock,
@@ -513,13 +515,14 @@ for (const mode of ['success', 'missing-log', 'throwing-log', 'retired', 'cancel
     assert(tool && !Array.isArray(tool));
     if (mode === 'retired') live = false;
     if (mode === 'cancelled') abort.abort();
-    const output = tool.execute('actual-child-call', { operation: 'status' });
-    if (['retired', 'cancelled', 'invalid-result', 'logger-revocation'].includes(mode)) await assert.rejects(output);
+    const output = tool.execute('actual-child-call', { operation: mode === 'invalid-request' ? 'invalid-read' : 'status' });
+    if (['retired', 'cancelled', 'invalid-request', 'invalid-result', 'entry-logger-revocation', 'logger-revocation'].includes(mode))
+      await assert.rejects(output);
     else assert.equal(validateResult((await output).details, null, f.clock()).status, 'success');
-    assert.equal(reads, ['retired', 'cancelled'].includes(mode) ? 0 : 1);
-    assert.equal(messages.length, ['success', 'logger-revocation'].includes(mode) ? 1 : 0);
-    if (messages.length) {
-      const line = messages[0]!;
+    assert.equal(reads, ['retired', 'cancelled', 'invalid-request', 'entry-logger-revocation'].includes(mode) ? 0 : 1);
+    const expectedPhases = ['success', 'logger-revocation'].includes(mode) ? ['read_admitted', 'read_validated']
+      : ['invalid-result', 'entry-logger-revocation'].includes(mode) ? ['read_admitted'] : [];
+    assert.deepEqual(messages.map(line => {
       for (const sensitive of ['fixture-private', 'fixture-account', 'actual-parent', 'actual-child', 'batteryLevel', 'docked', 'assertCurrent', 'signal'])
         assert(!line.includes(sensitive), 'no raw identifiers, result content or handles');
       const observation: unknown = JSON.parse(line.slice('benson.jessica_g1b '.length));
@@ -527,12 +530,13 @@ for (const mode of ['success', 'missing-log', 'throwing-log', 'retired', 'cancel
       const hash = (v: string) => createHash('sha256').update(v).digest('hex');
       assert.equal(observation.parent.toolCallIdSha256, hash('actual-parent-call'));
       assert.equal(observation.child.runIdSha256, hash('actual-child-run'));
-      assert.deepEqual(observation.read, { operation: 'status', status: 'success', verified: true });
-      assert.equal(observation.phase, 'read_validated');
-    }
+      assert.deepEqual(observation.read, observation.phase === 'read_admitted' ? { operation: 'status' }
+        : { operation: 'status', status: 'success', verified: true });
+      return observation.phase;
+    }), expectedPhases);
     live = false;
     const count = messages.length;
-    source.observeRead?.('retired-projection', { operation: 'status', status: 'success', verified: true });
+    source.observeRead?.('retired-projection', { phase: 'read_admitted', read: { operation: 'status' } });
     assert.equal(messages.length, count, 'retired source cannot emit new binding evidence');
   });
 }

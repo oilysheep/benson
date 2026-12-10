@@ -34,7 +34,7 @@ export type ResponseHost = {
  * never serialized, retained for restart, or obtained from model arguments.
  */
 export interface NativeTurn {
-  source(context: ToolContext): CurrentRequestEvidence;
+  source(context: ToolContext, options?: { fenceGatewayDrain: true }): CurrentRequestEvidence & { drainSignal?: AbortSignal };
   currentInput(context: ToolContext): NativeCurrentInputEvidence;
   originalUserTurns(context: ToolContext): Promise<NativeOriginalUserTurns>;
   caller(context: ToolContext, callId: string): Caller;
@@ -134,6 +134,7 @@ export function registerResponseController(api: ResponseHost, identities: Identi
   const key = { channelId: 'whatsapp', accountId: identities.accountId, capability };
   if (api.runtime.channel.runtimeContexts.get(key) !== undefined) fail('native_response_binding_already_owned');
   let live = true;
+  let gatewayDrainSignal: AbortSignal | undefined;
   type RunContext = { agentId?: string; sessionKey?: string; sessionId?: string; runId?: string };
   const binders = new WeakMap<NativeTurn, (context: RunContext, callId?: string, name?: string) => void>();
   const terminals = new WeakMap<NativeTurn, (context: RunContext, success: boolean) => void>();
@@ -174,9 +175,9 @@ export function registerResponseController(api: ResponseHost, identities: Identi
               return { ...value, entryId: request.origin.inputId }; },
             assertRetainedCurrent: current });
         },
-        source(context: ToolContext): CurrentRequestEvidence {
+        source(context: ToolContext, options?: { fenceGatewayDrain: true }) {
           invocation(context);
-          return { request: request.request,
+          const source: CurrentRequestEvidence = { request: request.request,
             binding: { conversationRef: sessionKey, channel: 'whatsapp', accountId: identities.accountId,
               kind: route.sourceType === 'group' ? 'group' : 'direct', peerId: route.sourceId, threadId: null, requesterId: route.senderId },
             currentTurn() {
@@ -196,6 +197,11 @@ export function registerResponseController(api: ResponseHost, identities: Identi
             assertCurrent() { invocation(context); },
             assertAuthorized() { invocation(context); },
           };
+          if (!options?.fenceGatewayDrain) return source;
+          const drainSignal = gatewayDrainSignal;
+          if (!drainSignal) fail('native_gateway_drain_signal_unavailable');
+          drainSignal.throwIfAborted();
+          return { ...source, drainSignal };
         },
         async originalUserTurns(context: ToolContext) {
           invocation(context);
@@ -291,8 +297,9 @@ export function registerResponseController(api: ResponseHost, identities: Identi
     }
   });
   api.on('agent_end', (event, context) => { const turn = scope.getStore(); if (turn && context.agentId === 'main') terminals.get(turn)?.(context, event.success); });
-  api.on('gateway_start', () => {
+  api.on('gateway_start', (_event, context) => {
     if (!live || signal.aborted) return;
+    gatewayDrainSignal = context.abortSignal;
     let selected: unknown;
     try { selected = getPluginRuntimeGatewayRequestScope()?.pluginRegistry; } catch { /* UNKNOWN observation. */ }
     registrationOwnerDiagnostics(api, 'gateway_start', diagnosticRegistrationOwner, selected);
