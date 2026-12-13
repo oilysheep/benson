@@ -372,6 +372,14 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
   }
   return {
     entityIds: [device, taskAlias, COMPLETION_HISTORY_ENTITY, SENSOR_FIELDS.chargingStatus],
+    assertStartCurrent(requester: string, marked?: Dispatch) {
+      if (!authority || !history || authority.signal.aborted || requester !== subject)
+        fail('jessica_completion_source_unavailable');
+      authority.assertCurrent();
+      if (marked && (!run || run.invalid || run.dispatch.operationId !== marked.operationId ||
+          run.dispatch.resourceGeneration !== marked.resourceGeneration || run.serviceAt || run.nativeStartAt || run.candidate))
+        fail('jessica_completion_dispatch_unbound');
+    },
     async onSubscribed(signal: AbortSignal, assertCurrent: () => void) {
       const bound = { signal, assertCurrent };
       const baseline = projectCompletionHistory(await readEntity(COMPLETION_HISTORY_ENTITY, bound), now());
