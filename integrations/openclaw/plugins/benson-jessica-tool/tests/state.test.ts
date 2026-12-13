@@ -134,7 +134,8 @@ test('stopped profile timeout requires launch, one matching cycle, restored valu
     attributes:{'10-17 11:00':{timestamp:priorHead},'10-17 12:00':row}};
   const readiness = {deviceEntity:registry.mapBinding.deviceEntity,observedAt:iso(186),sourceReadAt:iso(185),
     state:'docked',task:0,charging:'charging',hasError:false,pendingTask:false,stationIdle:true};
-  const restored = {...f.evidence,profile:{...profile,fields:profile.fields.map(x=>({...x,updatedAt:iso(184)}))},map:{...f.evidence.map!,observedAt:iso(186)},
+  const restored = {...f.evidence,profile:{...profile,fields:profile.fields.map((x,i)=>({...x,updatedAt:iso(i ? 184 : 180)}))},
+    taskStatus:{state:'completed',sourceUpdatedAt:iso(180),observedAt:iso(186)},map:{...f.evidence.map!,observedAt:iso(186)},
     status:{...f.evidence.status,observedAt:iso(186),sourceUpdatedAt:iso(185)}};
   const failure = {...failed(f),data:{operationId:active.operationId,rooms:[f.room.slug],dispatch:'unknown',outcome:'unknown',
     appliedSettings:{},observation:null,profileChanges:profile.fields.map(({key,value,segment})=>({key,value,segment,status:'verified'}))},

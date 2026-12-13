@@ -94,14 +94,14 @@ export function changedFields(profile: NonNullable<ExecutePlan['profile']>) {
 }
 // Compare the complete set of requested values across each write, including
 // no-ops. Re-reads expose the current state in "previous".
-export function profileMatches(profile: ExecutePlan['profile'], live: DeviceSnapshot['profile'], applied: number) {
+export function profileMatches(profile: ExecutePlan['profile'], live: DeviceSnapshot['profile'], applied: number, restored?: ReadonlySet<number>) {
   if (!profile) return !live;
   if (!live || !isDeepStrictEqual(live.preferences, profile.preferences) ||
       !isDeepStrictEqual(live.repeats, profile.repeats) || live.fields.length !== profile.fields.length) return false;
   let changed = 0;
   return profile.fields.every((field, index) => {
     const actual = live.fields[index];
-    const done = !isDeepStrictEqual(field.previous, field.value) && changed++ < applied;
+    const done = !isDeepStrictEqual(field.previous, field.value) && changed++ < applied && !restored?.has(index);
     return actual && actual.key === field.key && actual.segment === field.segment &&
       isDeepStrictEqual(actual.value, field.value) && isDeepStrictEqual(actual.previous, done ? field.value : field.previous);
   });

@@ -283,7 +283,9 @@ export function planStoppedJessicaRelease(rows: ReadonlyArray<{key: string; valu
       const i = plan.profile.fields.indexOf(field);
       const launched = Date.parse(launch.profile!.fields[i]!.updatedAt);
       const restored = Date.parse(current.profile!.fields[i]!.updatedAt);
-      if (!(launched <= Date.parse(start.observedAt) && Date.parse(end) < restored && restored <= Date.parse(status.observedAt)))
+      const completed = Date.parse(current.taskStatus.sourceUpdatedAt);
+      if (!(launched <= Date.parse(start.observedAt) && Date.parse(start.observedAt) < completed &&
+          completed <= restored && restored <= Date.parse(status.observedAt)))
         throw new Error('Jessica stopped restoration revision invalid');
     }
     // Preserve the original failure under both immutable keys before releasing.

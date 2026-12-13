@@ -147,23 +147,34 @@ export async function restoreProfile(transport: HaTransport, registry: Registry,
   const device = createHaDevice(transport, { home: plan.targetKind === 'home', segments: plan.rooms.map(r => r.segmentId), slugs: plan.rooms.map(r => r.slug),
     preferences: profile.preferences, restoring: profile }, clock);
   const changes = changedFields(profile);
-  const confirm = async (applied: number) => {
+  const restored = new Set<number>();
+  const confirm = async (applied: number, initial = false) => {
     if (plan.underTestId && (registry.underTest?.id !== plan.underTestId || clock().getTime() >= Date.parse(registry.underTest.expiresAt)))
       throw new Error('Restoration authority expired');
     const live = await device.read(guard);
     assertFreshMap(registry, live.map, clock());
+    // Dreame can return a locked option to its baseline at task completion.
+    // Never rewrite it. Keep checking its value during all remaining writes.
+    if (initial && live.taskStatus?.state === 'completed') for (const field of changes) {
+      const index = profile.fields.indexOf(field), value = live.profile?.fields[index];
+      if (value && isDeepStrictEqual(value.previous, field.previous) &&
+          Date.parse(value.updatedAt) >= Date.parse(live.taskStatus.sourceUpdatedAt) &&
+          Date.parse(live.taskStatus.sourceUpdatedAt) > Date.parse(field.updatedAt)) restored.add(index);
+    }
     if ((plan.targetKind === 'home' && live.homeGeometry?.sha256 !== plan.homeGeometrySha256) || live.status.state !== 'docked' || live.status.activeSegments?.length || live.taskStatus?.state !== 'completed' ||
-        live.error || !profileMatches(profile, live.profile, applied)) throw new Error('Jessica restoration precondition changed');
+        live.error || !profileMatches(profile, live.profile, applied, restored)) throw new Error('Jessica restoration precondition changed');
     const updatedAt = revisions();
     for (const pending of changes.slice(0, applied)) {
       const index = profile.fields.indexOf(pending);
-      if (pending.key !== 'sequence' && live.profile!.fields[index]!.updatedAt !== updatedAt[index])
+      if (!restored.has(index) && pending.key !== 'sequence' && live.profile!.fields[index]!.updatedAt !== updatedAt[index])
         throw new Error('Setting was edited after launch');
     }
     return live.profile!;
   };
+  await confirm(changes.length, true);
   for (let i = changes.length; i > 0; i--) {
     const change = changes[i-1]!;
+    if (restored.has(profile.fields.indexOf(change))) continue;
     const { path, body } = profileCommand({ key: change.key, segment: change.segment, value: change.previous });
     let previous = NaN, assertUnchanged: (() => void) | undefined;
     const result = await transport.post(path, body, { signal: guard.signal, assertCurrent() {

@@ -58,7 +58,7 @@ type Grant = { authorityRef: string; authorityRevision: string; expiresAt: numbe
 type Config = { completionAuthority?: { subject: string; sourceRef: string; notify: Grant; reconcile?: Grant; family?: { subject: string; notify: Grant; reconcile: Grant }[] } };
 type Session = { correlation: Extract<OperationCorrelation,{version:'2'}>; segment: number; dispatchedAt: string; published?: boolean; startAt?: string };
 type Fields = Record<string, unknown>;
-type Controls = { lockedRoute?: boolean; editBetweenWrites?: boolean; loseRestoreAck?: boolean; editDuringRestore?: boolean; ready: boolean | 'stale' | 'revoke-during-read'; proof: boolean; duringRead?: () => void; historyOffset?: number } &
+type Controls = { lockedRoute?: boolean; resetRoute?: boolean; editBetweenWrites?: boolean; loseRestoreAck?: boolean; editDuringRestore?: boolean; ready: boolean | 'stale' | 'revoke-during-read'; proof: boolean; duringRead?: () => void; historyOffset?: number } &
   Partial<Record<'omitTaskEvents' | 'resetProgress' | 'remapRoom' | 'extraRow' | 'rewriteRow' | 'republish' | 'omitDock' | 'dockFirst', boolean>> &
   Partial<Record<'progressFields' | 'returningFields' | 'terminalFields' | 'rowFields',Fields>>;
 
@@ -210,7 +210,7 @@ async function setup(t: TestContext, { allowRelease = true, configure, startServ
     if (path.endsWith('/sensor.jesica_charging_status')) return { entity_id: 'sensor.jesica_charging_status', state: 'charging_completed', last_updated: iso() };
     if (profile) {
       const entity_id = basename(path);
-      if (entity_id === 'sensor.jesica_task_status') return {entity_id,state:'completed',last_updated:iso()};
+      if (entity_id === 'sensor.jesica_task_status') return {entity_id,state:'completed',last_updated:terminalAt ?? iso()};
       if (entity_id === 'select.jesica_cleangenius') return {entity_id,state:'off',attributes:{options:['off']},last_updated:iso()};
       if (entity_id === 'number.jesica_wetness_level') {
         if (controls.editDuringRestore) frame(3,'call_service',{domain:'number',service:'set_value',service_data:{entity_id,value:12}});
@@ -310,6 +310,7 @@ async function setup(t: TestContext, { allowRelease = true, configure, startServ
     t.mock.timers.tick(120_000);
     terminalAt = iso();
     if (controls.lockedRoute) {
+      if (controls.resetRoute) route = 'standard';
       const entity_id = 'select.jesica_cleaning_route';
       frame(1, 'state_changed', { entity_id, old_state:{entity_id,state:'unavailable',last_updated:updated},
         new_state:{entity_id,state:route,last_updated:terminalAt} });
@@ -423,6 +424,15 @@ test('ordinary cleaning of the home binds reviewed exclusions, task 1 and one na
   assert(proof.version === '4');
   assert.equal(proof.start.geometry,run.correlation.plan.homeGeometrySha256);
   assert.deepEqual(proof.segments,[]);
+});
+
+test('Dreame restores Standard at task completion, only wetness needs a write', async t => {
+  const f = await setup(t,{profile:true});
+  f.controls.lockedRoute = f.controls.resetRoute = true;
+  await f.start('automatic-standard');
+  f.terminal();
+  assert.equal(factData(await f.event()).release,'released');
+  assert.equal(f.restores,1);
 });
 
 for (const edited of ['none','during','between']) test('Dreame unlocks the same route after cleaning, intervening edit=' + edited, async t => {
