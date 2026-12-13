@@ -13,7 +13,7 @@ import { fail, synchronous } from '../../../benson-routing/core/value.js';
 import { loadCanonicalIdentityContract } from './identity.js';
 import { createReminderTransaction } from './runner.js';
 import { createReminderTaskToolFactory, createReminderToolFactory } from './tool.js';
-import { collectReminderRunEffects, runReminderNativeTask } from './completion.js';
+import { collectReminderRunEffects, reminderCreateFacts, runReminderNativeTask } from './completion.js';
 
 export default definePluginEntry({
   id: 'benson-reminder-tool', name: 'Benson Reminder Tool',
@@ -129,7 +129,12 @@ export default definePluginEntry({
                 check();
                 const raw = createReminderToolFactory({ name, current: work.source,
                   source: { ...work.deps, authority: { signal: lifecycle, assertCurrent: retainedCurrent } },
-                  jsonResult(value, verify, callId) { scope.record(child, callId, name, value, verify); return jsonResult(value); },
+                  jsonResult(value, verify, callId) {
+                    scope.record(child, callId, name, value, verify);
+                    if (request.version !== 1) return jsonResult(value);
+                    const facts = reminderCreateFacts(name, value, callId, work.callId);
+                    return { ...jsonResult({ facts }), details: value };
+                  },
                 })({ ...child, assertInvocationCurrent() {
                   synchronous(child.assertInvocationCurrent(), 'reminder_tool_authority_must_be_synchronous'); check();
                 } });

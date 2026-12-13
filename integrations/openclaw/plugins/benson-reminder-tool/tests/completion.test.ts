@@ -1,7 +1,7 @@
 import { unitToolEvidence } from '../../../benson-routing/tests/fixtures/tool-evidence.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { collectReminderRunEffects, normalizeReminderCompletion, runReminderNativeTask } from '../src/completion.js';
+import { collectReminderRunEffects, reminderCreateFacts, normalizeReminderCompletion, runReminderNativeTask } from '../src/completion.js';
 import { normalizeReminderServiceResult } from '../../../../../agents/reminder-service/lib/results.js';
 import { renderReminderDomainResult } from '../../../../../agents/reminder-service/lib/presentation.js';
 import { createResponseV3Envelope, createResponseV4Envelope } from '../../../benson-routing/core/legacy-response.js';
@@ -226,6 +226,22 @@ test('Reminder discovery prefix is native-correlated and every raw result remain
     assert.throws(() => normalizeReminderCompletion(f.input), /reminder_native_tool_not_admitted|native_completion_unverified/);
     f.state.live = false;
     assert.throws(() => validateCompletion(settled.completion, settled.authority), /source retired/);
+  }
+});
+
+test('current-input create displays the exact Completion facts and rejects a raw carrier report', () => {
+  for (const rawReport of [false, true]) {
+    const f = fixture('create'), raw = structuredClone(f.raw);
+    const facts = reminderCreateFacts('benson_reminder_create', f.raw, f.input.tool.callId, f.input.binding.taskId);
+    const final = f.input.terminal.messages[2] as { content: { text: string }[] };
+    const proposal = JSON.parse(final.content[0]!.text);
+    assert.deepEqual(JSON.parse(JSON.stringify(facts)), proposal.facts);
+    proposal.facts = rawReport ? { ...facts, domainSchemaVersion: 4, verificationScope: [], data: raw, effects: [] } : facts;
+    final.content[0]!.text = JSON.stringify(proposal);
+    const settled = normalizeReminderCompletion(f.input);
+    assert.deepEqual(f.raw, raw);
+    assert.equal(settled.completion.completion.outcome, rawReport ? 'FAILED' : 'NORMAL');
+    assert.deepEqual(settled.effects.refs, [raw.reminderId]);
   }
 });
 
