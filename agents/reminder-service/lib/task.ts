@@ -6,10 +6,10 @@ import { createNoRunDomainResult, NATIVE_READ_OUTCOME_VERSION, RESPONSE_CONTRACT
 import { controlReadResponse } from '../../../integrations/openclaw/benson-routing/core/response-control.js';
 import { executeReminderTool, type Dependencies } from './service.js';
 import { verifiedList, safeListResult, discoveryData } from './results.js';
-import { renderReminderList } from './presentation.js';
-import { TaskEnvelopeSchema, type TaskEnvelope, type ConsumedPending, type AnyDomainResult } from '../../../integrations/openclaw/benson-routing/core/contracts.js';
+import { renderReminderAdmissionFailure, renderReminderList } from './presentation.js';
+import { TaskEnvelopeSchema, type TaskEnvelope, type ConsumedPending, type AnyDomainResult, type NoRunOutcome } from '../../../integrations/openclaw/benson-routing/core/contracts.js';
 import { reconstructDomainPending } from '../../../integrations/openclaw/benson-routing/core/conversation-context.js';
-import { withDomainPending } from '../../../integrations/openclaw/benson-routing/core/domain-result.js';
+import { readDomainFactsData, withDomainPending } from '../../../integrations/openclaw/benson-routing/core/domain-result.js';
 import { ProvenanceSchema, type ServiceRequest } from './schemas.js';
 import { isDeepStrictEqual } from 'node:util';
 import { read, fail, boundedCopy } from '../../../integrations/openclaw/benson-routing/core/value.js';
@@ -23,7 +23,7 @@ export const REMINDER_TASK_ENTRY_SCHEMA = Type.Union([REMINDER_TASK_SCHEMA, ...T
 
 /** Minimal create continuation over the existing provenance contract. Other
  * pending value shapes and lifecycle selections remain unavailable. */
-export function bindReminderTaskPending(task: TaskEnvelope, history: Parameters<typeof reconstructDomainPending>[0],
+export function bindReminderTaskPending(task: TaskEnvelope, history: Parameters<typeof reconstructDomainPending>[0] | CurrentRequestProjection['context']['history'],
   source: CurrentRequestProjection, deps: Pick<Dependencies, 'route' | 'clock'>, assertCurrent: () => void) {
   const clock = deps.clock ?? (() => new Date());
   const provenance = (pending: NonNullable<AnyDomainResult['pendingContext']>) => {
@@ -40,7 +40,7 @@ export function bindReminderTaskPending(task: TaskEnvelope, history: Parameters<
   const reference = (pending: NonNullable<AnyDomainResult['pendingContext']>, result: AnyDomainResult): ConsumedPending => {
     const value = provenance(pending);
     if (result.executionMode !== 'agentic' || result.operation !== 'create' || result.outcome.status !== 'clarification_required' ||
-      !history.results.some(row => isDeepStrictEqual(boundedCopy(row.result.pendingContext), boundedCopy(pending)) &&
+      !('results' in history) || !history.results.some(row => isDeepStrictEqual(boundedCopy(row.result.pendingContext), boundedCopy(pending)) &&
         row.requestId === value.currentEvidenceId)) fail('reminder_pending_invalid');
     return { schemaVersion: 1, domain: 'reminder', binding: pending.binding,
       contextId: value.contextId, revision: value.revision, currentEvidenceId: value.currentEvidenceId };
@@ -54,20 +54,35 @@ export function bindReminderTaskPending(task: TaskEnvelope, history: Parameters<
       value.evidence.at(-1)?.id !== value.currentEvidenceId || value.currentEvidenceId === old.currentEvidenceId) fail('reminder_pending_successor_invalid');
     return value;
   };
-  const view = reconstructDomainPending(history, { domain: 'reminder',
+  // A projection authorizes no selection or consumption. Never reconstruct
+  // pending from an invented empty transcript or downgrade a v2 request.
+  const currentOnly = !('results' in history);
+  if (currentOnly && (history.status !== 'not_acquired' || task.version !== 1)) fail('reminder_pending_history_unavailable');
+  const binding = currentOnly ? { selected: null, assertCurrent } : reconstructDomainPending(history, { domain: 'reminder',
     binding: { requesterId: source.context.conversation.requesterId, conversationId: source.context.conversation.conversationRef },
     currentInputId: source.context.current.entryId!, reference, clock, assertCurrent,
-    replacement(previous, result) { if (!result.pendingContext) fail('reminder_pending_successor_invalid'); successor(previous, result.pendingContext.value); } });
-  const binding = view.bindTask(task), selected = binding.selected;
-  return Object.freeze({ ...binding,
+    replacement(previous, result) { if (!result.pendingContext) fail('reminder_pending_successor_invalid'); successor(previous, result.pendingContext.value); } }).bindTask(task);
+  const selected = binding.selected;
+  return Object.freeze({ ...binding, currentOnly,
     assertRequest(request: ServiceRequest) {
-      binding.assertCurrent(); if (!selected || request.operation === 'list-reminders' || request.operation === 'find-reminders') return;
+      binding.assertCurrent();
+      if (currentOnly) {
+        if (request.operation !== 'create-intent') fail('reminder_current_create_required');
+        for (const item of 'items' in request.input ? request.input.items : [request.input]) {
+          const value = item.provenance;
+          if (!value || value.revision !== 1 || value.evidence.length !== 1 ||
+            value.evidence[0]?.text !== source.context.current.text) fail('reminder_pending_current_only_required');
+        }
+        return;
+      }
+      if (!selected || request.operation === 'list-reminders' || request.operation === 'find-reminders') return;
       if (request.operation !== 'create-intent' || 'items' in request.input) fail('reminder_pending_operation_unsupported');
       const value = successor(selected.pending, request.input.provenance);
       if (value.currentEvidenceId !== source.context.current.entryId || value.evidence.at(-1)?.text !== source.context.current.text) fail('reminder_pending_current_input_mismatch');
     },
     project(result: AnyDomainResult): AnyDomainResult {
       binding.assertCurrent();
+      if (!selected && readDomainFactsData(result.facts.data).consumedPending !== null) fail('reminder_pending_selection_required');
       if (result.pendingContext) {
         const pending = result.pendingContext, value = provenance(pending), time = clock().getTime();
         if (result.executionMode !== 'agentic' || result.operation !== 'create' || result.outcome.status !== 'clarification_required' ||
@@ -88,6 +103,36 @@ export function bindReminderTaskPending(task: TaskEnvelope, history: Parameters<
       return withDomainPending(result, terminal ? selected.reference : null);
     },
   });
+}
+/** A read-only observation of admission. It cannot launch a Run, authorize
+ * a mutation or replace Completion for a transaction that might have begun. */
+function admitReminderObservation(callId: string, request: string, deps: Dependencies,
+  assertDomainOutcome: (outcome: NoRunOutcome) => void) {
+  const clock = deps.clock ?? (() => new Date());
+  const controller = createSourceAdmissionController({ invocation: { callId, domain: 'reminder', subject: deps.route.requesterId },
+    now: () => clock().getTime(), assertCurrent() { assertInvocationCurrent(deps.authority); }, assertDomainOutcome });
+  const admission = controller.admit({ schemaVersion: NATIVE_READ_ADMISSION_VERSION,
+    kind: 'benson.source-input', domain: 'reminder', scope: 'read', request });
+  return { controller, admission, clock };
+}
+export function reminderAdmissionFailure(callId: string, reason: 'history' | 'execution', source: CurrentRequestProjection, deps: Dependencies) {
+  const code = reason === 'history' ? 'REMINDER_HISTORY_UNAVAILABLE' : 'REMINDER_EXECUTION_UNAVAILABLE';
+  const { entryId, text } = source.context.current;
+  const { controller, admission, clock } = admitReminderObservation(callId, text, deps, outcome => {
+    if (!entryId || outcome.disposition !== 'rejected' || outcome.evidence.ref !== entryId ||
+        outcome.evidence.freshness !== 'fresh' || outcome.evidence.facts !== code ||
+        outcome.error?.code !== code || outcome.error.retryable) fail('reminder_task_evidence_mismatch');
+  });
+  const response = controlReadResponse({ schemaVersion: NATIVE_READ_OUTCOME_VERSION, kind: 'benson.no-run',
+    admission: { authorityKind: admission.authority.kind, callId, domain: admission.domain, subject: admission.authority.subject },
+    disposition: 'rejected', evidence: { ref: entryId, observedAt: clock().toISOString(), freshness: 'fresh', facts: code },
+    effects: { status: 'none', refs: [] }, reconciliation: { required: false, reason: null }, notification: null,
+    error: { code, message: 'Reminder admission rejected before execution.', retryable: false } },
+  { controller, admission, renderOutcome: () => ({ schemaVersion: RESPONSE_CONTRACT_VERSION, message: renderReminderAdmissionFailure(code) }) });
+  return createNoRunDomainResult(response, { controller, admission, language: 'he', normalizeFacts: () => ({
+    status: 'failure', domain: 'reminder', domainSchemaVersion: 'legacy-unversioned', operation: null,
+    verified: false, verificationScope: [], data: null, warnings: [], error: null, effects: [], uncertainty: [], pendingContext: null,
+  }) });
 }
 /** Current-input creation uses the existing transaction and provenance owner.
  * Legacy callers retain their existing evidence rules; this entry requires the
@@ -113,15 +158,11 @@ export function assertReminderCreateSource(raw: unknown, source: CurrentRequestP
 /** Deterministic domain entry. The native adapter must supply live host custody. */
 export async function executeReminderListTask(callId: string, raw: unknown, deps: Dependencies) {
   decode(REMINDER_TASK_SCHEMA, raw, 'reminder_task_intent_invalid');
-  const clock = deps.clock ?? (() => new Date());
-  const controller = createSourceAdmissionController({ invocation: { callId, domain: 'reminder', subject: deps.route.requesterId }, now: () => clock().getTime(),
-    assertCurrent() { deps.authority.signal.throwIfAborted(); assertInvocationCurrent(deps.authority); },
-    assertDomainOutcome(outcome) {
-      const facts = safeListResult(outcome.evidence.facts);
-      if (facts.status === 'success') verifiedList(outcome.evidence.facts);
-      if (outcome.disposition !== (facts.status === 'success' ? 'handled' : 'failed') || facts.status === 'failure' && outcome.error?.code !== facts.error.code) throw new Error('reminder_task_evidence_mismatch');
-    } });
-  const admission = controller.admit({ schemaVersion: NATIVE_READ_ADMISSION_VERSION, kind: 'benson.source-input', domain: 'reminder', scope: 'read', request: JSON.stringify(raw) });
+  const { controller, admission, clock } = admitReminderObservation(callId, JSON.stringify(raw), deps, outcome => {
+    const facts = safeListResult(outcome.evidence.facts);
+    if (facts.status === 'success') verifiedList(outcome.evidence.facts);
+    if (outcome.disposition !== (facts.status === 'success' ? 'handled' : 'failed') || facts.status === 'failure' && outcome.error?.code !== facts.error.code) throw new Error('reminder_task_evidence_mismatch');
+  });
   let facts;
   try { facts = safeListResult(await executeReminderTool('benson_reminder_list', { requesterId: deps.route.requesterId }, deps)); }
   catch { controller.assertCurrent(admission); facts = safeListResult(null); }

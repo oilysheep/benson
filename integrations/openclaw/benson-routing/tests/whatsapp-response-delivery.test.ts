@@ -39,7 +39,7 @@ test('native startup observes the full registration owner without Main input or 
   console.log(JSON.stringify(result));
 });
 
-test('isolated product entries preserve list and reject unsafe v1/v2 history before child or mutation', { timeout: 300_000 }, () => {
+test('isolated product entries preserve list and deliver controlled v1 receipt and v2 history refusals', { timeout: 300_000 }, () => {
   const result = runIsolatedFixture('whatsapp-response-delivery', false, false, false, false, 'reminder-product');
   assert(plain(result)); assert.equal(result.probe, 'PASS'); assert.equal(result.reminderProduct, true);
   assert.equal(result.transactionCount, 2); assert.equal(result.providerRequests, 10);

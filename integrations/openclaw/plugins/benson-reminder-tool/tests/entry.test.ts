@@ -15,7 +15,7 @@ test('Reminder metadata discovery performs no runtime registration or resource a
     register({ registrationMode });
   }
 });
-function fixture(registrationMode: 'full' | 'tool-discovery' = 'full') {
+function fixture(registrationMode: 'full' | 'tool-discovery' = 'full', binding?: unknown) {
   const tools = new Map<string, OpenClawPluginToolFactory<2>['create']>();
   const hooks: string[] = [], disposals: (() => void)[] = [], signal = new AbortController();
   const register: unknown = entry.register; assert.equal(typeof register, 'function');
@@ -26,7 +26,7 @@ function fixture(registrationMode: 'full' | 'tool-discovery' = 'full') {
   }, lifecycle: { signal: signal.signal,
     onDispose(callback: () => void) { disposals.push(callback); } },
     on(name: string) { hooks.push(name); },
-    runtime: { channel: { runtimeContexts: { get() { return undefined; } } } },
+    runtime: { channel: { runtimeContexts: { get() { return binding; } } } },
     registerTool(factory: OpenClawPluginToolFactory<2>, options: { name: string; optional: boolean }) {
       assert.equal(factory.contextVersion, 2); assert.equal(options.optional, true); assert(!tools.has(options.name));
       tools.set(options.name, factory.create);
@@ -90,4 +90,50 @@ test('Reminder list and intent reject missing shared native source before transa
 test('emitted receipt manifest is the exact canonical pin, with no second configuration owner', () => {
   assert.deepEqual(readFileSync(new URL('../../../patches/tool-execution-receipts/manifest.json', import.meta.url)),
     readFileSync('integrations/openclaw/patches/tool-execution-receipts/manifest.json'));
+});
+
+test('registered Reminder separates exact v1 current input from unavailable v2 history before launch', async () => {
+  const identities = loadCanonicalIdentityContract();
+  const roster: unknown = JSON.parse(readFileSync('agents/reminder-service/config/recipients.json', 'utf8'));
+  assert(plain(roster) && Array.isArray(roster.recipients));
+  const recipient = roster.recipients.find(item => plain(item) && item.id === identities.trustedRequesterIds[0]);
+  assert(plain(recipient) && typeof recipient.to === 'string');
+  const peer = recipient.to, accountId = identities.accountId, sessionKey = 'agent:main:main';
+  const context = { agentId: 'main', sessionKey, sessionId: 'session-id', requesterSenderId: peer,
+    deliveryContext: { channel: 'whatsapp', accountId, to: peer }, assertInvocationCurrent() {} };
+  const request = 'Remind me daily at 10:00 to drink water and add one ten-minute Calendar event tomorrow at 10:00.';
+  let historyReads = 0, records = 0;
+  const turn = {
+    caller() { return { ...context, runId: 'run-id' }; }, assertCurrent() {},
+    currentInput() { assert.fail('Reminder retains MessageSid, not the Jessica operation digest'); },
+    source() { return { request, binding: { conversationRef: sessionKey, channel: 'whatsapp', accountId,
+      kind: 'direct', peerId: peer, threadId: null, requesterId: peer },
+      currentTurn: () => ({ entryId: 'message-sid', role: 'user', text: request, inputProvenance: { kind: 'external_user' },
+        sender: { source: 'canonical_peer_binding', id: peer, channel: 'whatsapp', accountId } }),
+      assertCurrent() {}, assertAuthorized() {} }; },
+    async originalUserTurns() { historyReads++; throw new TypeError('native_original_history_resource_bounds_unavailable'); },
+    record() { records++; },
+  };
+  // Discovery has no collector. Reaching that fence proves v1 admission without launching a child.
+  const f = fixture('tool-discovery', { current: () => turn });
+  const create = f.tools.get('reminder_task'); assert(create);
+  const task = { kind: 'benson.self-contained-request', version: 1, request };
+  const tool = create(context); assert(tool && !Array.isArray(tool));
+  await assert.rejects(tool.execute('call', task), /reminder_native_scope_unavailable/);
+  assert.equal(historyReads, 0); assert.equal(records, 0);
+  for (const pending of [null, { schemaVersion: 1, domain: 'reminder', binding: { requesterId: peer, conversationId: sessionKey },
+    contextId: sessionKey, revision: 1, currentEvidenceId: 'previous' }]) {
+    const continuation: ReturnType<OpenClawPluginToolFactory<2>['create']> = create(context); assert(continuation && !Array.isArray(continuation));
+    const args = { ...task, version: 2, pending };
+    const details: unknown = (await continuation.execute('continuation', args)).details;
+    assert(plain(details) && plain(details.outcome) && plain(details.effects));
+    assert.equal(details.executionMode, 'deterministic'); assert.equal(details.outcome.status, 'failure');
+    assert.equal(details.effects.status, 'none'); assert.equal(details.pendingContext, null);
+    assert(plain(details.failures) && plain(details.failures.handling));
+    assert.equal(details.failures.domain, null); assert.equal(details.failures.handling.code, 'REMINDER_HISTORY_UNAVAILABLE');
+    assert(plain(details.content) && details.content.state === 'usable');
+    assert(!JSON.stringify(details).includes('native_original'));
+    await assert.rejects(continuation.execute('duplicate', args), /already_started/);
+  }
+  assert.equal(historyReads, 2); assert.equal(records, 2);
 });

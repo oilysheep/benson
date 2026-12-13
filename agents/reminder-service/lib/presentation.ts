@@ -8,6 +8,15 @@ import { validateDomainResultEnvelope, readDomainFactsData } from '../../../inte
 export function renderReminderDomainResult(raw: AnyDomainResult, options: { language: 'en' | 'he'; timezone?: string; now?: string }): Presentation {
   const value = validateDomainResultEnvelope(raw);
   const data = readDomainFactsData(value.facts.data).value;
+  if (value.domain === 'reminder' && value.executionMode === 'deterministic' && value.operation === null &&
+      value.outcome.disposition === 'rejected' && value.outcome.status === 'failure' && value.facts.verified === false &&
+      value.effects.status === 'none' && !value.warnings.length && !value.uncertainty.length && !value.evidence.gaps.length &&
+      value.failures.domain === null && value.failures.handling?.retryable === false && value.pendingContext === null &&
+      value.facts.data === null && value.content?.state === 'usable' && value.content.language === options.language) {
+    const code = value.failures.handling.code;
+    if ((code === 'REMINDER_HISTORY_UNAVAILABLE' || code === 'REMINDER_EXECUTION_UNAVAILABLE') &&
+        value.content.text === renderReminderAdmissionFailure(code)) return rendered(value.content.text);
+  }
   if (value.domain === 'reminder' && value.executionMode === 'agentic' && value.operation === 'create' &&
       value.outcome.status === 'clarification_required' && value.outcome.disposition === 'handled' && value.facts.verified === false &&
       !value.warnings.length && !value.uncertainty.length && !value.evidence.gaps.length &&
@@ -37,6 +46,11 @@ export function renderReminderDomainResult(raw: AnyDomainResult, options: { lang
     value.pendingContext !== null || value.content?.state !== 'usable' || value.content.language !== options.language ||
     !['success', 'failure'].includes(value.outcome.status)) return unsupported('unsupported_domain_presentation');
   return rendered(value.content.text);
+}
+export function renderReminderAdmissionFailure(code: 'REMINDER_HISTORY_UNAVAILABLE' | 'REMINDER_EXECUTION_UNAVAILABLE'): string {
+  return code === 'REMINDER_HISTORY_UNAVAILABLE'
+    ? 'לא הצלחתי לאמת את פרטי השיחה הקודמת. לא בוצע שינוי בבקשה הזו. מה תרצה שאעשה? אפשר לציין את כל הפרטים בהודעה אחת.'
+    : 'לא הצלחתי להתחיל את פעולת התזכורת. לא בוצע שינוי בבקשה הזו.';
 }
 export function renderReminderList(result: ListResult, now: Date): string {
   if (result.status === 'failure') return 'לא ניתן לאמת כעת את רשימת התזכורות. לא בוצע שינוי.';

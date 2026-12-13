@@ -32,13 +32,13 @@ export default definePluginEntry({
     const collector = full ? createOpenClawDomainRunCollector(api, { agentId: 'reminder-service', tools }) : undefined;
     // Transient registration dependencies only; the collector owns native
     // observations, the transaction owns domain execution and durable state.
-    type Work = { source: Dependencies; current: Parameters<typeof createReminderToolFactory>[0]['current'];
+    type Work = { source: Dependencies; current: Parameters<typeof createReminderToolFactory>[0]['current']; tools: readonly ToolName[];
       assertExecuting(): void; record: ReturnType<NonNullable<typeof collector>['begin']>['record'] };
     const active = new Map<string, Work>();
     if (full) api.lifecycle.onDispose?.(() => active.clear());
     for (const name of tools) api.registerTool({ contextVersion: 2, create(context) {
       const work = context.sessionKey ? active.get(context.sessionKey) : undefined;
-      if (context.agentId !== 'reminder-service' || !work) return null;
+      if (context.agentId !== 'reminder-service' || !work?.tools.includes(name)) return null;
       const guarded = { ...context, assertInvocationCurrent() {
         synchronous(context.assertInvocationCurrent(), 'reminder_tool_authority_must_be_synchronous');
         work.assertExecuting();
@@ -62,10 +62,20 @@ export default definePluginEntry({
         },
         task: {
           source: ctx => currentNativeTurn(api, ctx).source(ctx),
-          async history(ctx, callId) {
+          async history(ctx, callId, task) {
             const turn = currentNativeTurn(api, ctx);
-            originalHistory = await turn.originalUserTurns(ctx);
-            return originalHistory.acquireTaskResults(callId);
+            // Keep the native MessageSid from turn.source. No inferred absence
+            // of pending work and no fallback after a failed history read.
+            if (task.version === 1) return { status: 'not_acquired' as const, assertRetainedCurrent: turn.assertCurrent };
+            try {
+              originalHistory = await turn.originalUserTurns(ctx);
+              return await originalHistory.acquireTaskResults(callId);
+            } catch (error) {
+              if (!(error instanceof TypeError) || !['native_original_history_resource_bounds_unavailable',
+                'native_original_context_unavailable'].includes(error.message)) throw error;
+              turn.assertCurrent();
+              return 'unavailable';
+            }
           },
           async originalUserTurns() {
             const history = originalHistory;
@@ -78,23 +88,31 @@ export default definePluginEntry({
             assertInvocationCurrent(work.deps.authority);
             const turn = currentNativeTurn(api, context), caller = turn.caller(context, work.callId);
             const originals = originalHistory;
-            if (!originals) fail('reminder_original_context_unavailable');
-            originals.assertCurrent(); assertInvocationCurrent(work.deps.authority);
-            const retainedCurrent = () => { turn.assertCurrent(); originals.assertCurrent(); };
+            if (request.version === 2 && !originals) fail('reminder_original_context_unavailable');
+            const retainedCurrent = () => { turn.assertCurrent(); originals?.assertCurrent(); };
+            const allowed = request.version === 1
+              ? tools.filter(name => name === 'benson_reminder_create' || name === 'benson_reminder_create_plan') : tools;
             const sessionKey = `agent:reminder-service:subagent:${randomUUID()}`;
             const scope = collector.begin(sessionKey, retainedCurrent);
             let provider: Awaited<ReturnType<typeof observeOpenClawToolExecution>> | undefined;
             try {
-              provider = await observeOpenClawToolExecution(sessionKey, retainedCurrent, receiptManifest);
+              try { provider = await observeOpenClawToolExecution(sessionKey, retainedCurrent, receiptManifest); }
+              catch (error) {
+                // Only this pre-launch refusal proves no Run. Never downgrade
+                // a Run, receipt settlement or transaction error to no effects.
+                if (!(error instanceof TypeError) || error.message !== 'native_receipt_source_drift') throw error;
+                scope.discard();
+                return 'launch_unavailable';
+              }
               assertInvocationCurrent(work.deps.authority); retainedCurrent();
-              const execution = { source: { ...work.deps, authority: { signal: api.lifecycle.signal!, assertCurrent: retainedCurrent } },
+              const execution = { tools: allowed, source: { ...work.deps, authority: { signal: api.lifecycle.signal!, assertCurrent: retainedCurrent } },
                 current: work.source, assertExecuting() { assertInvocationCurrent(work.deps.authority); scope.assertExecuting(); },
                 record: scope.record };
               if (active.size >= 8 || active.has(sessionKey)) fail('reminder_native_scope_unavailable');
               active.set(sessionKey, execution);
               const evidence = provider;
               const settled = await runReminderNativeTask(request, work, { runtime: api.runtime.subagent,
-                sessionKey, caller, toolsAlsoAllow: tools, executionEvidence: evidence, resultVersion: 3,
+                sessionKey, caller, toolsAlsoAllow: allowed, executionEvidence: evidence, resultVersion: 3,
                 // Original text remains quoted data. Native agent guidance and
                 // deterministic domain checks retain all execution authority.
                 message: JSON.stringify({ request: request.request, contextId: work.source.context.conversation.conversationRef,
@@ -105,7 +123,8 @@ export default definePluginEntry({
                     conversationId: work.source.context.conversation.conversationRef },
                   now: (work.deps.clock?.() ?? new Date()).toISOString(),
                   pendingContext: work.pending?.selected?.pending ?? null,
-                  originalUserTurns: work.pending?.selected ? originals.turns.map(item => ({ text: item.text }))
+                  history: originals ? { status: 'acquired' } : work.source.context.history,
+                  originalUserTurns: work.pending?.selected ? (originals ?? fail('reminder_original_context_unavailable')).turns.map(item => ({ text: item.text }))
                     : [{ text: work.source.context.current.text }] }),
                 observe(runId) {
                   const identity = evidence.inspectIdentity(runId), native = evidence.evidence(runId);
