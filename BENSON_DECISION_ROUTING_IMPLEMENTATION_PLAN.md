@@ -1212,6 +1212,10 @@ The [focused isolated run](.checkpoints/combined-20261213-1808/report/acceptance
 
 **Current Jessica terms.** Both [grants](.checkpoints/combined-20261213-1835/grant.json) at revision 20261213.6 expire January 6, 2027 at 18:41:34 Asia/Jerusalem. Manual notice is due January 4 at 18:41:34. Apply the 24-day renewal and expiry procedure above. No automatic renewal or notice was installed.
 
+#### Reminder confirmation wording — 2026-12-13
+
+The accepted reply exposed cron fields and omitted the verified event time. Repair the existing Reminder renderer only. Use the record's schedules for the Hebrew recurrence and the confirmed Calendar start, end and duration for the separate event. The [OpenClaw scheduler](https://github.com/openclaw/openclaw/blob/main/src/cron/schedule.ts), [Croner patterns](https://croner.56k.guru/usage/pattern/) and [Intl formatting](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Intl/DateTimeFormat/DateTimeFormat) support keeping scheduling separate from wording. Describe complete fixed-time daily, weekday and monthly forms. Explicitly qualify other patterns rather than guessing from one occurrence. [Isolated regression](.checkpoints/combined-20261213-1835/presentation/zones.tap) and [affected presentation cases](.checkpoints/combined-20261213-1835/presentation/affected.tap) passed. The running package and production acceptance are unchanged.
+
 ### ED-S1 — Deferred active-only steering
 
 Separate future approval, not part of base implementation. Own G4 under native admission/Run lifecycle; retain each input's disposition and original domain operation fencing. Prove active generation, source grant, actual application and cancellation/terminal races with no hidden interruption/follow-up fallback. Stage-specific checkpoint, runtime exposure, negative/production evidence and rollback must be specified before starting. Until then routing must truthfully decline/handle a separate new input rather than claim it steered an active Run.

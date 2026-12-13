@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { collectReminderRunEffects, reminderCreateFacts, normalizeReminderCompletion, runReminderNativeTask } from '../src/completion.js';
 import { normalizeReminderServiceResult } from '../../../../../agents/reminder-service/lib/results.js';
-import { renderReminderDomainResult } from '../../../../../agents/reminder-service/lib/presentation.js';
+import { renderReminderDomainResult, renderReminderList } from '../../../../../agents/reminder-service/lib/presentation.js';
 import { createResponseV3Envelope, createResponseV4Envelope } from '../../../benson-routing/core/legacy-response.js';
 import { controlResponse } from '../../../benson-routing/core/response-control.js';
 import { validateCompletion, createCompletionAuthority, acceptAgentCompletion } from '../../../benson-routing/core/completion.js';
@@ -113,6 +113,61 @@ test('Reminder Completion rejects failed writes projected as no effects or witho
   assert.equal(JSON.stringify(settled.result.uncertainty), JSON.stringify(f.input.uncertainty));
 });
 
+test('Hebrew Reminder confirmation separates the recurring schedule from verified Calendar times', () => {
+  const timezone = 'Asia/Jerusalem';
+  const f = fixture('create');
+  const schedule = { type: 'recurring', cron: '20 10 * * *', timezone };
+  const calendar = { requested: true, eventId: 'verified-calendar-event', calendarId: 'primary', status: 'confirmed',
+    eventSchedule: { type: 'one-shot', resolvedTime: '2026-12-14T10:20:00+02:00', timezone },
+    start: '2026-12-14T10:20:00+02:00', end: '2026-12-14T10:30:00+02:00', durationMinutes: 10 };
+  Object.assign(f.raw.data.record, { schedule, schedules: [schedule], calendar });
+  function reply() {
+    refresh(f);
+    const result = normalizeReminderCompletion({ ...f.input, resultVersion: 3 }).result;
+    const view = renderReminderDomainResult(result, { language: 'he', timezone, now: '2026-12-13T16:44:00Z' });
+    assert(view.kind === 'rendered');
+    return view.text;
+  }
+  const confirmation = reply();
+  assert.match(confirmation, /כל יום בשעה 10:20 לפי שעון ישראל/u);
+  assert.match(confirmation, /ביומן הראשי.*14 בדצמבר 2026 בשעה 10:20.*10 דקות/u);
+  assert.doesNotMatch(confirmation, /\*|Asia\/Jerusalem|verified-calendar-event/u);
+  schedule.cron = '5 9 * * 0-4';
+  Object.assign(calendar, { start: '2026-12-14T22:15:00Z', end: '2026-12-14T23:00:00Z', durationMinutes: 45 });
+  calendar.eventSchedule.resolvedTime = calendar.start;
+  const changed = reply();
+  assert.match(changed, /ראשון עד חמישי בשעה 09:05/u);
+  assert.match(changed, /15 בדצמבר 2026 בשעה 00:15.*45 דקות/u);
+  calendar.durationMinutes = 10;
+  assert.doesNotMatch(reply(), /15 בדצמבר|45 דקות|10 דקות/u);
+});
+
+test('Calendar wording identifies an event in a different timezone from the Reminder', () => {
+  const f = fixture('create');
+  const start = '2026-12-14T15:00:00Z', timezone = 'Asia/Jerusalem';
+  const schedule = { type: 'one-shot', timezone, resolvedTime: start };
+  Object.assign(f.raw.data.record, { schedule, calendar: { requested: true, eventId: 'verified-calendar-event',
+    eventSchedule: { ...schedule, timezone: 'America/New_York' }, status: 'confirmed',
+    start, end: '2026-12-14T15:30:00Z', durationMinutes: 30 } });
+  refresh(f);
+  const result = normalizeReminderCompletion({ ...f.input, resultVersion: 3 }).result;
+  for (const language of ['he', 'en'] as const) {
+    const view = renderReminderDomainResult(result, { language, timezone, now: '2026-12-13T16:44:00Z' });
+    assert(view.kind === 'rendered');
+    assert.match(view.text, language === 'he' ? /17:00.*10:00.*שעון/su : /17:00.*10:00.*Eastern/su);
+    assert.doesNotMatch(view.text, /Asia\/|America\//u);
+  }
+});
+
+test('Hebrew Reminder list keeps multiple schedules and never guesses a partial cron pattern', () => {
+  const schedules = ['30 9 * * 2,4', '0 8 1 * *', '20 10 3 2 5'].map(cron =>
+    ({ type: 'recurring' as const, cron, timezone: 'Asia/Jerusalem' }));
+  const list = renderReminderList({ operation: 'list', status: 'success', verified: true, warnings: [], matchCount: 1,
+    matches: [{ schemaVersion: 4, reminderId: 'a', content: 'fixture', status: 'active', schedules }] }, new Date('2026-12-13T16:44:00Z'));
+  assert.match(list, /שלישי וחמישי בשעה 09:30.*ב־1 בכל חודש בשעה 08:00.*לא ניתן לפרט/u);
+  assert.doesNotMatch(list, /\*|Asia\/|10:20|20 10 3 2 5/u);
+});
+
 test('all verified Reminder lifecycle operations pass common Response with complete record wording', () => {
   const words = { create: 'נקבעה', update: 'עודכנה', pause: 'הושהתה', resume: 'הופעלה מחדש', delete: 'נמחקה' };
   for (const operation of ['create', 'update', 'pause', 'resume', 'delete'] as const) {
@@ -131,8 +186,8 @@ test('all verified Reminder lifecycle operations pass common Response with compl
       assertResponseCurrent() { validateCompletion(settled.completion, settled.authority); }, renderDomainResult: renderReminderDomainResult });
     assert.equal(controlled.mode, 'deterministic');
     assert(controlled.rendered?.message.includes(words[operation])); assert.match(controlled.rendered?.message ?? '', /fixture/u);
-    if (operation !== 'delete' && operation !== 'pause') assert.match(controlled.rendered?.message ?? '', /חוזר/u);
-    assert.match(controlled.rendered?.message ?? '', /Calendar/u);
+    if (operation !== 'delete' && operation !== 'pause') assert.match(controlled.rendered?.message ?? '', /בכל יום שני בשעה 10:00/u);
+    assert.match(controlled.rendered?.message ?? '', /ליומן/u);
     const english = renderReminderDomainResult(settled.result, { language: 'en', now: '2026-11-02T08:00:00Z', timezone: 'Asia/Jerusalem' });
     assert.equal(english.kind, 'rendered');
   }
