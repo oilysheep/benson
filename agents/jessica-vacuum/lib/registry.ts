@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { type Static } from 'typebox';
 import { decode, freeze } from '../../../integrations/openclaw/benson-routing/core/value.js';
-import { RegistrySchema, MapSchema, type Capability, type MapEvidence } from './schemas.js';
+import { RegistrySchema, MapSchema, type Capability, type Room, type MapEvidence } from './schemas.js';
 import { deny } from './errors.js';
 
 type RegistryInput = Static<typeof RegistrySchema>;
@@ -38,6 +38,8 @@ export function fingerprintMap(raw: unknown): string {
 }
 /** Shared evidence refinements for registry admission and result verification. */
 export function validCapability(cap: Capability): boolean {
+  if (cap.reviewedGeometrySha256 && (cap.name !== 'clean_home' || cap.support !== 'verified' || !cap.observedAt)) return false;
+  if (['clean_profiles', 'clean_reviewed_rooms'].includes(cap.name) && cap.support === 'verified' && !cap.observedAt) return false;
   if (cap.observedAt !== null && !instant(cap.observedAt)) return false;
   if (cap.verifiedRooms && (!['clean_single_room', 'pause', 'dock'].includes(cap.name) ||
       cap.support !== (cap.name === 'clean_single_room' ? 'reported' : 'verified') ||
@@ -98,6 +100,7 @@ export function loadRegistry(raw: unknown): Registry {
     let valid = instant(scope.expiresAt) && (['pause', 'dock'].includes(scope.capability) ?
       cap?.support === 'reported' || cap?.support === 'verified' : cap?.support === 'reported');
     if (scope.capability === 'clean_home') { /* Closed schema binds Oren and reviewed geometry. */ }
+    else if (scope.capability === 'clean_profiles') valid &&= scope.rooms.every(slug => enabled(slug) && cleanRooms.has(slug));
     else if (scope.capability === 'clean_settings') valid &&= enabled(scope.room) && cleanRooms.has(scope.room) &&
       !input.workflows.some(workflow => workflow.room === scope.room);
     else if ('rooms' in scope) valid &&= scope.rooms.every(enabled) && scope.rooms.every(slug => cleanRooms.has(slug)) &&
@@ -142,6 +145,10 @@ export function resolveRooms(registry: Registry, references: readonly string[]) 
   const rooms = references.map(reference => resolveRoom(registry, reference));
   if (new Set(rooms.map(room => room.slug)).size !== rooms.length) deny('DUPLICATE_ROOM', 'resolution', 'Several references resolve to the same room');
   return rooms;
+}
+export function reviewedRooms(registry: Registry, rooms: readonly Room[]) {
+  const verified = registry.capabilities.find(item => item.name === 'clean_single_room')?.verifiedRooms;
+  return rooms.every(room => room.enabled && verified?.some(item => item.room === room.slug));
 }
 export function requireCapability(registry: Registry, name: string, write = false): Capability {
   const cap = registry.capabilities.find(item => item.name === name);

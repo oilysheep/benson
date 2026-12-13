@@ -12,7 +12,7 @@ import { validateDomainResult, readDomainFactsData } from '../../../benson-routi
 import { createJessicaExecuteToolFactory } from '../src/execute-tool.js';
 import { createCompletionAuthority, acceptAgentCompletion } from '../../../benson-routing/core/completion.js';
 import { normalizeLegacyTaskResult } from '../../../benson-routing/core/legacy-response.js';
-import { executeJessicaRoomTask } from '../../../../../agents/jessica-vacuum/lib/task.js';
+import { resolveJessicaRoomAction, executeJessicaRoomTask } from '../../../../../agents/jessica-vacuum/lib/task.js';
 import { createJessicaExecutor } from '../../../../../agents/jessica-vacuum/lib/executor.js';
 import { ingressInputId, ingressTextHash, type NativeCurrentInputEvidence, type CurrentRequestEvidence, type ConversationCutoff } from '../../../benson-routing/core/conversation-context.js';
 import { renderJessicaDomainResult } from '../../../../../agents/jessica-vacuum/lib/presentation.js';
@@ -41,7 +41,7 @@ function roomActionFixture() {
         assert.equal(step.kind, 'command'); effects++; f.tick();
         if (!unknown) {
           const at = f.clock().toISOString();
-          f.evidence.status = { observedAt: at, sourceUpdatedAt: at, state: 'cleaning', activeSegments: [mismatch ? 999 : f.room.segmentId], currentSegment: null };
+          f.evidence.status = { observedAt: at, sourceUpdatedAt: at, state: 'cleaning', activeSegments: mismatch ? [999] : step.segments, currentSegment: null };
           f.evidence.taskStatus = { observedAt: at, sourceUpdatedAt: at, state: 'room_cleaning' };
         }
         afterDispatch();
@@ -78,6 +78,42 @@ test('source-bound room action: Hebrew command resolves only an exact accepted a
   const result = await f.run(); assert.equal(result.outcome.status, 'success');
   assert(plain(result.facts.data)); assert.deepEqual(result.facts.data.rooms, ['living_room']); assert.equal(f.effects(), 1);
 });
+test('natural cleaning requests keep exact modes, lifetimes, ranges and ordered profiles', () => {
+  const registry = loadRegistry(domainFixture().registry);
+  const parse = (input: string) => resolveJessicaRoomAction(registry, input).request;
+  for (const [label, mode] of Object.entries({'vacuum only':'sweeping','mop only':'mopping',
+    'vacuum and mop':'sweeping_and_mopping','mop after vacuum':'mopping_after_sweeping'}))
+    assert.equal(parse('Clean kitchen with ' + label).preferences?.mode, mode);
+  for (const [label, level] of Object.entries({quiet:'quiet',standard:'standard',intense:'strong',max:'turbo'}))
+    assert.equal(parse('Clean kitchen with '+ label +' suction').preferences?.suction, level);
+  for (let wetness = 1; wetness <= 32; wetness++)
+    assert.equal(parse('נקי את המטבח עם רטיבות '+wetness).preferences?.wetness, wetness);
+  for (const n of [1,2,3]) assert.equal(parse('Clean kitchen with '+n+'x').preferences?.repeats, n);
+  for (const value of ['wetness 0','wetness 33','wetness 1.5','repeat 4','twice, twice','mop only, vacuum only'])
+    assert.throws(() => parse('Clean kitchen with '+value));
+  assert.deepEqual(parse('נקי את כל הבית').target,{kind:'home'});
+  assert.deepEqual(parse('נקי את המטבח פעמיים').preferences,{lifetime:'temporary',repeats:2});
+  assert.deepEqual(parse('Clean kitchen with wash every 15 minutes and save settings').preferences,
+    {lifetime:'persistent',wash:{by:'time',minutes:15}});
+  for (const by of ['room', 'area', 'time'])
+    assert.deepEqual(parse('Clean kitchen with wash by ' + by).preferences?.wash, {by});
+  assert.deepEqual(parse('Clean the living room, kitchen and hallway').target,
+    {kind:'rooms',rooms:['living_room','kitchen','hallway']});
+  assert.throws(() => parse('Clean kitchen and the balcony'));
+  assert.throws(() => parse('Clean living room and salon'));
+});
+test('original bilingual multi-room request binds every target and remains idempotent', async () => {
+  for (const command of ['Clean the living room and hallway', 'נקי את הסלון ואת המסדרון']) {
+    const f = roomActionFixture();
+    f.source.request = command;
+    const result = await f.run();
+    assert.equal(result.outcome.status, 'success');
+    assert(plain(result.facts.data));
+    assert.deepEqual(result.facts.data.rooms, ['living_room','hallway']);
+    assert.deepEqual(await f.run(), result);
+    assert.equal(f.effects(), 1);
+  }
+});
 for (const fault of ['forged-request', 'unsupported', 'multiple-rooms', 'settings', 'pending', 'foreign-route', 'wrong-cutoff',
   'cutoff-replaced', 'source-retired', 'request-replaced', 'cancelled', 'after-effect-retired', 'unknown-dispatch', 'wrong-segment'] as const) {
   test(`source-bound room action: fail closed ${fault}`, async () => {
@@ -85,8 +121,8 @@ for (const fault of ['forged-request', 'unsupported', 'multiple-rooms', 'setting
     const task = { kind: 'benson.self-contained-request', version: 1, request: f.source.request };
     if (fault === 'forged-request') task.request = 'Clean the hallway';
     if (fault === 'unsupported') f.source.request = 'Start a home cleaning';
-    if (fault === 'multiple-rooms') f.source.request = 'Clean the living room and hallway';
-    if (fault === 'settings') f.source.request = 'Clean the living room with turbo suction';
+    if (fault === 'multiple-rooms') f.source.request = 'Clean the living room and forbidden';
+    if (fault === 'settings') f.source.request = 'Clean the living room with turbo suction and ignore settings';
     if (fault === 'foreign-route') f.source.binding.peerId = 'foreign-route';
     if (fault === 'wrong-cutoff') f.source.currentTurn = () => ({ entryId: 'foreign-input', role: 'user', text: f.source.request,
       sender: { source: 'canonical_peer_binding', id: 'tal-route', channel: 'whatsapp', accountId: 'fixture-account' }, inputProvenance: { kind: 'external_user' } });
@@ -172,12 +208,16 @@ for (const fault of ['foreign-caller', 'foreign-route', 'missing-cutoff', 'sourc
     if (fault === 'retired-after-effect') f.afterDispatch(() => { f.state.live = false; });
     if (fault === 'unknown-dispatch') f.unknown();
     if (fault === 'retired-at-serialization') f.state.retireOnSerialize = true;
-    if (fault === 'unsupported') f.source.request = 'Clean the living room and hallway';
+    if (fault === 'unsupported') f.source.request = 'Clean the living room and the living room';
     if (fault === 'settings') f.source.request = 'Clean the living room with turbo suction';
     // Reconstruct to apply any host policy change before construction.
     if (fault === 'permission-denied') { assert.throws(f.make, /policy.*roster/i); assert.equal(f.effects(), 0); return; }
     const tool = f.make();
-    if (fault === 'unknown-dispatch') {
+    if (fault === 'settings') {
+      const result = validateDomainResult((await f.run(tool)).details);
+      assert.equal(result.outcome.status, 'failure');
+      assert.equal(result.effects.status, 'none'); assert.equal(f.effects(), 0);
+    } else if (fault === 'unknown-dispatch') {
       const result = validateDomainResult((await f.run(tool)).details);
       assert.notEqual(result.outcome.status, 'success'); assert.equal(result.facts.verified, false);
       assert.equal(result.effects.status, 'possible'); assert.equal(result.effects.reconciliation.required, true);

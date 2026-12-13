@@ -30,9 +30,9 @@ export function renderJessicaDomainResult(raw: AnyDomainResult, options: { langu
         warnings: value.warnings, error: value.failures.domain, pendingContext: null }, 'start_presentation_invalid');
       if (facts.status === 'success') {
         const data = facts.data;
-        if (!data || !('appliedSettings' in data) || data.outcome !== 'started' || data.rooms.length !== 1 ||
+        if (!data || !('appliedSettings' in data) || data.outcome !== 'started' || (!data.rooms.length && !data.observation?.homeTask) ||
           Object.keys(data.appliedSettings).length || value.facts.verificationScope.length !== 1 ||
-          value.facts.verificationScope[0] !== 'room_cleaning_start' || value.effects.status !== 'known' ||
+          value.facts.verificationScope[0] !== (data.rooms.length ? 'room_cleaning_start' : 'home_cleaning_start') || value.effects.status !== 'known' ||
           value.effects.refs.length !== 1 || value.effects.refs[0] !== data.operationId ||
           value.effects.reconciliation.required || value.uncertainty.length || value.failures.handling !== null) return unsupported('unsupported_start_facts');
       } else if (facts.status !== 'failure' || facts.verified !== false || !facts.error || value.facts.verificationScope.length ||
@@ -75,9 +75,26 @@ const text = (value: unknown): value is string => typeof value === 'string' && !
 /** The deterministic action entry supplies domain-validated start facts only. */
 export function renderJessicaStartText(value: import('./results.js').Result): string {
   if (value.status === 'success') {
+    const data = value.data;
+    if (data && 'rooms' in data && 'outcome' in data && data.outcome === 'started') {
+      if (data.requestedProfile) {
+        const persistence = data.requestedProfile.lifetime === 'persistent' ? 'ההגדרות נשמרו.' : 'ההגדרות לבקשה זו בלבד. שחזור הגדרות טרם אומת.';
+        return 'הניקוי התחיל. ' + persistence + (data.requestedProfile.repeats || data.requestedProfile.ordered ?
+          ' הביצוע בפועל של הסדר או מספר החזרות טרם אומת.' : '');
+      }
+      if (data.rooms.length === 0 && data.observation?.homeTask) return 'ניקוי הבית התחיל.';
+      if (data.rooms.length > 1) return 'הניקוי בחדרים שביקשת התחיל.';
+    }
     const presentation = renderJessicaPresentation(value, 'he');
     if (presentation.kind !== 'rendered') throw new Error('jessica_start_presentation_unsupported');
     return presentation.text;
+  }
+  if (value.data && 'profileChanges' in value.data && value.data.profileChanges?.length) {
+    const labels = { mode:'מצב ניקוי', suction:'עוצמת שאיבה', wetness:'רטיבות', route:'מסלול', repeats:'חזרות',
+      sequence:'סדר חדרים', frequency:'תדירות שטיפת מטליות', area:'שטח לשטיפה', time:'זמן לשטיפה' };
+    const changes = value.data.profileChanges.map(f => labels[f.key] +
+      (f.segment === null ? '' : ' בחדר ' + f.segment) + ' (' + (f.status === 'verified' ? 'שינוי אומת' : 'שינוי אפשרי') + ')');
+    return 'תחילת הניקוי לא אומתה. יש לבדוק את ההגדרות הבאות לפני ניסיון נוסף — ' + changes.join(', ') + '. המצב הנוכחי לא אומת.';
   }
   return value.error?.sideEffects === 'none'
     ? 'לא אומתה תחילת ניקוי. לא אבצע ניסיון נוסף אוטומטית.'

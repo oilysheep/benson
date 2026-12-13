@@ -1,6 +1,6 @@
 import Type, { type Static } from 'typebox';
 import { object, nullable } from '../../../integrations/openclaw/benson-routing/core/value.js';
-import { MapSchema, Nonempty, SettingsSchema, SafeInteger, Positive, EXECUTE_OPERATIONS } from './schemas.js';
+import { FieldSchema, ProfileSchema, MapSchema, Nonempty, SettingsSchema, SafeInteger, Positive, EXECUTE_OPERATIONS } from './schemas.js';
 import { ObservationSchema } from './results.js';
 import type { InvocationAuthority } from '../../../integrations/openclaw/benson-routing/core/invocation.js';
 export type { InvocationAuthority } from '../../../integrations/openclaw/benson-routing/core/invocation.js';
@@ -31,7 +31,7 @@ export const HomeGeometrySchema = object({ sha256: Nonempty, mapId: Positive,
   hiddenSegmentIds: Type.Array(Positive), noGoCount: SafeInteger, noMopCount: SafeInteger, virtualWallCount: SafeInteger });
 export const TaskDeviceSchema = object({ value: SafeInteger, sourceReadAt: Nonempty });
 // These are private domain observations, never raw host sessions or transport responses.
-export const DeviceSnapshotSchema = Type.Object({ map: Type.Optional(MapSchema), status: ObservationSchema,
+export const DeviceSnapshotSchema = Type.Object({ profile: Type.Optional(ProfileSchema), map: Type.Optional(MapSchema), status: ObservationSchema,
   taskId: Type.Optional(nullable(Nonempty)), taskScope: Type.Optional(nullable(Nonempty)),
   taskStatus: Type.Optional(nullable(TaskSignalSchema)), currentArea: Type.Optional(nullable(NumericSignalSchema)),
   currentTime: Type.Optional(nullable(NumericSignalSchema)), chargingStatus: Type.Optional(nullable(ChargingSignalSchema)),
@@ -42,11 +42,12 @@ export const DeviceSnapshotSchema = Type.Object({ map: Type.Optional(MapSchema),
   taskDevice: Type.Optional(nullable(TaskDeviceSchema)), homeGeometry: Type.Optional(nullable(HomeGeometrySchema)) });
 export type DeviceSnapshot = Static<typeof DeviceSnapshotSchema>;
 export const DeviceStepSchema = Type.Union([
+  object({ kind: Type.Literal('setting'), name: Type.Literal('profile'), value: FieldSchema }),
   object({ kind: Type.Literal('setting'), name: Type.Literal('suction'), value: Type.Enum(['quiet', 'standard', 'strong', 'turbo']) }),
   object({ kind: Type.Literal('setting'), name: Type.Literal('mode'), value: Type.Enum(['sweeping', 'mopping', 'sweeping_and_mopping', 'mopping_after_sweeping']) }),
   object({ kind: Type.Literal('setting'), name: Type.Literal('wetness'), value: SafeInteger }),
   object({ kind: Type.Literal('command'), operation: Type.Enum(EXECUTE_OPERATIONS),
-    targetKind: nullable(Type.Enum(['home', 'rooms'])), segments: Type.Array(Positive), workflowId: Type.Null() }),
+    targetKind: nullable(Type.Enum(['home', 'rooms'])), segments: Type.Array(Positive), workflowId: Type.Null(), repeats: Type.Optional(Type.Array(Type.Integer({ minimum: 1, maximum: 3 }), { minItems: 1 })) }),
 ]);
 export type DeviceStep = Static<typeof DeviceStepSchema>;
 export interface MutationGuard extends InvocationAuthority { assertMutationCurrent(): Promise<void> }

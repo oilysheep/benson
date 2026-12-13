@@ -415,10 +415,22 @@
       ]
     },
     {
+      "name": "clean_reviewed_rooms",
+      "support": "reported",
+      "observedAt": null,
+      "provenance": "Arbitrary subsets require acceptance on the reviewed map"
+    },
+    {
+      "name": "clean_profiles",
+      "support": "reported",
+      "observedAt": null,
+      "provenance": "Dreame v2.0.0b23 settings and sequence controls require scoped acceptance"
+    },
+    {
       "name": "clean_home",
       "support": "reported",
       "observedAt": null,
-      "provenance": "Stage 6 v1 deferred: task scope cannot be verified by the current result contract"
+      "provenance": "Requires operator-reviewed geometry and verified native whole-home start"
     },
     {
       "name": "workflow_kitchen_three_pass",

@@ -9,7 +9,7 @@ import { validateResult, type Result, type Observation } from './results.js';
 import { parseExecuteRequest, EXECUTE_OPERATIONS, type ExecuteRequest } from './schemas.js';
 import { createOperationState, OperationOriginSchema, operationInputId, type OperationOrigin, type Active, type StateRecords, type OperationState } from './operation-state.js';
 import type { AtomicKeyedState, JessicaDevice, InvocationAuthority, DeviceStep } from './ports.js';
-import { CLEAN_START_WINDOW_MS, observation, preconditions, requireHomeBefore, stepsFor, baselineMatches, verifyStep, type Verdict } from './verification.js';
+import { CLEAN_START_WINDOW_MS, changedFields, observation, preconditions, requireHomeBefore, stepsFor, baselineMatches, verifyStep, type Verdict } from './verification.js';
 import { assertion, plain, decode } from '../../../integrations/openclaw/benson-routing/core/value.js';
 
 type Operation = ExecuteRequest['operation'];
@@ -37,17 +37,23 @@ function rawOperation(raw: unknown): Operation | null {
   return plain(raw) ? EXECUTE_OPERATIONS.find(operation => operation === raw.operation) ?? null : null;
 }
 function failure(operation: Operation | null, code: string, stage: ErrorInfo['stage'], message: string, now: Date,
-  { active = null, sideEffects = Object.keys(active?.appliedSettings ?? {}).length ? 'observed' : 'none', retryMode = 'none' }:
+  { active = null, sideEffects = (active?.plan.profile && active.stepIndex > 0 || Object.keys(active?.appliedSettings ?? {}).length) ? 'observed' : 'none', retryMode = 'none' }:
   { active?: Active | null; sideEffects?: ErrorInfo['sideEffects']; retryMode?: ErrorInfo['retryMode'] } = {}): Result {
+  const profileChanges = active?.plan.profile && sideEffects !== 'none' ?
+    changedFields(active.plan.profile).slice(0, active.stepIndex + Number(active.phase !== 'prepared'))
+      .map(({key,segment,value}, i) => ({key,segment,value,
+        status: i < active.stepIndex || code === 'PARTIAL_SETTING_APPLIED' ? 'verified' : 'uncertain'})) : [];
   return validateResult({ schemaVersion: '1', status: 'failure', domain: 'jessica-vacuum', operation, verified: false,
     data: active ? { operationId: active.operationId, rooms: active.plan.rooms.map(room => room.slug),
       outcome: sideEffects === 'none' ? 'not_sent' : 'unknown', dispatch: sideEffects === 'none' ? 'not_attempted' : 'unknown',
+      ...(profileChanges.length ? { profileChanges } : {}),
       observation: active.lastObservation, appliedSettings: active.appliedSettings } : null,
     warnings: [], error: { code, stage, message, retryMode, retryable: retryMode !== 'none', sideEffects }, pendingContext: null }, null, now);
 }
 function success(active: Active, outcome: string | null, observed: Observation, now: Date): Result {
   return validateResult({ schemaVersion: '1', status: 'success', domain: 'jessica-vacuum', operation: active.plan.operation, verified: true,
     data: { operationId: active.operationId, rooms: active.plan.rooms.map(room => room.slug), outcome, dispatch: 'accepted', observation: observed,
+      ...(active.plan.profile ? { requestedProfile: active.plan.profile.preferences } : {}),
       appliedSettings: { ...active.appliedSettings, ...(active.suctionAlreadySet && active.plan.settings?.suction ? { suction: active.plan.settings.suction } : {}) } },
     warnings: [], error: null, pendingContext: null }, active.plan, now);
 }
@@ -117,7 +123,7 @@ export function createJessicaExecutor({ registryConfig, policyConfig, store, dri
     return { kind: 'pending' };
   }
   function observed(active: Active, step: DeviceStep, verdict: Extract<Verdict, { kind: 'verified' }>): Active {
-    return { ...active, lastObservation: verdict.observation, appliedSettings: step.kind === 'setting' ? { ...active.appliedSettings, [step.name]: step.value } : active.appliedSettings };
+    return { ...active, lastObservation: verdict.observation, appliedSettings: step.kind === 'setting' && step.name !== 'profile' ? { ...active.appliedSettings, [step.name]: step.value } : active.appliedSettings };
   }
   async function advance(state: OperationState, initial: Active, context: ExecutionContext, remember: (value: Active) => void): Promise<Result> {
     let active = initial;
@@ -148,16 +154,25 @@ export function createJessicaExecutor({ registryConfig, policyConfig, store, dri
       checkStart(active.requesterId);
       const claimed = await state.claimMutation(active, clock());
       if (!claimed.changed || !claimed.active) return pending(state, active);
-      active = claimed.active; remember(active); hooks.afterDispatchMarker?.(structuredClone(active));
+      active = claimed.active; remember(active);
+      if (step.kind === 'command') hooks.afterDispatchMarker?.(structuredClone(active));
       // The adapter repeats this after credentials and immediately before POST.
       const snapshot = active;
       const assertCurrent = () => {
         assertInvocationCurrent(context.authority);
-        checkStart(snapshot.requesterId, snapshot);
+        if (snapshot.plan.underTestId && (registry.underTest?.id !== snapshot.plan.underTestId ||
+            clock().getTime() >= Date.parse(registry.underTest.expiresAt))) throw new Error('Jessica canary expired');
+        checkStart(snapshot.requesterId, step.kind === 'command' ? snapshot : undefined);
       };
       const guard = { ...context.authority, signal: context.authority.signal, assertCurrent,
         assertMutationCurrent: async () => {
           context.authority.signal.throwIfAborted(); assertInvocationCurrent(context.authority);
+          if (snapshot.plan.profile || snapshot.plan.targetKind === 'home' || snapshot.plan.rooms.length > 1 && snapshot.plan.operation === 'clean') {
+            const fresh = await read(context.authority);
+            assertFreshMap(registry, fresh.map, clock());
+            if (snapshot.plan.targetKind === 'home') requireHomeBefore(snapshot.plan, fresh, clock(), registry);
+            if (!baselineMatches(snapshot, fresh)) throw new Error('Jessica setting or launch scope changed');
+          }
           if (!await state.mutationCurrent(snapshot)) throw new DomainError('RESOURCE_OWNER_STALE', 'dispatch', 'Jessica mutation authority is stale');
           assertCurrent();
         } };
@@ -183,7 +198,8 @@ export function createJessicaExecutor({ registryConfig, policyConfig, store, dri
           before: { observedAt: verdict.observation.observedAt, sourceUpdatedAt: verdict.observation.sourceUpdatedAt,
             state: verdict.observation.state, activeSegments: verdict.observation.activeSegments, currentSegment: verdict.observation.currentSegment,
             taskId: evidence.taskId ?? null, taskScope: evidence.taskScope ?? null,
-            taskStatus: active.plan.roomTaskSignal ? evidence.taskStatus ?? null : null,
+            taskStatus: active.plan.roomTaskSignal ? verdict.taskStatus : null,
+            ...(active.plan.targetKind === 'home' ? { taskDevice: evidence.taskDevice ?? null, homeGeometry: evidence.homeGeometry ?? null } : {}),
             settings: verdict.settings, settingSources: verdict.settingSources ?? null }, appliedSettings: known.appliedSettings }));
         if (!updated.changed || !updated.active) return pending(state, known);
         active = updated.active; remember(active); continue;

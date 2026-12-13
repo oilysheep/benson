@@ -1,3 +1,4 @@
+import { changedFields } from './verification.js';
 import Type, { type Static } from 'typebox';
 import { isDeepStrictEqual } from 'node:util';
 import { createHash } from 'node:crypto';
@@ -71,7 +72,8 @@ const OwnedCompletionSchema = object({ correlation: CorrelationSchema, completio
   notification: NotificationGrantSchema });
 // v8 is a verified completion with an immutable notification grant and the
 // original owner still in custody. Readers without v8 support must refuse it.
-const DeviceV8Schema = object({ ...DeviceV2Schema.properties, ...OwnedCompletionSchema.properties, version: Type.Literal('8') });
+const DeviceV8Schema = object({ ...DeviceV2Schema.properties, ...OwnedCompletionSchema.properties, version: Type.Literal('8'),
+  restoration: Type.Optional(Type.Enum(['claimed', 'verified'])) });
 const DeviceSchema = Type.Union([DeviceV2Schema, DeviceV3Schema, DeviceV4Schema, DeviceV5Schema, DeviceV8Schema]);
 type Device = Static<typeof DeviceSchema>;
 export const HistorySchema = object({ version: Type.Literal('1'), requestHash: Nonempty, planHash: Nonempty, result: ResultSchema });
@@ -190,8 +192,8 @@ function validateCorrelation(value: OperationCorrelation): void {
 function validateOrigin(origin: OperationOrigin, requestEpoch: string, requesterId: string, plan: OperationCorrelation['plan']): void {
   if (operationInputId(origin) !== requestEpoch || origin.binding.channel !== 'whatsapp' || origin.binding.kind !== 'direct' ||
     origin.binding.requesterId.length === 0 ||
-    plan.requesterSubject !== requesterId || plan.operation !== 'clean' || plan.targetKind !== 'rooms' ||
-    plan.rooms.length !== 1 || plan.settings !== null || plan.mapFingerprint === null || plan.mapGeneration === null) {
+    plan.requesterSubject !== requesterId || plan.operation !== 'clean' || !(plan.targetKind === 'rooms' && plan.rooms.length > 0 && new Set(plan.rooms.map(r => r.segmentId)).size === plan.rooms.length ||
+      plan.targetKind === 'home' && plan.rooms.length === 0 && plan.homeGeometrySha256 && (plan.underTestId || plan.reviewedHome)) || plan.settings !== null || plan.mapFingerprint === null || plan.mapGeneration === null) {
     throw new Error('Jessica operation correlation scope invalid');
   }
 }
@@ -209,9 +211,10 @@ function operationIndex(id: string, raw: unknown) {
     device({ version: '8', active: null, resource: { generation: correlation.owner.generation, owner: correlation.owner,
       inFlight: null, uncertain: false }, ...archive });
     if (!isDeepStrictEqual(archive.correlation, correlation) || sent.identity !== notification.identity ||
-      (proof.version === '3' && !historyStartMatches(proof, 'observation' in index.result.data ? index.result.data.observation : null)) ||
+      ((proof.version === '3' || proof.version === '4') && !historyStartMatches(proof, 'observation' in index.result.data ? index.result.data.observation : null)) ||
       (preparation.contract !== 'openclaw.2026.10.10.public-durable-trial-v1' && preparation.contract !== DURABLE_COMPLETION_CONTRACT) || authority.subject !== correlation.owner.requesterId ||
       proof.level !== 'authenticated' || !proof.terminal.successful || proof.terminal.interrupted ||
+      (proof.version === '4' ? proof.start.geometry !== (correlation.plan.homeGeometrySha256 ?? null) : !!correlation.plan.profile) ||
       proof.mapFingerprint !== correlation.plan.mapFingerprint || proof.mapGeneration !== correlation.plan.mapGeneration ||
       proof.terminal.mapId !== proof.mapId || !isDeepStrictEqual(proof.segments, correlation.plan.rooms.map(room => room.segmentId)) ||
       !isDeepStrictEqual(proof.terminal.segments, proof.segments) ||
@@ -238,7 +241,7 @@ export function planStoppedJessicaRelease(rows: ReadonlyArray<{key: string; valu
   const records = new Map(rows.map(row => [row.key, row.value]));
   const held = device(records.get(DEVICE_KEY));
   if ((held.version !== '5' && held.version !== '8') || !held.resource.owner || held.active || held.resource.inFlight ||
-    held.resource.uncertain || held.correlation?.version !== '2' || !held.correlation.plan.roomTaskSignal)
+    held.resource.uncertain || held.correlation?.version !== '2' || held.correlation.plan.profile || !held.correlation.plan.roomTaskSignal)
     throw new Error('Jessica stopped release requires a settled owned operation');
   const { owner } = held.resource, binding = held.correlation;
   const key = `operation:${owner.operationId}` as const;
@@ -345,7 +348,9 @@ export function createOperationState(store: AtomicKeyedState<StateRecords>, { ve
         !isDeepStrictEqual(history, { version: '1', requestHash: binding.requestHash, planHash: binding.planHash, result: candidate.start }))
       throw new Error('Jessica completion start history changed');
     const start = candidate.start.data;
-    if (grant.preparation.contract !== DURABLE_COMPLETION_CONTRACT || grant.proof.version !== '3' ||
+    if (grant.preparation.contract !== DURABLE_COMPLETION_CONTRACT || (grant.proof.version !== '3' && grant.proof.version !== '4') ||
+        !isDeepStrictEqual(grant.proof.segments, binding.plan.rooms.map(room => room.segmentId)) ||
+        (grant.proof.version === '4' ? grant.proof.start.geometry !== (binding.plan.homeGeometrySha256 ?? null) : !!binding.plan.profile) ||
         !completionIdentityValid(grant.proof, binding.createdAt) || !historyStartMatches(grant.proof, start && 'observation' in start ? start.observation : null) ||
         grant.authority.subject !== binding.owner.requesterId) throw new Error('Jessica notification authority invalid');
     const next = device({ ...held, version: '8', completion: claim, notification: grant });
@@ -366,7 +371,8 @@ export function createOperationState(store: AtomicKeyedState<StateRecords>, { ve
    * native write boundary, including when resuming after a lost archive ACK. */
   async function releaseDelivered(deviceEntity: string, now: () => number,
     readReadiness: (binding: OperationCorrelation) => Promise<null | { observation: unknown; assertCurrent(observation: JessicaCompletionReadiness): void }>,
-    acquireRelease: (binding: OperationCorrelation) => (() => void) | null) {
+    acquireRelease: (binding: OperationCorrelation) => (() => void) | null,
+    restore?: (binding: OperationCorrelation, updatedAt: string[], assertCurrent: () => void, assertMutationCurrent: () => Promise<void>) => Promise<void>) {
     const observed = await store.observe(DEVICE_KEY), held = device(observed.value);
     if (held.version !== '8' || held.notification.preparation.contract !== DURABLE_COMPLETION_CONTRACT) return null;
     const binding = held.correlation;
@@ -400,6 +406,32 @@ export function createOperationState(store: AtomicKeyedState<StateRecords>, { ve
         throw new Error('Jessica release observation is not current');
     };
     current();
+    const profile = binding.plan.profile;
+    if (profile?.preferences.lifetime === 'temporary' && changedFields(profile).length && held.restoration !== 'verified') {
+      const data = index.result.data;
+      const revisions = data && 'observation' in data && data.observation?.profileUpdatedAt;
+      if (!restore || !revisions || revisions.length !== profile.fields.length || held.restoration === 'claimed') return status('confirmed', 'conflict');
+      const claimed = { ...held, restoration: 'claimed' as const };
+      if (await store.compareAndSetAuthorized(DEVICE_KEY, observed, claimed, current) !== 'applied') return status('confirmed', 'conflict');
+      const fence = async () => {
+        guard();
+        const fresh = await readReadiness(binding);
+        if (!fresh || !isDeepStrictEqual(await read(), claimed)) throw new Error('Jessica restoration owner changed');
+        const value = decode(JessicaCompletionReadinessSchema, fresh.observation, 'jessica_restore_readiness');
+        assertion(guard(), 'jessica_restore_authority_async');
+        assertion(fresh.assertCurrent(value), 'jessica_restore_readiness_async');
+        if (!completionReadinessCurrent(value, deviceEntity, terminalAt, now())) throw new Error('Jessica restoration readiness lost');
+      };
+      try {
+        await restore(binding, revisions, guard, fence);
+        const latest = await store.observe(DEVICE_KEY);
+        if (!isDeepStrictEqual(latest.value, claimed) ||
+            await store.compareAndSetAuthorized(DEVICE_KEY, latest, { ...claimed, restoration: 'verified' }, guard) !== 'applied')
+          return status('confirmed', 'conflict');
+      } catch { return status('confirmed', 'conflict'); }
+      // A setting write invalidates the pre-restoration readiness witness.
+      return releaseDelivered(deviceEntity, now, readReadiness, acquireRelease);
+    }
     const write = await store.compareAndSetAuthorized(DEVICE_KEY, observed, releasedDevice(held), current);
     return status('confirmed', write === 'applied' ? 'released' : 'conflict');
   }
@@ -474,7 +506,7 @@ export function createOperationState(store: AtomicKeyedState<StateRecords>, { ve
   async function releaseResource(owner: Owner, evidence: unknown): Promise<boolean> {
     const observed = await store.observe(DEVICE_KEY);
     const current = device(observed.value);
-    if (current.version === '8') return false;
+    if (current.version === '8' || current.version !== '2' && current.correlation?.plan.profile) return false;
     const retained = current.resource.owner;
     if (!retained || current.active || current.resource.inFlight || retained.requestKey !== owner.requestKey ||
       retained.operationId !== owner.operationId || retained.requestEpoch !== owner.requestEpoch || retained.requesterId !== owner.requesterId || retained.generation !== owner.generation ||

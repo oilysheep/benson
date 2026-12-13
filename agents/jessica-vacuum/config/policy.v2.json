@@ -7,11 +7,15 @@
     { "subject": "oren", "actionClass": "notify", "deviceScope": "jessica-vacuum", "decision": "allow" },
     { "subject": "ilana", "actionClass": "read", "deviceScope": "jessica-vacuum", "decision": "allow" },
     { "subject": "ilana", "actionClass": "control", "deviceScope": "jessica-vacuum", "decision": "allow" },
+    { "subject": "ilana", "actionClass": "notify", "deviceScope": "jessica-vacuum", "decision": "allow" },
     { "subject": "amit", "actionClass": "read", "deviceScope": "jessica-vacuum", "decision": "allow" },
     { "subject": "amit", "actionClass": "control", "deviceScope": "jessica-vacuum", "decision": "allow" },
+    { "subject": "amit", "actionClass": "notify", "deviceScope": "jessica-vacuum", "decision": "allow" },
     { "subject": "tal", "actionClass": "read", "deviceScope": "jessica-vacuum", "decision": "allow" },
     { "subject": "tal", "actionClass": "control", "deviceScope": "jessica-vacuum", "decision": "allow" },
+    { "subject": "tal", "actionClass": "notify", "deviceScope": "jessica-vacuum", "decision": "allow" },
     { "subject": "harel", "actionClass": "read", "deviceScope": "jessica-vacuum", "decision": "allow" },
-    { "subject": "harel", "actionClass": "control", "deviceScope": "jessica-vacuum", "decision": "allow" }
+    { "subject": "harel", "actionClass": "control", "deviceScope": "jessica-vacuum", "decision": "allow" },
+    { "subject": "harel", "actionClass": "notify", "deviceScope": "jessica-vacuum", "decision": "allow" }
   ]
 }

@@ -16,7 +16,7 @@ import { validateResult } from '../../../../../agents/jessica-vacuum/lib/results
 import { createJessicaExecutor } from '../../../../../agents/jessica-vacuum/lib/executor.js';
 import { CLEAN_START_WINDOW_MS } from '../../../../../agents/jessica-vacuum/lib/verification.js';
 import { createJessicaCompositeSource } from '../../../../../agents/jessica-vacuum/lib/ha-read.js';
-import { createHaDevice } from '../../../../../agents/jessica-vacuum/lib/adapters/ha-device.js';
+import { createHaDevice, restoreProfile } from '../../../../../agents/jessica-vacuum/lib/adapters/ha-device.js';
 import { loadRegistry } from '../../../../../agents/jessica-vacuum/lib/registry.js';
 import { createOperationState } from '../../../../../agents/jessica-vacuum/lib/operation-state.js';
 import { createJessicaCompletionEventEntry, resolveJessicaRoomAction } from '../../../../../agents/jessica-vacuum/lib/task.js';
@@ -33,7 +33,8 @@ import { captureJessicaRequesterDelegation, createJessicaTaskToolFactory, create
 
 type HaHost = Parameters<typeof createHaEventHostBinding>[0];
 type GrantTerms = Pick<HaHost['grant'], 'authorityRef' | 'authorityRevision' | 'expiresAt'>;
-type CompletionAuthority = Pick<HaHost['grant'], 'sourceRef' | 'subject'> & { notify: GrantTerms; reconcile?: GrantTerms };
+type SubjectTerms = { subject: string; notify: GrantTerms; reconcile?: GrantTerms };
+type CompletionAuthority = SubjectTerms & { sourceRef: string; family?: Array<Required<SubjectTerms>> };
 const configSchema = buildJsonPluginConfigSchema(manifest.configSchema);
 function completionAuthority(config: unknown): CompletionAuthority | undefined {
   const parsed = configSchema.safeParse!(config === undefined ? {} : config);
@@ -42,14 +43,14 @@ function completionAuthority(config: unknown): CompletionAuthority | undefined {
 }
 
 type JessicaHost = {
-  deviceFor?: (segment: number) => ReturnType<typeof createHaDevice>;
+  deviceFor?: (scope: Parameters<typeof createHaDevice>[1]) => ReturnType<typeof createHaDevice>;
   completionIO?: Pick<HaHost, 'loadSocket' | 'readCredential'> & {
-    transport?: Pick<ReturnType<typeof createHaTransport>, 'get'>;
+    transport?: ReturnType<typeof createHaTransport>;
     observe?: Parameters<typeof createHaEventService>[0]['observe'];
   };
 };
 
-export function createJessicaToolEntry({ deviceFor = segment => createHaDevice(createHaTransport(), { segments: [segment] }),
+export function createJessicaToolEntry({ deviceFor = scope => createHaDevice(createHaTransport(), scope),
   completionIO }: JessicaHost = {}) {
   function register(api: OpenClawPluginApi) {
     if (api.registrationMode !== 'full' && api.registrationMode !== 'tool-discovery') return;
@@ -66,7 +67,19 @@ export function createJessicaToolEntry({ deviceFor = segment => createHaDevice(c
       const bound = structuredClone(configured);
       const policyText = readFileSync(policyPath, 'utf8');
       const policyConfig = loadPolicy(JSON.parse(policyText));
-      authorizeSubject(policyConfig, bound.subject, 'notify');
+      const subjects = new Map<string, SubjectTerms>();
+      const refs = new Set<string>();
+      for (const terms of [bound, ...bound.family ?? []]) {
+        authorizeSubject(policyConfig, terms.subject, 'notify');
+        authorizeSubject(policyConfig, terms.subject, 'control');
+        if (subjects.has(terms.subject)) throw new Error('jessica_duplicate_subject');
+        for (const grant of [terms.notify, terms.reconcile]) {
+          if (!grant) continue;
+          if (refs.has(grant.authorityRef)) throw new Error('ha_reconciliation_grant_invalid');
+          refs.add(grant.authorityRef);
+        }
+        subjects.set(terms.subject, terms);
+      }
       const assertGrantCurrent: NonNullable<HaHost['assertGrantCurrent']> = scope => {
         const publishedPolicy = readFileSync(policyPath, 'utf8');
         if (publishedPolicy !== policyText && !isDeepStrictEqual(loadPolicy(JSON.parse(publishedPolicy)), policyConfig))
@@ -76,14 +89,14 @@ export function createJessicaToolEntry({ deviceFor = segment => createHaDevice(c
         const enabled = resolveEffectiveEnableState({ id: manifest.id, origin: 'config', config: plugins }).enabled;
         const live = enabled ? completionAuthority(plugins.entries[manifest.id]?.config) : undefined;
         if (!live || scope === 'read' || live.subject !== bound.subject || live.sourceRef !== bound.sourceRef ||
-            !bound[scope] || !isDeepStrictEqual(live[scope], bound[scope])) throw new Error('jessica_completion_authority_changed');
+            !isDeepStrictEqual(live.family, bound.family) || !bound[scope] || !isDeepStrictEqual(live[scope], bound[scope])) throw new Error('jessica_completion_authority_changed');
       };
-      const grant = (scope: 'notify' | 'reconcile', terms: GrantTerms): HaHost['grant'] => ({
-        ...terms, sourceType: 'ha', sourceRef: bound.sourceRef, domain: 'jessica-vacuum', subject: bound.subject,
+      const grant = (scope: 'notify' | 'reconcile', terms: GrantTerms, subject = bound.subject): HaHost['grant'] => ({
+        ...terms, sourceType: 'ha', sourceRef: bound.sourceRef, domain: 'jessica-vacuum', subject,
         scopes: [scope], status: 'active', cancelled: false, replayState: 'fresh', commitment: 'uncommitted' });
       const registry = loadRegistry(JSON.parse(readFileSync(registryPath, 'utf8')));
       const transport = completionIO?.transport ?? createHaTransport();
-      const source = createJessicaCompositeSource(registry, bound.subject, Date.now,
+      const source = createJessicaCompositeSource(registry, [...subjects.keys()], Date.now,
         (entity, authority) => transport.get(`/api/states/${entity}`, authority));
       const host = createHaEventHostBinding({ endpoint: HA_EVENT_ENDPOINT, subscriptionId: 1, handshakeTimeoutMs: 10_000,
         now: Date.now, revoked: signal, grant: grant('notify', bound.notify), assertGrantCurrent,
@@ -101,7 +114,8 @@ export function createJessicaToolEntry({ deviceFor = segment => createHaDevice(c
             // the launch window. Later delivery and release keep their own fences.
             source.assertStartCurrent(requester, marked);
             assertGrantCurrent('reconcile');
-            if (expiresAt <= Date.now() + CLEAN_START_WINDOW_MS) throw new Error('jessica_completion_authority_expiring');
+            const terms = subjects.get(requester);
+            if (!terms?.reconcile || Math.min(expiresAt, terms.notify.expiresAt, terms.reconcile.expiresAt) <= Date.now() + CLEAN_START_WINDOW_MS) throw new Error('jessica_completion_authority_expiring');
           },
         };
       }
@@ -113,6 +127,17 @@ export function createJessicaToolEntry({ deviceFor = segment => createHaDevice(c
         notification: {
           deliver: createCompletionNotificationDelivery({ cfg: api.config, signal }),
           readReadiness: source.readReadiness,
+          async restore(binding, updatedAt, assertCurrent, assertMutationCurrent) {
+            await restoreProfile(transport, registry, binding.plan, updatedAt, { signal, assertCurrent, assertMutationCurrent,
+              capture: sequence => source.restorationFence(binding.owner.operationId, sequence) });
+          },
+          ...(bound.family ? { requesterGrant(owner: string, scope: 'notify' | 'reconcile', inputId: string) {
+            signal.throwIfAborted();
+            assertGrantCurrent(scope);
+            const terms = subjects.get(owner)?.[scope];
+            if (!terms || !bound[scope] || Date.now() >= bound[scope].expiresAt) throw new Error('jessica_subject_grant_missing');
+            return { ...grant(scope, terms, owner), inputId };
+          } } : {}),
           ...(host.readReconciliationAuthority ? { readReconciliationAuthority: host.readReconciliationAuthority } : {}),
           assertPolicyCurrent(policy) {
             signal.throwIfAborted();
@@ -252,18 +277,20 @@ export function createJessicaToolEntry({ deviceFor = segment => createHaDevice(c
               throw new Error('jessica_policy_changed');
           },
           executor(context, source) {
-            const room = resolveJessicaRoomAction(loadRegistry(registryConfig), source.request);
+            const { request, rooms } = resolveJessicaRoomAction(loadRegistry(registryConfig), source.request);
             if (!startAuthority) throw new Error('jessica_completion_authority_unavailable');
             if (!api.lifecycle.signal) throw new Error('jessica_plugin_lifecycle_unavailable');
             const pluginSignal = api.lifecycle.signal;
             const authority = { signal: pluginSignal, assertCurrent() {
               pluginSignal.throwIfAborted(); context.assertInvocationCurrent(); source.assertCurrent();
-              if (!isDeepStrictEqual(loadPolicy(JSON.parse(readFileSync(policyPath, 'utf8'))), loadPolicy(policyConfig)))
+              if (!isDeepStrictEqual(loadRegistry(JSON.parse(readFileSync(registryPath, 'utf8'))), loadRegistry(registryConfig)) ||
+                  !isDeepStrictEqual(loadPolicy(JSON.parse(readFileSync(policyPath, 'utf8'))), loadPolicy(policyConfig)))
                 throw new Error('jessica_policy_changed');
             } };
             return createJessicaExecutor({ registryConfig, policyConfig,
               store: createNativeJessicaState(api.runtime.state, authority),
-              driver: deviceFor(room.segmentId), ...startAuthority });
+              driver: deviceFor({ segments: rooms.map(r => r.segmentId), home: request.target.kind === 'home',
+                  ...request.preferences ? { preferences: request.preferences, slugs: rooms.map(r => r.slug) } : {} }), ...startAuthority });
           },
         },
         ...task ? { task } : {},

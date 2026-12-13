@@ -195,7 +195,7 @@ export function createJessicaTaskToolFactory(options: {
     let taskStarted = false;
     return {
       name: 'jessica_task', label: 'Jessica task', catalogMode: 'direct-only',
-      description: options.roomAction ? 'Delegate an exact single-room cleaning request without settings. Verified start only; physical completion is unavailable.'
+      description: options.roomAction ? 'Pass the original Jessica request verbatim. Jessica validates rooms, order and settings. A verified start does not establish completion.'
         : options.task ? 'Delegate self-contained Jessica intent to its domain; structured status executes deterministically.'
         : 'Delegate a Jessica status task to its deterministic domain entry. No device action or child Run.',
       parameters: options.task || options.roomAction ? JESSICA_TASK_ENTRY_SCHEMA : JESSICA_TASK_SCHEMA,

@@ -1,14 +1,16 @@
+import { isDeepStrictEqual } from 'node:util';
 import Type, { type Static } from 'typebox';
 import { object, nullable, decode } from '../../../integrations/openclaw/benson-routing/core/value.js';
 import { deny } from './errors.js';
 import { Nonempty, Positive, SafeInteger, SuctionSchema, ModeSchema, SettingsSchema, CapabilitySchema,
-  EXECUTE_OPERATIONS, READ_OPERATIONS } from './schemas.js';
+  PreferencesSchema, ProfileSchema, FieldSchema, EXECUTE_OPERATIONS, READ_OPERATIONS } from './schemas.js';
 import { validCapability } from './registry.js';
 
 export const OutcomeSchema = Type.Enum(['not_sent', 'accepted', 'preparing', 'started', 'paused', 'stopped', 'returning', 'docked', 'completed', 'unknown']);
 export const DispatchSchema = Type.Enum(['not_attempted', 'accepted', 'rejected', 'unknown']);
 export const ObservationSchema = object({ observedAt: Nonempty, sourceUpdatedAt: nullable(Nonempty), state: Nonempty,
   activeSegments: nullable(Type.Array(Positive)), currentSegment: nullable(Positive),
+  profileUpdatedAt: Type.Optional(Type.Array(Nonempty)),
   taskStatus: Type.Optional(object({ state: Nonempty, sourceUpdatedAt: Nonempty })),
   chargingStatus: Type.Optional(object({ value: Type.Enum(['charging', 'charging_completed']), sourceUpdatedAt: Nonempty })),
   homeTask: Type.Optional(object({ value: Type.Literal(1), sourceReadAt: Nonempty,
@@ -16,7 +18,9 @@ export const ObservationSchema = object({ observedAt: Nonempty, sourceUpdatedAt:
 export type Observation = Static<typeof ObservationSchema>;
 export const AppliedSettingsSchema = object({ ...SettingsSchema.properties, wetness: Type.Optional(SafeInteger) });
 export const ActionDataSchema = object({ operationId: Nonempty, rooms: Type.Array(Nonempty, { uniqueItems: true }),
-  outcome: OutcomeSchema, dispatch: DispatchSchema, observation: nullable(ObservationSchema), appliedSettings: AppliedSettingsSchema,
+  outcome: OutcomeSchema, dispatch: DispatchSchema, observation: nullable(ObservationSchema),
+  profileChanges: Type.Optional(Type.Array(object({ ...FieldSchema.properties, status: Type.Enum(['verified','uncertain']) }))),
+  requestedProfile: Type.Optional(PreferencesSchema), appliedSettings: AppliedSettingsSchema,
   completionEvidence: Type.Optional(object({ operationId: Nonempty, observedAt: Nonempty, source: Nonempty })) });
 export type ActionData = Static<typeof ActionDataSchema>;
 const ReadItemBase = { name: Nonempty, value: nullable(Type.Union([Type.String(), Type.Number()])), unit: nullable(Nonempty) };
@@ -52,10 +56,10 @@ export const ResultSchema = object({ schemaVersion: Type.Literal('1'), status: T
   pendingContext: nullable(object({ version: Type.Literal('1'),
     clarificationId: Type.String({ pattern: '^[A-Za-z0-9_-]{1,64}$' }), expiresAt: Nonempty })) });
 export type Result = Static<typeof ResultSchema>;
-const PlanEvidenceSchema = Type.Object({ operation: Type.Enum(EXECUTE_OPERATIONS),
+const PlanEvidenceSchema = Type.Object({ profile: Type.Optional(ProfileSchema), operation: Type.Enum(EXECUTE_OPERATIONS),
   rooms: Type.Array(Type.Object({ slug: Nonempty, segmentId: Type.Optional(Positive) })), settings: nullable(SettingsSchema),
   roomTaskSignal: Type.Optional(Type.Boolean()), targetKind: Type.Optional(nullable(Type.Enum(['rooms', 'home']))),
-  underTestId: Type.Optional(nullable(Nonempty)), homeGeometrySha256: Type.Optional(Nonempty) });
+  underTestId: Type.Optional(nullable(Nonempty)), reviewedHome: Type.Optional(Type.Literal(true)), homeGeometrySha256: Type.Optional(Nonempty) });
 const instant = (value: string) => Number.isFinite(Date.parse(value));
 const validBefore = (value: string, now: string) => instant(value) && Date.parse(value) <= Date.parse(now);
 function assertObservation(value: Observation): void {
@@ -91,6 +95,9 @@ function assertActionSuccess(result: Result, data: ActionData, expected: unknown
   if (!o || o.sourceUpdatedAt === null) return reject('Physical observation is unavailable');
   const age = now.getTime() - Date.parse(o.observedAt);
   if (!Number.isFinite(age) || age < 0 || age > 60_000 || !validBefore(o.sourceUpdatedAt, o.observedAt)) reject('Physical observation is stale or inconsistent');
+  if (data.profileChanges || plan.profile && (!o.profileUpdatedAt || o.profileUpdatedAt.length !== plan.profile.fields.length ||
+      o.profileUpdatedAt.some(time => !validBefore(time, o.observedAt)))) reject('Missing or invalid profile evidence');
+  if (!isDeepStrictEqual(data.requestedProfile, plan.profile?.preferences)) reject('Cleaning preferences differ from the validated plan');
   if (plan.settings && Object.entries(plan.settings).some(([key, value]) =>
     (key === 'suction' ? data.appliedSettings.suction : key === 'mode' ? data.appliedSettings.mode : data.appliedSettings.wetness) !== value)) reject('Requested setting lacks verified application');
   const allowed: Record<string, Record<string, readonly string[]>> = {
@@ -107,7 +114,7 @@ function assertActionSuccess(result: Result, data: ActionData, expected: unknown
   if (plan.operation === 'clean' && plan.roomTaskSignal && data.outcome === 'started' && o.taskStatus?.state !== 'room_cleaning') reject('Room start lacks room-cleaning task evidence');
   if (plan.operation === 'clean' && plan.targetKind === 'home') {
     const home = o.homeTask;
-    if (data.outcome !== 'started' || data.rooms.length || !plan.underTestId || !/^[a-f0-9]{64}$/u.test(plan.homeGeometrySha256 ?? '') ||
+    if (data.outcome !== 'started' || data.rooms.length || !(plan.underTestId || plan.reviewedHome) || !/^[a-f0-9]{64}$/u.test(plan.homeGeometrySha256 ?? '') ||
         !home || home.geometrySha256 !== plan.homeGeometrySha256 || [home.sourceReadAt, home.mapListReadAt].some(time =>
           now.getTime() - Date.parse(time) < 0 || now.getTime() - Date.parse(time) > 90_000) || (o.activeSegments !== null && o.activeSegments.length)) reject('Home start lacks device-confirmed task and reviewed map evidence');
   }
