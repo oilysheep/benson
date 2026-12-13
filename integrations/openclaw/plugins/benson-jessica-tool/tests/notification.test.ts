@@ -58,7 +58,7 @@ type Grant = { authorityRef: string; authorityRevision: string; expiresAt: numbe
 type Config = { completionAuthority?: { subject: string; sourceRef: string; notify: Grant; reconcile?: Grant; family?: { subject: string; notify: Grant; reconcile: Grant }[] } };
 type Session = { correlation: Extract<OperationCorrelation,{version:'2'}>; segment: number; dispatchedAt: string; published?: boolean; startAt?: string };
 type Fields = Record<string, unknown>;
-type Controls = { loseRestoreAck?: boolean; editDuringRestore?: boolean; ready: boolean | 'stale' | 'revoke-during-read'; proof: boolean; duringRead?: () => void; historyOffset?: number } &
+type Controls = { lockedRoute?: boolean; editBetweenWrites?: boolean; loseRestoreAck?: boolean; editDuringRestore?: boolean; ready: boolean | 'stale' | 'revoke-during-read'; proof: boolean; duringRead?: () => void; historyOffset?: number } &
   Partial<Record<'omitTaskEvents' | 'resetProgress' | 'remapRoom' | 'extraRow' | 'rewriteRow' | 'republish' | 'omitDock' | 'dockFirst', boolean>> &
   Partial<Record<'progressFields' | 'returningFields' | 'terminalFields' | 'rowFields',Fields>>;
 
@@ -199,6 +199,8 @@ async function setup(t: TestContext, { allowRelease = true, configure, startServ
       }
       const [, , , domain, service] = path.split('/');
       frame(3,'call_service',{domain,service,service_data:input});
+      if (restores === 1 && controls.editBetweenWrites)
+        frame(3,'call_service',{domain:'select',service:'select_option',service_data:{entity_id:'select.jesica_cleaning_route',option:'standard'}});
       if (controls.loseRestoreAck) throw new Error('lost restoration acknowledgement');
       return { accepted: true };
     },
@@ -249,6 +251,7 @@ async function setup(t: TestContext, { allowRelease = true, configure, startServ
       t.mock.timers.tick(10);
       assert('correlation' in held && held.correlation?.version === '2');
       sessions.push({ correlation: held.correlation, segment, dispatchedAt: iso() });
+      if (controls.lockedRoute) updated = iso();
       if (!controls.omitTaskEvents) {
         if (home) serviceFrame('start', {entity_id:entity});
         else serviceFrame('vacuum_clean_segment', { entity_id: entity, segments: pair ? segments : segment });
@@ -306,6 +309,12 @@ async function setup(t: TestContext, { allowRelease = true, configure, startServ
     if (controls.returningFields) { t.mock.timers.tick(1); progress({ returning: true, ...controls.returningFields }); }
     t.mock.timers.tick(120_000);
     terminalAt = iso();
+    if (controls.lockedRoute) {
+      const entity_id = 'select.jesica_cleaning_route';
+      frame(1, 'state_changed', { entity_id, old_state:{entity_id,state:'unavailable',last_updated:updated},
+        new_state:{entity_id,state:route,last_updated:terminalAt} });
+      updated = terminalAt;
+    }
     device.status = { observedAt: terminalAt, sourceUpdatedAt: terminalAt, state: 'docked', activeSegments: [], currentSegment: null };
     device.taskStatus = { state: 'completed', observedAt: terminalAt, sourceUpdatedAt: terminalAt };
   }
@@ -414,6 +423,17 @@ test('ordinary cleaning of the home binds reviewed exclusions, task 1 and one na
   assert(proof.version === '4');
   assert.equal(proof.start.geometry,run.correlation.plan.homeGeometrySha256);
   assert.deepEqual(proof.segments,[]);
+});
+
+for (const edited of ['none','during','between']) test('Dreame unlocks the same route after cleaning, intervening edit=' + edited, async t => {
+  const f = await setup(t,{profile:true});
+  f.controls.lockedRoute = true;
+  await f.start('locked-route');
+  if (edited === 'during') f.controls.progressFields = { cleaning_route:'Standard' };
+  if (edited === 'between') f.controls.editBetweenWrites = true;
+  f.terminal();
+  assert.equal(factData(await f.event()).release,edited === 'none' ? 'released' : 'conflict');
+  assert.equal(f.restores,edited === 'none' ? 2 : edited === 'between' ? 1 : 0);
 });
 
 test('profile restoration waits for delivery and readiness and releases once after readback', async t => {

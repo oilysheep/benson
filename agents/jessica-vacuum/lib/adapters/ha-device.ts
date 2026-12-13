@@ -35,10 +35,23 @@ const profileEntity = Type.Object({ ...EntitySignal.properties, attributes: Type
 function unsupported(reason: string): never { return deny('SETTING_UNSUPPORTED', 'precondition', reason); }
 
 async function readProfile(transport: HaTransport, authority: InvocationAuthority, scope: DispatchScope, prefs: Preferences,
-  state: { attributes: Record<string, unknown>; last_updated?: string }, visible: number[], now: Date): Promise<Profile> {
+  state: { state: string; attributes: Record<string, unknown>; last_updated?: string }, visible: number[], now: Date): Promise<Profile> {
   const profile: Profile = { version: '1', preferences: prefs, fields: [] };
   const get = async (id: string) => {
-    const item = decode(profileEntity, await transport.get('/api/states/' + id, authority), 'profile_entity_invalid');
+    const item = { ...decode(profileEntity, await transport.get('/api/states/' + id, authority), 'profile_entity_invalid') };
+    // Dreame locks these controls at launch. Only the active vacuum's own
+    // reported values can stand in for them, never a requested or cached value.
+    if (item.state === 'unavailable' && state.state === 'cleaning' && !scope.restoring) {
+      const a = state.attributes;
+      if (id === 'switch.jesica_customized_cleaning' && typeof a.customized_cleaning === 'boolean')
+        item.state = a.customized_cleaning ? 'on' : 'off';
+      if (id === 'select.jesica_cleangenius' && a.cleangenius === 'Off' && a.cleangenius_cleaning === false)
+        item.state = 'off';
+      if (id === entityFor('route', null) && typeof a.cleaning_route === 'string')
+        item.state = a.cleaning_route.toLowerCase();
+      if (id === entityFor('frequency', null) && typeof a.self_clean_frequency === 'string')
+        item.state = a.self_clean_frequency.toLowerCase().replaceAll(' ', '_');
+    }
     if (item.entity_id !== id || ['unknown','unavailable'].includes(item.state) ||
         !(Date.parse(item.last_updated) <= now.getTime())) unsupported('Setting unavailable or invalid: ' + id);
     return item;
@@ -125,7 +138,7 @@ function profileCommand({ key, segment, value }: Field) {
 
 // Called only by the device owner while it holds a durable, single-use
 // restoration claim. A lost acknowledgment or external edit stops the sequence.
-export async function restoreProfile(transport: HaTransport, registry: Registry, plan: ExecutePlan, updatedAt: readonly string[],
+export async function restoreProfile(transport: HaTransport, registry: Registry, plan: ExecutePlan, revisions: () => readonly (string | null)[],
   guard: MutationGuard & { capture(sequence: boolean): () => void },
   clock = () => new Date()) {
   const profile = plan.profile;
@@ -134,15 +147,21 @@ export async function restoreProfile(transport: HaTransport, registry: Registry,
   const device = createHaDevice(transport, { home: plan.targetKind === 'home', segments: plan.rooms.map(r => r.segmentId), slugs: plan.rooms.map(r => r.slug),
     preferences: profile.preferences, restoring: profile }, clock);
   const changes = changedFields(profile);
-  async function confirm(applied: number) {
+  const confirm = async (applied: number) => {
     if (plan.underTestId && (registry.underTest?.id !== plan.underTestId || clock().getTime() >= Date.parse(registry.underTest.expiresAt)))
       throw new Error('Restoration authority expired');
     const live = await device.read(guard);
     assertFreshMap(registry, live.map, clock());
     if ((plan.targetKind === 'home' && live.homeGeometry?.sha256 !== plan.homeGeometrySha256) || live.status.state !== 'docked' || live.status.activeSegments?.length || live.taskStatus?.state !== 'completed' ||
         live.error || !profileMatches(profile, live.profile, applied)) throw new Error('Jessica restoration precondition changed');
+    const updatedAt = revisions();
+    for (const pending of changes.slice(0, applied)) {
+      const index = profile.fields.indexOf(pending);
+      if (pending.key !== 'sequence' && live.profile!.fields[index]!.updatedAt !== updatedAt[index])
+        throw new Error('Setting was edited after launch');
+    }
     return live.profile!;
-  }
+  };
   for (let i = changes.length; i > 0; i--) {
     const change = changes[i-1]!;
     const { path, body } = profileCommand({ key: change.key, segment: change.segment, value: change.previous });
@@ -157,7 +176,6 @@ export async function restoreProfile(transport: HaTransport, registry: Registry,
         const live = await confirm(i);
         const index = profile.fields.indexOf(change);
         const revision = live.fields[index]!.updatedAt;
-        if (change.key !== 'sequence' && revision !== updatedAt[index]) throw new Error('Setting was edited after launch');
         previous = Date.parse(revision);
         await guard.assertMutationCurrent();
         assertUnchanged();

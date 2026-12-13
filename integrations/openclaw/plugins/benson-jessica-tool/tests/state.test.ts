@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fixture } from './fixtures/domain-state.js';
-import { createOperationState, migrateLegacyJessicaIdle, type LegacyIdleMigrationAuthority, type StateRecords, type Active, type OperationOrigin } from '../../../../../agents/jessica-vacuum/lib/operation-state.js';
+import { createOperationState, migrateLegacyJessicaIdle, planStoppedJessicaRelease, type LegacyIdleMigrationAuthority, type StateRecords, type Active, type OperationOrigin } from '../../../../../agents/jessica-vacuum/lib/operation-state.js';
+import { ingressInputId } from '../../../benson-routing/core/conversation-context.js';
+import { loadRegistry } from '../../../../../agents/jessica-vacuum/lib/registry.js';
 import type { AtomicKeyedState } from '../../../../../agents/jessica-vacuum/lib/ports.js';
 import { validateResult } from '../../../../../agents/jessica-vacuum/lib/results.js';
 async function reserved(f: ReturnType<typeof fixture>): Promise<Active> {
@@ -111,6 +113,45 @@ test('release requires exact owner and literal domain predicate, never terminal 
 const origin = (): OperationOrigin => ({ binding: { conversationRef: 'conversation-fixture', channel: 'whatsapp', accountId: 'account-fixture',
   kind: 'direct', peerId: 'peer-fixture', threadId: null, requesterId: 'sender-fixture' },
   cutoff: { sessionId: 'session-fixture', generation: 'native-generation-fixture', entryId: 'epoch', effectiveParentId: null } });
+test('stopped profile timeout requires launch, one matching cycle, restored values and fresh idle custody', async () => {
+  const f = fixture(), registry = loadRegistry(f.registry), { binding } = origin(), inputId = ingressInputId(binding,'message');
+  const at = f.clock().getTime(), iso = (seconds:number) => new Date(at + seconds*1000).toISOString();
+  const profile = { version:'1' as const, preferences:{lifetime:'temporary' as const,route:'quick' as const,wetness:24},
+    fields:[{key:'route' as const,segment:null,value:'quick',previous:'standard',updatedAt:iso(0)},
+      {key:'wetness' as const,segment:null,value:24,previous:25,updatedAt:iso(0)}] };
+  const intent = {...f.intent,requestEpoch:inputId,plan:{...f.intent.plan,profile,underTestId:'trial'}};
+  const {active} = await f.state.reserve(intent,{version:'2',kind:'native-ingress',binding,inputId,messageId:'message',textHash:'a'.repeat(64)});
+  assert(active);
+  await f.state.claimUnderTest('trial',active.requestKey,active.operationId,f.clock());
+  await f.state.transition(active,['prepared'],v=>({...v,phase:'uncertain',stepIndex:2,dispatch:'accepted',dispatchStartedAt:iso(1)}));
+  const rows = Array.from(f.store.data,([key,value])=>({key,value}));
+  const start = {operation:active.operationId, observedAt:iso(2), snapshot:{...f.evidence,
+    status:{...f.evidence.status,state:'cleaning',activeSegments:[f.room.segmentId],observedAt:iso(2),sourceUpdatedAt:iso(2)},
+    taskStatus:{state:'room_cleaning',sourceUpdatedAt:iso(2),observedAt:iso(2)},
+    profile:{...profile,fields:profile.fields.map(x=>({...x,previous:x.value,updatedAt:iso(1)}))}}};
+  const priorHead = at/1000-3600, row = {timestamp:at/1000+1,completed:true,status:'Room cleaning',cleaning_time:'3 min'};
+  const history = {entity_id:'sensor.jesica_cleaning_history',state:iso(1),last_updated:iso(181),
+    attributes:{'10-17 11:00':{timestamp:priorHead},'10-17 12:00':row}};
+  const readiness = {deviceEntity:registry.mapBinding.deviceEntity,observedAt:iso(186),sourceReadAt:iso(185),
+    state:'docked',task:0,charging:'charging',hasError:false,pendingTask:false,stationIdle:true};
+  const restored = {...f.evidence,profile:{...profile,fields:profile.fields.map(x=>({...x,updatedAt:iso(184)}))},map:{...f.evidence.map!,observedAt:iso(186)},
+    status:{...f.evidence.status,observedAt:iso(186),sourceUpdatedAt:iso(185)}};
+  const failure = {...failed(f),data:{operationId:active.operationId,rooms:[f.room.slug],dispatch:'unknown',outcome:'unknown',
+    appliedSettings:{},observation:null,profileChanges:profile.fields.map(({key,value,segment})=>({key,value,segment,status:'verified'}))},
+    error:{code:'VERIFICATION_TIMEOUT',message:'Operation needs read-only reconciliation',stage:'verification',retryMode:'reconcile',retryable:true,sideEffects:'possible'}};
+  const evidence = {registry,priorHead,history,readiness,start,restored,failure,now:at+187000};
+  assert.throws(()=>planStoppedJessicaRelease(rows));
+  for (const change of [{priorHead:1},{now:at+300000},{readiness:{...readiness,stationIdle:false}},
+    {restored:{...restored,profile}},{restored:{...restored,profile:start.snapshot.profile}},{start:{...start,operation:'other'}},
+    {failure:failed(f)}, {history:{...history,attributes:{...history.attributes,'10-17 12:00':{...row,interrupted:true}}}}])
+    assert.throws(()=>planStoppedJessicaRelease(rows,undefined,{...evidence,...change}));
+  const writes = planStoppedJessicaRelease(rows,undefined,evidence);
+  assert.deepEqual(writes.map(x=>x.key),['operation:'+active.operationId,'request:'+active.requestKey,'device:jessica-vacuum']);
+  for (const w of writes.slice(0,2)) assert('result' in w.after && w.after.result.status==='failure' && w.after.result.error?.code==='VERIFICATION_TIMEOUT');
+  const released = writes[2]!.after;
+  assert('resource' in released && !released.resource.owner && released.resource.generation===1 && !released.active && !released.resource.uncertain);
+  assert.throws(()=>planStoppedJessicaRelease([...rows,{key:writes[0]!.key,value:writes[0]!.after}],undefined,evidence));
+});
 test('original operation correlation survives restart, dispatch finalization and authorized resource release', async () => {
   const f = fixture(), input = origin(), admission = await f.state.reserve(f.intent, input); assert.ok(admission.active);
   const binding = await f.state.correlation(f.intent.operationId); assert.ok(binding);

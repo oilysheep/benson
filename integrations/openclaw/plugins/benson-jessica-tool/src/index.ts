@@ -128,7 +128,7 @@ export function createJessicaToolEntry({ deviceFor = scope => createHaDevice(cre
           deliver: createCompletionNotificationDelivery({ cfg: api.config, signal }),
           readReadiness: source.readReadiness,
           async restore(binding, updatedAt, assertCurrent, assertMutationCurrent) {
-            await restoreProfile(transport, registry, binding.plan, updatedAt, { signal, assertCurrent, assertMutationCurrent,
+            await restoreProfile(transport, registry, binding.plan, () => source.restorationRevisions(binding, updatedAt), { signal, assertCurrent, assertMutationCurrent,
               capture: sequence => source.restorationFence(binding.owner.operationId, sequence) });
           },
           ...(bound.family ? { requesterGrant(owner: string, scope: 'notify' | 'reconcile', inputId: string) {

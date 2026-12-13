@@ -203,7 +203,7 @@ test('cleaning profile reports a verified partial change when the next baseline 
   assert.match(renderJessicaStartText(result), /מסלול \(שינוי אומת\)/u);
 });
 
-test('cleaning profile reads live options, verifies each change and restores only the owned baseline', async () => {
+for (const locks of [false, true]) test('cleaning profile reads live options and verifies each change, Dreame locks=' + locks, async () => {
   const f = fixture(), map = f.evidence.map!, registry = loadRegistry(f.registry);
   const entity = 'vacuum.jesica_jesica';
   const attrs = { battery: 97, active_segments: [] as number[], current_segment: 8, has_error: false,
@@ -212,6 +212,8 @@ test('cleaning profile reads live options, verifies each change and restores onl
     cleaning_mode: 'Sweeping and mopping', wetness_level: 25, suction_level: 'Standard',
     cleaning_sequence: map.rooms.map(r => r.id).sort((a,b) => a-b) };
   const original = structuredClone(attrs);
+  const activeOptions = { customized_cleaning:false, cleangenius:'Off', cleangenius_cleaning:false,
+    cleaning_route:'Quick', self_clean_frequency:'By area' };
   const selectors: Record<string, [string, object]> = {
     'select.jesica_cleangenius': ['off',{options:['off','routine_cleaning','deep_cleaning']}],
     'switch.jesica_customized_cleaning': ['off', {}], 'switch.jesica_self_clean': ['on', {}],
@@ -228,9 +230,12 @@ test('cleaning profile reads live options, verifies each change and restores onl
     async get(path: string) {
       const entity_id = path.slice('/api/states/'.length), last_updated = f.clock().toISOString();
       const cleaning = !!attrs.active_segments.length;
-      if (entity_id === entity) return { entity_id, last_updated, attributes: structuredClone(attrs), state: cleaning ? 'cleaning' : 'docked' };
+      if (entity_id === entity) return { entity_id, last_updated, attributes: { ...structuredClone(attrs),
+        ...(cleaning ? activeOptions : {}) }, state: cleaning ? 'cleaning' : 'docked' };
       if (entity_id === 'sensor.jesica_task_status') return { entity_id, last_updated, state: cleaning ? 'room_cleaning' : 'completed' };
       const [state, attributes] = selectors[entity_id]!;
+      if (locks && cleaning && ['switch.jesica_customized_cleaning','select.jesica_cleangenius','select.jesica_cleaning_route',
+        'select.jesica_self_clean_frequency'].includes(entity_id)) return {entity_id,state:'unavailable',attributes,last_updated};
       return { entity_id, last_updated:timestamps.get(entity_id) ?? initial, state, attributes };
     },
     async post(path: string, input: unknown, guard: MutationGuard) {
@@ -276,6 +281,15 @@ test('cleaning profile reads live options, verifies each change and restores onl
   assert.deepEqual(await executor.execute(request, context),result);
   assert.equal(effects.length,6);
   assert(result.data && 'operationId' in result.data);
+  if (locks) {
+    for (const change of [{cleangenius:'Deep cleaning'}, {cleangenius_cleaning:true}, {cleaning_route:'Unknown'}]) {
+      const previous = {...activeOptions};
+      Object.assign(activeOptions, change);
+      await assert.rejects(driver.read(f.authority), {code:'SETTING_UNSUPPORTED'});
+      Object.assign(activeOptions, previous);
+    }
+    return;
+  }
   attrs.active_segments = [];
   const plan = reserved;
   assert(plan?.profile);
@@ -284,10 +298,10 @@ test('cleaning profile reads live options, verifies each change and restores onl
   assert('observation' in result.data && result.data.observation?.profileUpdatedAt);
   const revisions = result.data.observation.profileUpdatedAt;
   selectors['select.jesica_cleaning_route']![0] = 'standard';
-  await assert.rejects(restoreProfile(transport,loadRegistry(f.registry),plan,revisions,guard,f.clock), /precondition/);
+  await assert.rejects(restoreProfile(transport,loadRegistry(f.registry),plan,()=>revisions,guard,f.clock), /precondition/);
   assert.equal(effects.length,6);
   selectors['select.jesica_cleaning_route']![0] = 'quick';
-  await restoreProfile(transport,loadRegistry(f.registry),plan,revisions,guard,f.clock);
+  await restoreProfile(transport,loadRegistry(f.registry),plan,()=>revisions,guard,f.clock);
   assert.deepEqual(attrs,original);
   assert.equal(effects.length,11);
   assert.equal(selectors['number.jesica_self_clean_area']![0],'20');

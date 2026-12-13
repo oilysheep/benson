@@ -1,16 +1,17 @@
-import { changedFields } from './verification.js';
+import { changedFields, CLEAN_START_WINDOW_MS, observation, profileMatches, stepsFor, verifyStep } from './verification.js';
+import { assertFreshMap, type Registry } from './registry.js';
 import Type, { type Static } from 'typebox';
 import { isDeepStrictEqual } from 'node:util';
 import { createHash } from 'node:crypto';
 import { DomainNotificationSchema } from '../../../integrations/openclaw/benson-routing/core/contracts.js';
-import { JessicaCompletionProofSchema, completionIdentityValid, historyStartMatches, JessicaCompletionReadinessSchema, type JessicaCompletionReadiness, completionReadinessCurrent } from './ha-read.js';
+import { JessicaCompletionProofSchema, completionIdentityValid, historyStartMatches, JessicaCompletionReadinessSchema, type JessicaCompletionReadiness, completionReadinessCurrent, stoppedRoomEnd } from './ha-read.js';
 import { assertInvocationCurrent, type InvocationAuthority } from '../../../integrations/openclaw/benson-routing/core/invocation.js';
 import { assertion } from '../../../integrations/openclaw/benson-routing/core/value.js';
 import { object, nullable, decode } from '../../../integrations/openclaw/benson-routing/core/value.js';
 import { ConversationBindingSchema, ConversationCutoffSchema, IngressOriginSchema, ingressInputId } from '../../../integrations/openclaw/benson-routing/core/conversation-context.js';
 import { PlanSchema, Nonempty, SettingsSchema } from './schemas.js';
 import { ActionDataSchema, ObservationSchema, ResultSchema, validateResult, type Result } from './results.js';
-import { TaskSignalSchema, ChargingSignalSchema, NumericSignalSchema, SettingSourcesSchema,
+import { DeviceSnapshotSchema, TaskSignalSchema, ChargingSignalSchema, NumericSignalSchema, SettingSourcesSchema,
   TaskDeviceSchema, HomeGeometrySchema, type AtomicKeyedState } from './ports.js';
 
 const Counter = Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER });
@@ -237,9 +238,64 @@ function releasedDevice(held: Static<typeof DeviceV8Schema>) {
 /** Pure stopped-maintenance projection. The host supplies the independently verified
  * native receipt and enforces custody, exact namespace images, and effect-time authority.
  * This capability is never registered as a runtime tool. */
-export function planStoppedJessicaRelease(rows: ReadonlyArray<{key: string; value: unknown}>, nativeDelivery?: unknown) {
+export function planStoppedJessicaRelease(rows: ReadonlyArray<{key: string; value: unknown}>, nativeDelivery?: unknown,
+  recovery?: { registry: Registry; failure: unknown; start: { operation: string; snapshot: unknown; observedAt: string };
+    priorHead: number; history: unknown; restored: unknown; readiness: unknown; now: number }) {
   const records = new Map(rows.map(row => [row.key, row.value]));
   const held = device(records.get(DEVICE_KEY));
+  if (recovery) {
+    const { registry, start, now } = recovery, active = held.active, plan = active?.plan;
+    const changes = plan?.profile && changedFields(plan.profile);
+    if (held.version !== '5' || held.correlation?.version !== '2' || held.completion || !held.resource.uncertain ||
+        held.resource.inFlight || nativeDelivery !== undefined || !active || active.phase !== 'uncertain' ||
+        active.dispatch !== 'accepted' || !active.dispatchStartedAt || active.operationId !== start.operation ||
+        !plan?.roomTaskSignal || plan.targetKind !== 'rooms' || !plan.underTestId || plan.profile?.preferences.lifetime !== 'temporary' ||
+        !changes?.length || active.stepIndex !== changes.length || plan.mapFingerprint !== registry.mapFingerprint ||
+        plan.mapGeneration !== registry.mapBinding.generation || records.size !== rows.length)
+      throw new Error('Jessica stopped profile custody invalid');
+    const claim = decode(CanaryClaimSchema, records.get('under-test:' + plan.underTestId), 'jessica_canary_claim_invalid');
+    const key = `operation:${active.operationId}` as const, request = `request:${active.requestKey}` as const;
+    const result = validateResult(recovery.failure, null, new Date(now));
+    const data = decode(ActionDataSchema, result.data, 'jessica_failure_invalid');
+    if (records.has(key) || records.has(request) || claim.operationId !== active.operationId || claim.requestKey !== active.requestKey ||
+        result.operation !== 'clean' || result.status !== 'failure' || result.verified || result.error?.code !== 'VERIFICATION_TIMEOUT' ||
+        data.operationId !== active.operationId || data.outcome !== 'unknown' || data.dispatch !== 'unknown' || data.completionEvidence ||
+        !isDeepStrictEqual(data.rooms, plan.rooms.map(room => room.slug)) ||
+        !isDeepStrictEqual(data.profileChanges, changes.map(({key,segment,value}) => ({key,segment,value,status:'verified'}))))
+      throw new Error('Jessica timeout archive mismatch');
+    const launch = decode(DeviceSnapshotSchema, start.snapshot, 'jessica_start_invalid');
+    const verdict = verifyStep(active, stepsFor(active)[active.stepIndex]!, launch, new Date(start.observedAt), registry);
+    const end = stoppedRoomEnd(recovery.history, recovery.priorHead, active.dispatchStartedAt, registry.mapBinding.mapId,
+      plan.rooms.map(room => room.segmentId), now);
+    const current = decode(DeviceSnapshotSchema, recovery.restored, 'jessica_restored_snapshot_invalid');
+    const status = observation(current, new Date(now));
+    const ready = decode(JessicaCompletionReadinessSchema, recovery.readiness, 'jessica_readiness_invalid');
+    assertFreshMap(registry, current.map, new Date(now));
+    if (verdict.kind !== 'verified' || verdict.outcome !== 'started' || !verdict.taskStatus ||
+        !(Date.parse(verdict.taskStatus.sourceUpdatedAt) <= Date.parse(active.dispatchStartedAt) + CLEAN_START_WINDOW_MS &&
+          Date.parse(verdict.taskStatus.sourceUpdatedAt) <= Date.parse(start.observedAt) && Date.parse(start.observedAt) < Date.parse(end) &&
+          Date.parse(end) < Date.parse(status.observedAt)) ||
+        !completionReadinessCurrent(ready, registry.mapBinding.deviceEntity, end, now) ||
+        status.state !== 'docked' || status.activeSegments?.length || current.taskStatus?.state !== 'completed' ||
+        current.error !== null || !profileMatches(plan.profile, current.profile, 0))
+      throw new Error('Jessica stopped restoration or cycle unverified');
+    for (const field of changes) {
+      const i = plan.profile.fields.indexOf(field);
+      const launched = Date.parse(launch.profile!.fields[i]!.updatedAt);
+      const restored = Date.parse(current.profile!.fields[i]!.updatedAt);
+      if (!(launched <= Date.parse(start.observedAt) && Date.parse(end) < restored && restored <= Date.parse(status.observedAt)))
+        throw new Error('Jessica stopped restoration revision invalid');
+    }
+    // Preserve the original failure under both immutable keys before releasing.
+    const index = operationIndex(active.operationId, {version:'3', operationId:active.operationId, correlation:held.correlation, result});
+    const history: History = {version:'1',requestHash:active.requestHash,planHash:active.planHash,result};
+    return [
+      { phase:'archive' as const, key, before:undefined, after:index },
+      { phase:'request' as const, key:request, before:undefined, after:history },
+      { phase:'release' as const, key:DEVICE_KEY, before:held, after:device({...held, active:null, correlation:null,
+        resource:{...held.resource,owner:null,uncertain:false}}) },
+    ];
+  }
   if ((held.version !== '5' && held.version !== '8') || !held.resource.owner || held.active || held.resource.inFlight ||
     held.resource.uncertain || held.correlation?.version !== '2' || held.correlation.plan.profile || !held.correlation.plan.roomTaskSignal)
     throw new Error('Jessica stopped release requires a settled owned operation');
