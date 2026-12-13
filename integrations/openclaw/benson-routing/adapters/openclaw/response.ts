@@ -38,6 +38,7 @@ export interface NativeTurn {
   currentInput(context: ToolContext): NativeCurrentInputEvidence;
   originalUserTurns(context: ToolContext): Promise<NativeOriginalUserTurns>;
   caller(context: ToolContext, callId: string): Caller;
+  recordUnverified?(context: ToolContext, callId: string, toolName: string): void;
   record(context: ToolContext, callId: string, result: unknown, assertCurrent: () => void): void;
   assertCurrent(): void;
 }
@@ -150,6 +151,7 @@ export function registerResponseController(api: ResponseHost, identities: Identi
       let handoff: { ctx: Record<string, unknown>; abortSignal: AbortSignal } | undefined;
       let executionLive = true, started = false, main: Caller | undefined, terminal: boolean | undefined;
       const calls = new Map<string, string>();
+      const unverified = new Set<string>();
       const results = new Map<string, { value: AnyDomainResult; current(): void }>();
       const nativeCurrent = () => {
         signal.throwIfAborted(); handoff?.abortSignal.throwIfAborted();
@@ -216,9 +218,16 @@ export function registerResponseController(api: ResponseHost, identities: Identi
           if (!main || main.sessionId !== context.sessionId || !calls.has(callId)) fail('native_task_call_unbound');
           return Object.freeze({ ...main });
         },
+        // Only a bound invocation can report an explicit failure. A missing
+        // callback alone supplies neither outcome nor delivery authority.
+        recordUnverified(context: ToolContext, callId: string, toolName: string) {
+          turn.caller(context, callId);
+          if (calls.get(callId) !== toolName || terminal !== undefined || results.has(callId) || unverified.has(callId)) fail('native_task_result_unbound');
+          unverified.add(callId);
+        },
         record(context: ToolContext, callId: string, raw: unknown, assertCurrent: () => void) {
           invocation(context); assertCurrent();
-          if (!calls.has(callId) || results.has(callId) || results.size >= MAX_RESPONSE_RESULTS) fail('native_task_result_unbound');
+          if (!calls.has(callId) || unverified.has(callId) || results.has(callId) || results.size >= MAX_RESPONSE_RESULTS) fail('native_task_result_unbound');
           const value = validateDomainResultEnvelope(raw);
           const expected = calls.get(callId) === 'jessica_task' ? 'jessica-vacuum' : 'reminder';
           if (value.domain !== expected) fail('native_task_domain_mismatch');
@@ -255,7 +264,12 @@ export function registerResponseController(api: ResponseHost, identities: Identi
         responseFor(payload) {
           current(); if (!main || terminal === undefined || !plain(payload) || typeof payload.text !== 'string') fail('native_main_terminal_unbound');
           if (calls.size) {
-            if (results.size !== calls.size) fail('native_task_result_missing');
+            if (results.size + unverified.size !== calls.size) fail('native_task_result_missing');
+            if (unverified.size) return createResponseV4Envelope({ messageCandidate: null }, {
+              requestId, source: { type: 'main', agentId: 'main', runId: main.runId },
+              results: [...results.values()].map(item => item.value),
+              lifecycle: { domainExecution: 'uncertain', failure: { code: 'TASK_OUTCOME_UNVERIFIED' } },
+              responsePolicy: { preferredMode: 'safe_failure', allowedModes: ['safe_failure'] } });
             return createResponseV4Envelope({ messageCandidate: null }, { requestId, source: { type: 'main', agentId: 'main', runId: main.runId },
               results: [...results.values()].map(item => item.value), lifecycle: { domainExecution: 'attempted', failure: terminal ? null : 'MAIN_RUN_FAILED' },
               responsePolicy: { preferredMode: 'deterministic', allowedModes: ['deterministic'] } });

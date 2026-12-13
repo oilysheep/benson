@@ -76,6 +76,21 @@ function collectionRun(host: ReturnType<typeof collectionHost>, label: string, c
   return { state, identity, scope, calls, context, event, coverage, evidence, before, record, after, terminal };
 }
 
+test('a discovered factory can claim only the current native call once before the transaction', () => {
+  const run = collectionRun(collectionHost(), 'claim', 1);
+  const claim = () => run.scope.claimToolCall(run.identity.runId, run.identity, 'call-0', 'domain_read');
+  assert.throws(claim, /native_domain_call_unverified/);
+  run.before('call-0');
+  for (const launched of [undefined, 'foreign-run']) {
+    assert.throws(() => run.scope.claimToolCall(launched, run.identity, 'call-0', 'domain_read'), /unverified/);
+  }
+  assert.throws(() => run.scope.claimToolCall(run.identity.runId, { ...run.identity, sessionId: 'other' }, 'call-0', 'domain_read'), /unverified/);
+  assert.throws(() => run.scope.claimToolCall(run.identity.runId, run.identity, 'call-0', 'other'), /unverified/);
+  claim();
+  assert.throws(claim, /native_domain_call_unverified/);
+  run.scope.discard();
+});
+
 test('native collection isolates concurrent Runs and orders domain witnesses by authoritative receipts', () => {
   const h = collectionHost(), a = collectionRun(h, 'a'), b = collectionRun(h, 'b', 5);
   for (const run of [a, b]) for (const call of run.calls) assert.equal(run.before(call.id), undefined);

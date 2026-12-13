@@ -8,10 +8,13 @@ import { PublicSchemas } from '../../../../../agents/reminder-service/lib/schema
 import { loadCanonicalIdentityContract } from '../src/identity.js';
 import { plain } from '../../../benson-routing/core/value.js';
 
-test('Reminder metadata discovery performs no runtime registration or resource access', () => {
+test('Reminder discovery forwards only native hooks without accessing resources', () => {
   const register: unknown = entry.register; assert.equal(typeof register, 'function');
   if (typeof register !== 'function') assert.fail('register unavailable');
-  for (const registrationMode of ['discovery', 'setup-only', 'setup-runtime', 'cli-metadata']) {
+  const hooks: string[] = [];
+  register({ registrationMode: 'discovery', on(name: string) { hooks.push(name); } });
+  assert.deepEqual(hooks, ['before_tool_call', 'after_tool_call', 'agent_end']);
+  for (const registrationMode of ['setup-only', 'setup-runtime', 'cli-metadata']) {
     register({ registrationMode });
   }
 });
@@ -120,6 +123,9 @@ test('registered Reminder separates exact v1 current input from unavailable v2 h
   const task = { kind: 'benson.self-contained-request', version: 1, request };
   const tool = create(context); assert(tool && !Array.isArray(tool));
   await assert.rejects(tool.execute('call', task), /reminder_native_scope_unavailable/);
+  const stale = fixture('full', { current: () => turn }).tools.get('reminder_task')?.(context);
+  assert(stale && !Array.isArray(stale));
+  await assert.rejects(stale.execute('call', task), /reminder_failure_reporting_unavailable/);
   assert.equal(historyReads, 0); assert.equal(records, 0);
   for (const pending of [null, { schemaVersion: 1, domain: 'reminder', binding: { requesterId: peer, conversationId: sessionKey },
     contextId: sessionKey, revision: 1, currentEvidenceId: 'previous' }]) {

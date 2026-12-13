@@ -162,6 +162,9 @@ export async function runReminderNativeTask(request: Parameters<Task['run']>[0],
   resultVersion?: 2 | 3;
   runtime: Pick<OpenClawPluginApi['runtime']['subagent'], 'run' | 'waitForRun'>;
   sessionKey: string; message: string;
+  /** Only a matching native launch receipt can open a discovered factory. */
+  onLaunch?(runId: string): void;
+  lifecycle?: AbortSignal;
   /** Exact existing plugin-owned registration projection; never grant tools
    * merely because their domain schemas exist. Native policy still decides.
    */
@@ -173,7 +176,8 @@ export async function runReminderNativeTask(request: Parameters<Task['run']>[0],
   observe(runId: string): Observation | ReasoningObservation;
 }) {
   if (options.resultVersion !== undefined && options.resultVersion !== 2 && options.resultVersion !== 3) fail('domain_result_version');
-  const signal = work.deps.authority.signal, assertSource = work.deps.authority.assertCurrent.bind(work.deps.authority);
+  const signal = options.lifecycle ? AbortSignal.any([work.deps.authority.signal, options.lifecycle]) : work.deps.authority.signal;
+  const assertSource = work.deps.authority.assertCurrent.bind(work.deps.authority);
   const current = () => { signal.throwIfAborted(); assertion(assertSource(), 'reminder_source_custody_must_be_synchronous'); signal.throwIfAborted(); };
   current();
   const inputId = work.source.context.current.entryId, caller = structuredClone(options.caller), sessionKey = options.sessionKey;
@@ -185,6 +189,7 @@ export async function runReminderNativeTask(request: Parameters<Task['run']>[0],
     toolsAlsoAllow: tools, assertCurrent: current });
   current();
   if (receipt.sessionKey !== sessionKey) throw new Error('reminder_native_receipt_binding');
+  options.onLaunch?.(receipt.runId);
   // A wait timeout is not cancellation or terminal proof. Only the separately
   // captured native terminal observation can authorize settlement below.
   await options.runtime.waitForRun({ runId: receipt.runId, timeoutMs: 45_000 });
