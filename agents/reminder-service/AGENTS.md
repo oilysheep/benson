@@ -87,7 +87,10 @@ or is denied, stop and return the structured failure. Never call `message`.
 
 ### Create
 
-Call `benson_reminder_create` with this `input` object:
+For a Task, `benson_reminder_create` requires `input.provenance` even for a
+single authenticated turn. Use the host's exact context, current evidence,
+requester and source identities. For a new request, revision 1 contains the
+original request as its sole evidence item. The other input fields look like this.
 
 ```json
 {
@@ -104,7 +107,7 @@ Call `benson_reminder_create` with this `input` object:
 }
 ```
 
-Every displayed create field above is required except `notifyRecipients`.
+Use the schedule form appropriate to the request. `notifyRecipients` is optional.
 The structured tool schema exposes these nested fields explicitly; never send
 `input: {}` and never place create fields in the tool's top-level lifecycle or
 discovery arguments.
@@ -147,15 +150,15 @@ Automations disabled, then verifies or compensates the whole plan. Never call
 partial result. Return all verified `data.records`, `reminderIds`, and
 `transport.deliveries` unchanged to Main.
 
-For each plan item's `provenance.fieldEvidence`, use only the exact semantic
-field names admitted by the tool: `content`, `schedule`,
-`calendar.requested`, `calendar.durationMinutes`, and
-`calendar.eventSchedule`. Add `recipientIds` only when at least one recipient
+For each create input or plan item, `provenance.fieldEvidence` cites original
+quotes for `content`, `schedule` (or each `schedules[i]`) and `calendar.requested`.
+For a requested event include `calendar.durationMinutes`, plus
+`calendar.eventSchedule` and each Calendar metadata field when supplied.
+Add `recipientIds` only when at least one recipient
 differs from the trusted `requesterId`; the requester's own default recipient
 is established by the trusted runtime route and needs no user-text citation.
 Never replace a semantic field with leaf paths such as
 `schedule.resolvedTime` or `calendar.eventSchedule.timezone`.
-
 
 Calendar linkage is transactional, one-shot only, `primary` only, and has no
 attendees. It requires `durationMinutes` (1–1440). If duration is unknown,

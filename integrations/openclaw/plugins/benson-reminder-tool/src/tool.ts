@@ -35,7 +35,7 @@ export function createReminderToolFactory(options: {
     if (context.agentId !== 'reminder-service' || typeof context.assertInvocationCurrent !== 'function') return null;
     return { name: options.name, label: options.name,
       description: 'Execute the existing Reminder domain operation with trusted source evidence and transaction verification.',
-      parameters: schemaForTool(options.name, source.identities, source.route), executionMode: 'sequential',
+      parameters: schemaForTool(options.name, source.identities, source.route, !!options.current), executionMode: 'sequential',
       async execute(callId, raw, signal) {
         const authority = { signal: AbortSignal.any([source.authority.signal, ...(signal ? [signal] : [])]),
           assertCurrent() {
