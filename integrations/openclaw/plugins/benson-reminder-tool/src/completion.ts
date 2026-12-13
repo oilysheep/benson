@@ -77,7 +77,7 @@ function reminderEffectIds(name: string, raw: unknown, operation: ServiceOperati
 /** Project every captured domain carrier; this is a proposal until the existing
  * normalizer validates complete native receipt coverage and private witnesses.
  * Failed writes retain uncertainty and never become a no-effect assertion. */
-export function collectReminderRunEffects(tools: readonly NativeDomainCompletionInput['tool'][], taskId: string):
+export function collectReminderRunEffects(tools: readonly Pick<NativeDomainCompletionInput['tool'], 'name' | 'callId' | 'value'>[], taskId: string):
   { effects: Effects; uncertainty: Observation['uncertainty'] } {
   if (!tools.length || tools.length > MAX_NATIVE_TOOL_CALLS || new Set(tools.map(tool => tool.callId)).size !== tools.length) fail('reminder_effect_calls_invalid');
   const effects: Effects = { status: 'none', refs: [], details: [], reconciliation: { required: false, reason: null } };
@@ -108,6 +108,23 @@ function reminderToolOperation(name: string): ServiceOperation {
   return operation;
 }
 
+function reminderFacts(value: ReturnType<typeof normalizeReminderServiceResult>, effects: Effects, uncertainty: Observation['uncertainty']) {
+  return { domain: value.domain, domainSchemaVersion: value.domainSchemaVersion, operation: value.operation,
+    status: value.status, verified: value.verified, verificationScope: value.verified ? ['reminder_transaction'] : [],
+    data: value.data, warnings: value.warnings, error: value.error, pendingContext: value.pendingContext,
+    effects: effects.details, uncertainty: structuredClone(uncertainty) };
+}
+
+/** A current-input Task exposes one whole create transaction. Present its
+ * normalized facts to the child without replacing native receipt details. */
+export function reminderCreateFacts(name: ToolName, raw: unknown, callId: string, taskId: string) {
+  const operation = reminderToolOperation(name);
+  if (operation !== 'create-intent') fail('reminder_native_tool_not_admitted');
+  const value = normalizeReminderServiceResult(operation, raw, { taskId, pendingBinding: null, pendingExpiresAt: null });
+  const { effects, uncertainty } = collectReminderRunEffects([{ name, callId, value: raw }], taskId);
+  return reminderFacts(value, effects, uncertainty);
+}
+
 /** Retain the original service carrier in the native transcript. Normalization
  * occurs at this domain boundary, never by replacing the raw tool response.
  */
@@ -121,10 +138,7 @@ export function normalizeReminderCompletion(input: Observation & { binding: Bind
     (input.tool.name !== `benson_reminder_${value.operation}` &&
       !(input.tool.name === 'benson_reminder_create_plan' && value.operation === 'create'))) throw new Error('reminder_native_completion_unverified');
   const effects = structuredClone(input.effects);
-  const knownFacts = { domain: value.domain, domainSchemaVersion: value.domainSchemaVersion, operation: value.operation,
-    status: value.status, verified: value.verified, verificationScope: value.verified ? ['reminder_transaction'] : [],
-    data: value.data, warnings: value.warnings, error: value.error, pendingContext: value.pendingContext,
-    effects: effects.details, uncertainty: structuredClone(input.uncertainty) };
+  const knownFacts = reminderFacts(value, effects, input.uncertainty);
   const { record, authority } = settleNativeDomainCompletion({ ...input, knownFacts, validateTool(tool, receipt) {
     if (!receipt) fail('reminder_native_receipt_missing');
     const operation = reminderToolOperation(tool.name);
@@ -162,6 +176,9 @@ export async function runReminderNativeTask(request: Parameters<Task['run']>[0],
   resultVersion?: 2 | 3;
   runtime: Pick<OpenClawPluginApi['runtime']['subagent'], 'run' | 'waitForRun'>;
   sessionKey: string; message: string;
+  /** Only a matching native launch receipt can open a discovered factory. */
+  onLaunch?(runId: string): void;
+  lifecycle?: AbortSignal;
   /** Exact existing plugin-owned registration projection; never grant tools
    * merely because their domain schemas exist. Native policy still decides.
    */
@@ -173,7 +190,8 @@ export async function runReminderNativeTask(request: Parameters<Task['run']>[0],
   observe(runId: string): Observation | ReasoningObservation;
 }) {
   if (options.resultVersion !== undefined && options.resultVersion !== 2 && options.resultVersion !== 3) fail('domain_result_version');
-  const signal = work.deps.authority.signal, assertSource = work.deps.authority.assertCurrent.bind(work.deps.authority);
+  const signal = options.lifecycle ? AbortSignal.any([work.deps.authority.signal, options.lifecycle]) : work.deps.authority.signal;
+  const assertSource = work.deps.authority.assertCurrent.bind(work.deps.authority);
   const current = () => { signal.throwIfAborted(); assertion(assertSource(), 'reminder_source_custody_must_be_synchronous'); signal.throwIfAborted(); };
   current();
   const inputId = work.source.context.current.entryId, caller = structuredClone(options.caller), sessionKey = options.sessionKey;
@@ -185,6 +203,7 @@ export async function runReminderNativeTask(request: Parameters<Task['run']>[0],
     toolsAlsoAllow: tools, assertCurrent: current });
   current();
   if (receipt.sessionKey !== sessionKey) throw new Error('reminder_native_receipt_binding');
+  options.onLaunch?.(receipt.runId);
   // A wait timeout is not cancellation or terminal proof. Only the separately
   // captured native terminal observation can authorize settlement below.
   await options.runtime.waitForRun({ runId: receipt.runId, timeoutMs: 45_000 });

@@ -23,6 +23,24 @@ function executorFixture({ ack = true, effect = true, mismatch = false, afterMar
   const executor = createJessicaExecutor(deps), context = { identity: f.identity, requestEpoch: 'native-fixture-epoch', authority: f.authority };
   return { ...f, trace, driver, executor, context, restart: () => createJessicaExecutor(deps) };
 }
+test('a revoked completion grant at the final device fence prevents POST and retains the marked owner', async () => {
+  const f = executorFixture();
+  let current = true, posts = 0;
+  const executor = createJessicaExecutor({ registryConfig: f.registry, policyConfig: f.policy, store: f.store,
+    clock: f.clock, pollCounts: { clean: 1 }, assertStartCurrent() { if (!current) throw new Error('revoked'); },
+    driver: { read: f.driver.read, async dispatch(_step, guard) {
+      await guard.assertMutationCurrent();
+      current = false;
+      guard.assertCurrent();
+      posts++;
+      return { accepted: true };
+    } } });
+  const result = await executor.execute(f.request, f.context);
+  assert.equal(current, false); assert.equal(posts, 0);
+  assert.equal(result.error?.sideEffects, 'possible');
+  assert.ok((await executor.state.resource()).owner);
+});
+
 test('fresh correlated room start preserves identity hashes, result facts and one effect across duplicate/restart', async () => {
   const f = executorFixture(), result = await f.executor.execute(f.request, f.context);
   assert.equal(result.status, 'success'); assert.equal(result.verified, true); assert.equal(f.trace.length, 1);

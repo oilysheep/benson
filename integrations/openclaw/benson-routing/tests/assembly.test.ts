@@ -45,6 +45,7 @@ test('emitted routing identity resource is byte-identical and loadable', () => {
 });
 
 test('release package roots select only emitted entries and exact canonical manifests', () => {
+  const workspace = JSON.parse(readFileSync('package.json', 'utf8'));
   for (const plugin of ['benson-routing', 'plugins/benson-jessica-tool', 'plugins/benson-reminder-tool']) {
     const directory = `integrations/openclaw/${plugin}`;
     const packagePath = resolve('output/typescript', directory, 'package.json');
@@ -52,6 +53,7 @@ test('release package roots select only emitted entries and exact canonical mani
     assert(plain(pkg) && plain(pkg.openclaw) && plain(pkg.peerDependencies));
     assert.deepEqual(pkg.openclaw.extensions, ['./src/index.js']);
     assert.equal(pkg.peerDependencies.openclaw, '2026.10.10');
+    assert.deepEqual(pkg.dependencies, { typebox: workspace.dependencies.typebox });
     assert(existsSync(resolve('output/typescript', directory, 'src/index.js')));
     assert.deepEqual(readFileSync(resolve('output/typescript', directory, 'openclaw.plugin.json')),
       readFileSync(resolve(directory, 'openclaw.plugin.json')));
@@ -349,6 +351,30 @@ for (const failure of ['abort', 'dispose', 'replace', 'source-change', 'native-c
     h.dispose();
   });
 }
+
+test('explicit unverified task failure authorizes only the uncertain Response, once', async () => {
+  const h = host(), turn = h.turn(), tool = context();
+  const result = await turn.controller.resolve(async () => {
+    h.hook('before_tool_call', { toolName: 'reminder_task', toolCallId: 'failed', runId: runContext.runId },
+      { ...runContext, toolCallId: 'failed' });
+    const native = currentNativeTurn(h.api, tool);
+    const report = native.recordUnverified;
+    assert(report);
+    assert.throws(() => report(tool, 'foreign', 'reminder_task'), /call_unbound/);
+    assert.throws(() => report(tool, 'failed', 'jessica_task'), /result_unbound/);
+    report(tool, 'failed', 'reminder_task');
+    assert.throws(() => report(tool, 'failed', 'reminder_task'), /result_unbound/);
+    assert.throws(() => native.record(tool, 'failed', {}, () => {}), /result_unbound/);
+    h.hook('agent_end', { success: true }, runContext);
+    return { text: 'A fabricated success' };
+  }, Object.freeze({ ctx: turn.ctx, abortSignal: new AbortController().signal }));
+  assert(plain(result) && typeof result.text === 'string');
+  assert.match(result.text, /ייתכן שהפעולה בוצעה/);
+  assert.doesNotMatch(result.text, /fabricated/);
+  assert.deepEqual(turn.controller.beforeNativeDeliver(result, { kind: 'final' }), result);
+  assert.equal(turn.controller.beforeNativeDeliver(result, { kind: 'final' }), null);
+  h.dispose();
+});
 
 test('missing task settlement cannot become an ordinary reply', async () => {
   const h = host(), turn = h.turn(), abort = new AbortController();

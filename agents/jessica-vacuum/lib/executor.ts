@@ -10,7 +10,7 @@ import { parseExecuteRequest, EXECUTE_OPERATIONS, type ExecuteRequest } from './
 import { createOperationState, OperationOriginSchema, operationInputId, type OperationOrigin, type Active, type StateRecords, type OperationState } from './operation-state.js';
 import type { AtomicKeyedState, JessicaDevice, InvocationAuthority, DeviceStep } from './ports.js';
 import { CLEAN_START_WINDOW_MS, observation, preconditions, requireHomeBefore, stepsFor, baselineMatches, verifyStep, type Verdict } from './verification.js';
-import { plain, decode } from '../../../integrations/openclaw/benson-routing/core/value.js';
+import { assertion, plain, decode } from '../../../integrations/openclaw/benson-routing/core/value.js';
 
 type Operation = ExecuteRequest['operation'];
 type ErrorInfo = NonNullable<Result['error']>;
@@ -24,6 +24,7 @@ interface Dependencies {
   registryConfig: unknown; policyConfig: unknown; store: AtomicKeyedState<StateRecords>; driver: JessicaDevice;
   clock?: () => Date; wait?: (ms: number) => Promise<void>;
   pollCounts?: Partial<Record<Operation | 'setting', number>>;
+  assertStartCurrent?: (requesterId: string, marked?: Active) => void;
   hooks?: Partial<Record<'afterIntent' | 'afterDispatchMarker' | 'afterPost' | 'afterAcceptedState', (value: Active) => void>>;
 }
 const TIMEOUT: Record<Operation, number> = { clean: CLEAN_START_WINDOW_MS, pause: 30_000, resume: 240_000, stop: 15_000, dock: 240_000 };
@@ -51,9 +52,11 @@ function success(active: Active, outcome: string | null, observed: Observation, 
     warnings: [], error: null, pendingContext: null }, active.plan, now);
 }
 export function createJessicaExecutor({ registryConfig, policyConfig, store, driver, clock = () => new Date(),
-  wait = ms => new Promise(resolve => setTimeout(resolve, ms)), pollCounts = {}, hooks = {} }: Dependencies) {
+  wait = ms => new Promise(resolve => setTimeout(resolve, ms)), pollCounts = {}, hooks = {}, assertStartCurrent }: Dependencies) {
   const core = createDomainCore(registryConfig, policyConfig), registry = loadRegistry(registryConfig), policy = loadPolicy(policyConfig);
   const state = createOperationState(store);
+  const checkStart = (requester: string, marked?: Active) =>
+    assertion(assertStartCurrent?.(requester, marked), 'jessica_start_authority_async');
   const unavailable = (op: Operation | null, active: Active | null = null) => failure(op, 'RESOURCE_STATE_UNAVAILABLE', 'verification',
     'Jessica ownership cannot be verified; retain known effects and reconcile read-only', clock(),
     { active, sideEffects: Object.keys(active?.appliedSettings ?? {}).length ? 'observed' : 'possible', retryMode: 'reconcile' });
@@ -142,16 +145,21 @@ export function createJessicaExecutor({ registryConfig, policyConfig, store, dri
           failure(active.plan.operation, 'CANARY_ALREADY_USED', 'precondition', 'Under-test dispatch has already been claimed', clock(), { active }));
       }
       assertInvocationCurrent(context.authority); context.authority.signal.throwIfAborted();
+      checkStart(active.requesterId);
       const claimed = await state.claimMutation(active, clock());
       if (!claimed.changed || !claimed.active) return pending(state, active);
       active = claimed.active; remember(active); hooks.afterDispatchMarker?.(structuredClone(active));
       // The adapter repeats this after credentials and immediately before POST.
       const snapshot = active;
-      const guard = { ...context.authority, signal: context.authority.signal, assertCurrent: () => assertInvocationCurrent(context.authority),
+      const assertCurrent = () => {
+        assertInvocationCurrent(context.authority);
+        checkStart(snapshot.requesterId, snapshot);
+      };
+      const guard = { ...context.authority, signal: context.authority.signal, assertCurrent,
         assertMutationCurrent: async () => {
           context.authority.signal.throwIfAborted(); assertInvocationCurrent(context.authority);
           if (!await state.mutationCurrent(snapshot)) throw new DomainError('RESOURCE_OWNER_STALE', 'dispatch', 'Jessica mutation authority is stale');
-          context.authority.signal.throwIfAborted(); assertInvocationCurrent(context.authority);
+          assertCurrent();
         } };
       let accepted = false;
       try { await guard.assertMutationCurrent(); accepted = (await driver.dispatch(step, guard)).accepted === true; }
@@ -246,6 +254,7 @@ export function createJessicaExecutor({ registryConfig, policyConfig, store, dri
       const before = preconditions(plan, evidence, clock(), registry), planHash = digest(ordered(plan));
       if (active && active.planHash !== planHash) return failure(op, 'PRECONDITION_CHANGED', 'precondition', 'Prepared operation no longer matches current evidence', clock(), { active });
       if (!active) {
+        checkStart(derived.requesterId);
         const reservation = await state.reserve({ version: '1', requestKey: key, requestHash: hash, planHash,
           requesterId: derived.requesterId, requestEpoch: derived.requestEpoch, operationId: `j4-${digest([key, hash]).slice(0, 32)}`, plan,
           phase: 'prepared', stepIndex: 0, before, suctionAlreadySet: plan.settings?.suction !== undefined && before.settings.suction === plan.settings.suction,

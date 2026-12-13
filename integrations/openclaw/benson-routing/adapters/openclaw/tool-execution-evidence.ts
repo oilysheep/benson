@@ -32,7 +32,7 @@ export function createOpenClawDomainRunCollector(api: { on: OpenClawPluginApi['o
   // profile, complete native receipts own call identity/outcomes and the native
   // seal owns terminality. Mutations still require the existing hook/witness join.
   const sealedRead = readOnly !== undefined && options.terminalSource === 'native-seal';
-  type Call = { runId: string; sessionId: string; name: string; captured: boolean; value?: unknown;
+  type Call = { runId: string; sessionId: string; name: string; claimed?: true; captured: boolean; value?: unknown;
     verify?: (args: unknown, value: unknown) => unknown; after?: NativeToolObservation['after'] };
   type Scope = { sessionKey: string; sourceCurrent(): unknown; invalid: boolean; completed: boolean;
     released: boolean; runId?: string; sessionId?: string; calls: Map<string, Call>;
@@ -65,7 +65,7 @@ export function createOpenClawDomainRunCollector(api: { on: OpenClawPluginApi['o
       call.value = boundedCopy(value); call.verify = verify; call.captured = true;
     } catch (error) { scope.invalid = true; throw error; }
   };
-  api.on('before_tool_call', (event, context) => {
+  const before_tool_call: Parameters<typeof api.on<'before_tool_call'>>[1] = (event, context) => {
     if (sealedRead) return;
     const scope = context.sessionKey ? scopes.get(context.sessionKey) : undefined;
     if (!scope) return;
@@ -82,8 +82,9 @@ export function createOpenClawDomainRunCollector(api: { on: OpenClawPluginApi['o
       // would be logged and ignored by the host.
       return { block: true, blockReason: 'Native domain invocation evidence unavailable.' };
     }
-  });
-  api.on('after_tool_call', (event, context) => {
+  };
+  api.on('before_tool_call', before_tool_call);
+  const after_tool_call: Parameters<typeof api.on<'after_tool_call'>>[1] = (event, context) => {
     if (sealedRead) return;
     const scope = context.sessionKey ? scopes.get(context.sessionKey) : undefined;
     if (!scope) return;
@@ -95,8 +96,9 @@ export function createOpenClawDomainRunCollector(api: { on: OpenClawPluginApi['o
       // Sanitized after payloads never become original result evidence.
       call.after = { runId: context.runId, callId: context.toolCallId, error: event.error, value: undefined };
     } catch { scope.invalid = true; }
-  });
-  api.on('agent_end', (event, context) => {
+  };
+  api.on('after_tool_call', after_tool_call);
+  const agent_end: Parameters<typeof api.on<'agent_end'>>[1] = (event, context) => {
     if (sealedRead) return;
     const scope = context.sessionKey ? scopes.get(context.sessionKey) : undefined;
     if (!scope) return;
@@ -109,7 +111,8 @@ export function createOpenClawDomainRunCollector(api: { on: OpenClawPluginApi['o
       scope.terminal = { runId: context.runId, sessionKey: context.sessionKey,
         sessionId: context.sessionId, success: event.success, messages: event.messages };
     } catch { scope.invalid = true; }
-  });
+  };
+  api.on('agent_end', agent_end);
   api.lifecycle.onDispose(() => { live = false; scopes.clear(); });
   return Object.freeze({
     begin(sessionKey: string, sourceCurrent: () => unknown) {
@@ -118,7 +121,16 @@ export function createOpenClawDomainRunCollector(api: { on: OpenClawPluginApi['o
     const scope: Scope = { sessionKey, sourceCurrent, invalid: false, completed: false, released: false, calls: new Map() };
     current(scope); scopes.set(sessionKey, scope);
     return Object.freeze({
+      hooks: Object.freeze({ before_tool_call, after_tool_call, agent_end }),
       assertExecuting() { executing(scope); },
+      claimToolCall(launchedRun: string | undefined, context: { agentId?: string; sessionKey?: string; sessionId?: string }, callId: string, name: string) {
+        executing(scope);
+        const call = scope.calls.get(callId);
+        if (!call || call.runId !== launchedRun || call.claimed || call.captured || call.after || scope.terminal || call.name !== name ||
+          context.agentId !== agentId || context.sessionKey !== scope.sessionKey || context.sessionId !== call.sessionId)
+          fail('native_domain_call_unverified');
+        call.claimed = true;
+      },
       record(context: { agentId?: string; sessionKey?: string; sessionId?: string }, callId: string, name: string,
         value: unknown, verify: (args: unknown, value: unknown) => unknown) {
         record(scope, context, callId, name, value, verify);

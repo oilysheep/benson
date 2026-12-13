@@ -670,7 +670,6 @@ function registerReminderProductObservations(api: OpenClawPluginApi) {
   const results: ReturnType<typeof validateDomainResultEnvelope>[] = [];
   const children: { sessionKey: string; success: boolean }[] = [];
   const settlements = new Map<string, { promise: Promise<void>; resolve(): void }>();
-  const rejected: string[] = [], rejections = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
   const requestEvents = () => {
     const events = transportGlobal.__bensonIsolatedRequestEvents;
     assert(Array.isArray(events)); return events;
@@ -689,11 +688,7 @@ function registerReminderProductObservations(api: OpenClawPluginApi) {
     if (!settlements.has(ctx.runId)) settlements.set(ctx.runId, Promise.withResolvers<void>());
   });
   api.on('after_tool_call', event => {
-    if (event.toolName === 'reminder_task' && event.error !== undefined) {
-      if (String(event.error).includes('native_original_history_resource_bounds_unavailable')) {
-        rejected.push(String(event.error)); rejections[rejected.length - 1]?.resolve();
-      } else failed.reject(new Error('Product Task returned an unexpected native error'));
-    }
+    if (event.toolName === 'reminder_task' && event.error !== undefined) failed.reject(new Error('Unexpected Reminder error'));
     if (event.toolName.startsWith('jessica_') && event.error !== undefined) failed.reject(new Error('Unexpected Jessica error'));
     // Native hooks expose sanitized payloads. The fixture observes complete
     // model-bound carriers separately after Main settles; hooks grant no authority.
@@ -702,7 +697,7 @@ function registerReminderProductObservations(api: OpenClawPluginApi) {
     if (ctx.agentId === 'main' && ctx.runId) settlements.get(ctx.runId)?.resolve();
     if (ctx.agentId === 'reminder-service' || ctx.agentId === 'jessica-vacuum') { assert(ctx.sessionKey); children.push({ sessionKey: ctx.sessionKey, success: event.success }); }
   });
-  return { calls, results, children, rejected, settlements, requestEvents, rejections: rejections.map(item => item.promise), failed: failed.promise };
+  return { calls, results, children, settlements, requestEvents, failed: failed.promise };
 }
 async function reminderProductProof(api: OpenClawPluginApi, observed: ReturnType<typeof registerReminderProductObservations>) {
   isolated();
@@ -754,7 +749,7 @@ async function reminderProductProof(api: OpenClawPluginApi, observed: ReturnType
       accepted = Promise.withResolvers<void>(); assert(emitSocket);
       emitSocket('messages.upsert', { type: 'notify', messages: [{ key: { remoteJid: '15550000001@s.whatsapp.net', id: restored ? 'product-restored' : `product-reminder-${index}`, fromMe: false },
         message: { conversation: text }, messageTimestamp: Math.floor(Date.now()/1000), pushName: 'Fixture sender' }] });
-      await Promise.race([deadline, observed.failed, index === 1 || index === 2 ? observed.rejections[index - 1] : accepted.promise, monitor.then(() => { throw new Error('Monitor stopped before delivery'); })]);
+      await Promise.race([deadline, observed.failed, accepted.promise, monitor.then(() => { throw new Error('Monitor stopped before delivery'); })]);
       const mainCalls = calls.filter(call => call.name === 'reminder_task' || call.name === 'jessica_task');
       const expectedId = restored ? 'product-restored' : `product-reminder-${index}`;
       assert.deepEqual(observed.requestEvents().slice(index * 2, index * 2 + 2), [
@@ -784,9 +779,13 @@ async function reminderProductProof(api: OpenClawPluginApi, observed: ReturnType
         }
         cases.push({ name: index === 3 ? 'product-jessica-status' : 'product-list', result: value, send: sends.at(-1), childRuns: 0 });
       } else {
-        assert.equal(observed.rejected.length, index);
-        cases.push({ name: index === 1 ? 'history-v1-disabled' : 'history-v2-disabled', childRuns: 0, transactionCount,
-          error: 'native_original_history_resource_bounds_unavailable' });
+        // Stock SDK has no pinned execution receipts. v1 reaches that fence,
+        // while v2 must reject at history. Both require a controlled reply.
+        assert.equal(sends.length, index + 1);
+        const reply = sends.at(-1)!.text;
+        assert.match(reply, index === 1 ? /לא הצלחתי להתחיל את פעולת התזכורת/ : /לא הצלחתי לאמת את פרטי השיחה הקודמת/);
+        assert(!reply.includes('native_') && !reply.includes('Fixture finished'));
+        cases.push({ name: index === 1 ? 'current-v1-no-receipts' : 'history-v2-disabled', childRuns: 0, transactionCount, reply });
       }
     }
     if (restored) {
@@ -820,14 +819,14 @@ async function reminderProductProof(api: OpenClawPluginApi, observed: ReturnType
     assert.equal(retiredResolverCalls, 0, 'Restoration must not revive retired authority');
     const connection = channel.runtimeContexts.get({ ...responseKey, capability: 'connection-controller' }) as { getActiveListener(): { close(): Promise<void> } };
     assert(connection); await Promise.race([deadline, connection.getActiveListener().close()]);
-    assert.equal(sends.length, 2); assert.deepEqual(errors, []);
+    assert.equal(sends.length, 4); assert.deepEqual(errors, []);
     writeReport({ probe: 'PASS', G3: 'BLOCKED', whatsappPlugin: '2026.10.10', reminderProduct: true, cases, calls, children,
       coreSdkPatched: false, resourceUsage: process.resourceUsage(),
       requestEvents: observed.requestEvents(),
       productEntries: ['benson-routing', 'benson-reminder-tool', 'benson-jessica-tool'], haReads: transportGlobal.__bensonIsolatedHaReads,
       transactionCount: transactions.length, recovery: { retiredAuthorityRejected: true, retiredResolverCalls,
         hotReloadBindingAvailable: channel.runtimeContexts.get(responseKey) !== undefined, sameArtifact: true },
-      limits: 'Actual product entries/native lifecycle; synthetic provider, socket, HA transport ports and transaction backend. Deterministic list/status, disabled v1/v2 history and same-artifact routing restoration only; zero child Runs or mutations. No native pending, cross-version state recovery, exhaustive concurrency or production acceptance.' });
+      limits: 'Actual product entries/native lifecycle; synthetic provider, socket, HA transport ports and transaction backend. Deterministic list/status, controlled v1 receipt and v2 history refusals and same-artifact routing restoration only; zero child Runs or mutations. No native pending, cross-version state recovery, exhaustive concurrency or production acceptance.' });
   } finally {
     clearTimeout(timer!); abort.abort(); try { await monitor; } finally { delete transportGlobal[transportSlot]; }
     assert.equal(ws.isClosed, true); assert.equal(ev.listenerCount('messages.upsert'), 0);

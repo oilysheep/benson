@@ -201,17 +201,17 @@ async function setup(t: TestContext, { allowRelease = true, configure, startServ
     reportFailure(error: unknown) { serviceFailures.push(error instanceof Error ? error.message : String(error)); nextResult?.reject(error); }, clearFailure() {} } };
   t.after(() => { service?.stop?.(ctx); lifetime.abort(); });
   if (startService) await service!.start(ctx);
-  async function start(id: string) {
-    const message = { Provider: 'whatsapp', Surface: 'whatsapp', AccountId: accountId, SenderId: target,
-      From: target, To: 'offline-bot', MessageSid: id, SessionKey: sessionKey, RawBody: request };
+  async function start(id: string, peer = target) {
+    const message = { Provider: 'whatsapp', Surface: 'whatsapp', AccountId: accountId, SenderId: peer,
+      From: peer, To: 'offline-bot', MessageSid: id, SessionKey: sessionKey, RawBody: request };
     const ids = { agentId: 'main', sessionKey, sessionId: 'offline-session', runId: 'run-' + id, toolCallId: 'call-' + id };
     const turn = binding!.createTurn({ ctx: message, replyOptions: {} });
     const prepared = await turn.resolve(async () => {
       for (const hook of hooks.get('before_tool_call')) hook({ ...ids, toolName: 'jessica_task' }, ids);
-      const tool = tools.get('jessica_task').create({ ...ids, requesterSenderId: target,
-        deliveryContext: { channel: 'whatsapp', accountId, to: target }, assertInvocationCurrent() {} });
+      const tool = tools.get('jessica_task').create({ ...ids, requesterSenderId: peer,
+        deliveryContext: { channel: 'whatsapp', accountId, to: peer }, assertInvocationCurrent() {} });
       const raw = await tool.execute(ids.toolCallId, { kind: 'benson.self-contained-request', version: 1, request }, lifetime.signal);
-      assert.equal(raw.details.facts.verified, true, JSON.stringify({ operation: id, facts: raw.details.facts, failures: raw.details.failures, uncertainty: raw.details.uncertainty }));
+      if (!raw.details.facts.verified) throw new Error('unverified start: ' + raw.details.failures.domain?.code);
       for (const hook of hooks.get('agent_end')) hook({ success: true }, ids);
       return { text: 'untrusted model candidate' };
     }, Object.freeze({ ctx: message, abortSignal: lifetime.signal }));
@@ -261,6 +261,7 @@ async function setup(t: TestContext, { allowRelease = true, configure, startServ
     return nextResult.promise;
   }
   return { start, terminal, event, sessions, taskFrame, serviceFrame, get messages() { return messages(); }, lookup, controls, publish, calls, serviceFailures,
+    withdrawInPlace() { delete pluginConfig.completionAuthority!.reconcile; },
     service, startMonitoring() { return Promise.resolve(service!.start(ctx)); },
     async restart() { service!.stop?.(ctx); service = undefined; plugin.register!(api as unknown as OpenClawPluginApi); await service!.start(ctx); },
     loseAck() { writeFileSync(join(dir, 'lose-ack'), ''); },
@@ -319,6 +320,20 @@ test('a service frame during grant replacement retires its source before later f
   assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner, owner);
   assert.deepEqual(f.messages.map(m => m.text), [startText]);
 });
+
+for (const fault of ['absent', 'notify-only', 'unsubscribed', 'different-requester', 'withdrawn', 'near-expiry']) {
+  test('room admission refuses ' + fault + ' completion authority before reservation', async t => {
+    const f = await setup(t, { startService: !['absent', 'unsubscribed'].includes(fault), allowRelease: fault !== 'notify-only',
+      configure(cfg) {
+        if (fault === 'absent') delete cfg.completionAuthority;
+        if (fault === 'near-expiry') cfg.completionAuthority!.reconcile!.expiresAt = Date.now() + 60_000;
+      } });
+    if (fault === 'withdrawn') f.withdrawInPlace();
+    await assert.rejects(f.start('denied', fault === 'different-requester' ? '+12025550201' : target), /jessica_completion_|unverified start: EXECUTION_UNAVAILABLE/);
+    assert.equal(f.sessions.length, 0); assert.equal(f.messages.length, 0);
+    await assert.rejects(f.lookup('device:jessica-vacuum'), /missing native state row/);
+  });
+}
 
 test('two consecutive private room requests, verified start, authorized completion, archive and guarded release', { timeout: 20_000 }, async t => {
   const f = await setup(t), archives = [];
@@ -396,14 +411,19 @@ for (const fault of ['lost-ack', 'revoked-notify', 'mutable-outbound', 'stale-re
   });
 }
 
-for (const allowRelease of [false, true]) {
-  test(allowRelease ? 'independent release permission revoked during readiness read' : 'notify-only grant cannot release an archived delivery', async t => {
-    const f = await setup(t, { allowRelease }), { correlation: { owner } } = await f.start('authority');
+for (const restart of [false, true]) {
+  test(restart ? 'notify-only restart cannot release an archived delivery' : 'independent release permission revoked during readiness read', async t => {
+    const f = await setup(t), { correlation: { owner } } = await f.start('authority');
     f.terminal();
-    if (allowRelease) { f.controls.ready = 'revoke-during-read'; await assert.rejects(f.event(), /reconciliation_required/); }
-    else {
-      const outcome = await f.event();
-      assert.equal(outcome.facts.verified, true); assert.equal(factData(outcome).release, 'awaiting_authority');
+    if (restart) {
+      f.controls.ready = false;
+      assert.equal(factData(await f.event()).release, 'awaiting_readiness');
+      f.publish(entry => { delete entry.config.completionAuthority!.reconcile; });
+      await f.restart(); f.controls.ready = true;
+      assert.equal(factData(await f.event()).release, 'awaiting_authority');
+    } else {
+      f.controls.ready = 'revoke-during-read';
+      await assert.rejects(f.event(), /reconciliation_required/);
     }
     assert.equal((await f.lookup(`operation:${owner.operationId}`)).version, '6');
     assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner, owner); assert.equal(f.messages.length, 2);
@@ -419,8 +439,9 @@ test('a replacement notification revision cannot complete an existing operation'
 });
 
 test('an expired reconciliation grant preserves the delivered archive and ownership', async t => {
-  const f = await setup(t, { configure: cfg => { cfg.completionAuthority!.reconcile!.expiresAt = Date.now() + 60_000; } });
+  const f = await setup(t, { configure: cfg => { cfg.completionAuthority!.reconcile!.expiresAt = Date.now() + 300_000; } });
   const { correlation: { owner } } = await f.start('expired-release');
+  t.mock.timers.tick(121_000);
   f.terminal(); await assert.rejects(f.event(), /reconciliation_required/);
   assert.equal((await f.lookup(`operation:${owner.operationId}`)).version, '6');
   assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner, owner);

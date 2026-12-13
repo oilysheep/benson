@@ -150,19 +150,25 @@ test('unverified/backend failure becomes safe DomainResult without raw diagnosti
   assert(!JSON.stringify(result).includes('private backend diagnostic'));
 });
 for (const fault of ['none', 'foreign-source', 'changed-source', 'forged-intent', 'missing-provenance', 'foreign-input', 'cancel-before-transaction', 'foreign-completion', 'foreign-caller-key', 'foreign-caller-id', 'missing-caller-session', 'changed-caller-session', 'duplicate-completion', 'history-complete', 'history-unavailable', 'history-wrong-current', 'history-retired', 'history-retired-after-read',
+  'current-calendar', 'current-partial', 'current-foreign-action', 'current-duplicate', 'current-history', 'current-late-failure',
   'pending', 'pending-possible-effects', 'pending-v1-expired', 'pending-v1-expired-current-only', 'pending-null-expired', 'pending-v1', 'pending-null', 'pending-stale', 'pending-missing-history', 'pending-revision', 'pending-rewritten-evidence'] as const) {
   test(`source-bound Reminder create entry: ${fault}`, async () => {
     const f = fixture(); let changed = false, transactions = 0;
     f.context.sessionKey = 'main-session'; f.context.sessionId = 'main-session-id';
     if (fault === 'missing-caller-session') { delete f.context.sessionKey; delete f.context.sessionId; }
     const pendingCase = fault.startsWith('pending');
-    const historical = (fault.startsWith('history-') || pendingCase) && fault !== 'pending-v1-expired-current-only';
+    const historical = (fault.startsWith('history-') || pendingCase || fault === 'current-history') && fault !== 'pending-v1-expired-current-only';
     const previous = 'Remind me to drink water';
-    const text = historical ? 'On October 28 at 10:00, without a calendar event.'
+    const calendar = fault === 'current-calendar';
+    const text = calendar ? 'Remind me to drink water daily at 10:00 and add a ten-minute Calendar event on October 28 at 10:00.'
+      : historical ? 'On October 28 at 10:00, without a calendar event.'
       : 'Remind me to drink water on October 28 at 10:00, without a calendar event.';
     let historyLive = true, historyReads = 0;
+    const eventSchedule = { type: 'one-shot', resolvedTime: '2026-10-28T10:00:00+02:00', timezone: 'Asia/Jerusalem' };
+    const calendarInput = calendar ? { requested: true, calendarId: 'primary', durationMinutes: 10, eventSchedule } : { requested: false };
     const record = { reminderId: 'created-fixture', status: 'active', content: 'drink water',
-      schedule: { type: 'one-shot', resolvedTime: '2026-10-28T10:00:00+02:00', timezone: 'Asia/Jerusalem' }, calendar: { requested: false } };
+      schedule: calendar ? { type: 'recurring', cron: '0 10 * * *', timezone: 'Asia/Jerusalem' } : eventSchedule,
+      calendar: calendar ? { ...calendarInput, eventId: 'fixture-event' } : calendarInput };
     const details = [{ kind: 'reminder-create', reminderId: record.reminderId, verified: true }];
     const oldBundle = { schemaVersion: 1, contextId: 'original-conversation', revision: 1,
       createdAt: fault.includes('-expired') ? '2026-10-26T07:00:00Z' : '2026-10-26T08:00:00Z', expiresAt: fault.includes('-expired') ? '2026-10-26T07:59:00Z' : '2026-10-26T09:00:00Z',
@@ -185,9 +191,18 @@ for (const fault of ['none', 'foreign-source', 'changed-source', 'forged-intent'
       recipients: [{ id: 'reader', type: 'person', channel: 'whatsapp', to: 'fixture-private' }] }),
       clock: () => new Date('2026-10-26T08:00:00Z'),
       transaction: { async execute(_request, authority) { authority.assertCurrent(); transactions++;
+        if (calendar) {
+          assert(_request.operation === 'create-intent' && !('items' in _request.input));
+          assert.equal(_request.input.provenance?.currentEvidenceId, 'original-input');
+          assert.equal(_request.input.schedule?.cron, '0 10 * * *');
+          assert.equal(_request.input.calendar.eventSchedule?.resolvedTime, eventSchedule.resolvedTime);
+        }
         return { status: 'success', operation: 'create', transaction: { status: 'success', verified: true }, data: { record }, transport: { deliveries: [] }, warnings: [] }; } },
       jsonResult: value => ({ content: [{ type: 'text', text: JSON.stringify(value) }], details: value }),
       task: {
+        ...fault.startsWith('current-') ? { async history() {
+          return { status: 'not_acquired' as const, assertRetainedCurrent() { assert(historyLive); } };
+        } } : {},
         ...pendingCase && fault !== 'pending-missing-history' ? { async history() {
           return { results: [{ input: { entryId: 'persisted-previous-input' }, requestId: 'previous-input', entryId: 'prior-result', result: prior }],
             assertCurrent() { assert(historyLive); }, assertRetainedCurrent() { assert(historyLive); } };
@@ -206,22 +221,29 @@ for (const fault of ['none', 'foreign-source', 'changed-source', 'forged-intent'
           assertCurrent() { assert(f.state.live); }, assertAuthorized() { assert(f.state.live); } }),
         async run(_request, { callId, source, deps }) {
           if (retained) return retained;
+          if (fault === 'current-foreign-action') await deps.transaction.execute({
+            operation: 'delete-reminder', requesterId: 'reader', reminderId: 'unrelated',
+          }, deps.authority);
           await Promise.resolve(); if (fault === 'changed-source') changed = true;
           if (fault === 'changed-caller-session') f.context.sessionId = 'replacement-session';
           if (fault === 'cancel-before-transaction') f.abort.abort();
           const input = { sourceConversation: { type: 'private', id: 'fixture-private' }, requesterId: 'reader', recipientIds: ['reader'],
-            content: record.content, schedule: record.schedule, calendar: record.calendar,
+            content: record.content, schedule: record.schedule, calendar: calendarInput,
             ...fault === 'missing-provenance' ? {} : { provenance: { schemaVersion: 1, contextId: 'original-conversation', revision: 1,
               createdAt: '2026-10-26T08:00:00Z', expiresAt: '2026-10-26T09:00:00Z', sourceConversation: { type: 'private', id: 'fixture-private' }, requesterId: 'reader',
               ...historical ? { revision: fault === 'pending-revision' ? 3 : 2 } : {},
-              currentEvidenceId: fault === 'foreign-input' ? 'foreign' : 'original-input', evidence: [...historical ? [{ id: 'previous-input', text: fault === 'pending-rewritten-evidence' ? previous + ' altered' : previous }] : [], { id: 'original-input', text }],
+              currentEvidenceId: fault === 'foreign-input' ? 'foreign' : 'original-input', evidence: [...historical ? [{ id: 'previous-input', text: fault === 'pending-rewritten-evidence' ? previous + ' altered' : previous }] : [], { id: 'original-input', text: fault === 'current-partial' ? text.slice(1) : text }],
               fieldEvidence: [{ field: 'content', evidenceId: historical ? 'previous-input' : 'original-input', quote: 'drink water' },
-                { field: 'schedule', evidenceId: 'original-input', quote: 'October 28 at 10:00' },
-                { field: 'calendar.requested', evidenceId: 'original-input', quote: 'without a calendar event' }] } } };
+                { field: 'schedule', evidenceId: 'original-input', quote: calendar ? 'daily at 10:00' : 'October 28 at 10:00' },
+                { field: 'calendar.requested', evidenceId: 'original-input', quote: calendar ? 'Calendar event' : 'without a calendar event' },
+                ...calendar ? [{ field: 'calendar.durationMinutes', evidenceId: 'original-input', quote: 'ten-minute' },
+                  { field: 'calendar.eventSchedule', evidenceId: 'original-input', quote: 'October 28 at 10:00' }] : []] } } };
           if (fault === 'history-retired-after-read') {
             await deps.evidence.readOriginalUserTurns(); historyLive = false;
           }
           const value = await executeReminderCreateTask(callId, { input }, source, deps);
+          if (fault === 'current-late-failure') return 'launch_unavailable';
+          if (fault === 'current-duplicate') await assert.rejects(executeReminderCreateTask(callId, { input }, source, deps), /already_started/);
           const binding = { inputId: fault === 'foreign-completion' ? 'foreign' : 'original-input', admissionId: 'original-input', conversationId: 'original-conversation',
             runId: 'actual-child', agentId: 'reminder-service', sessionKey: 'child-session', sessionId: 'child-session-id', domain: 'reminder', taskId: callId,
             caller: { runId: 'actual-main', agentId: 'main', sessionKey: fault === 'foreign-caller-key' ? 'foreign-main' : 'main-session', sessionId: fault === 'foreign-caller-id' ? 'foreign-id' : 'main-session-id' }, completionTarget: 'CALLER', authorizationId: 'original-input',
@@ -241,11 +263,16 @@ for (const fault of ['none', 'foreign-source', 'changed-source', 'forged-intent'
       ...pendingCase && !fault.startsWith('pending-v1') ? { pending: fault.startsWith('pending-null') ? null : {
         ...reference, revision: fault === 'pending-stale' ? 2 : 1 } } : {} };
     const output = tool.execute('original-call', request, f.abort.signal);
-    if (fault !== 'none' && fault !== 'duplicate-completion' && fault !== 'pending' && fault !== 'pending-v1-expired-current-only') { await assert.rejects(output); assert.equal(transactions, ['foreign-completion', 'foreign-caller-key', 'foreign-caller-id'].includes(fault) ? 1 : 0); return; }
+    if (fault === 'current-late-failure') {
+      await assert.rejects(output, /transaction_requires_completion/);
+      assert.equal(transactions, 1); return;
+    }
+    if (!['none', 'duplicate-completion', 'pending', 'pending-v1-expired-current-only', 'current-calendar', 'current-duplicate'].includes(fault)) { await assert.rejects(output); assert.equal(transactions, ['foreign-completion', 'foreign-caller-key', 'foreign-caller-id'].includes(fault) ? 1 : 0); return; }
     const value = validateDomainResult((await output).details); assert.equal(value.executionMode, 'agentic'); assert.equal(value.effects.status, 'known'); assert.equal(transactions, 1);
     if (fault === 'pending') assert.deepEqual(JSON.parse(JSON.stringify(readDomainFactsData(value.facts.data).consumedPending)), reference);
     const rendered = renderReminderDomainResult(value, { language: 'he', timezone: 'Asia/Jerusalem', now: '2026-10-26T08:00:00Z' });
     assert.equal(rendered.kind, 'rendered');
+    if (calendar && rendered.kind === 'rendered') assert.match(rendered.text, /Calendar/);
     assert.equal(historyReads, fault === 'pending' ? 1 : 0);
     if (fault === 'duplicate-completion') { await assert.rejects(tool.execute('original-call', request, f.abort.signal), /already_started/); assert.equal(transactions, 1); }
   });
@@ -259,7 +286,7 @@ for (const fault of ['none', 'historical-evidence', 'foreign-binding', 'expired'
       currentTurn: () => ({ entryId: 'original', role: 'user', text: request, sender: { source: 'canonical_peer_binding', id: 'fixture-private', channel: 'whatsapp', accountId: 'fixture-account' }, inputProvenance: { kind: 'external_user' } }),
       assertCurrent() {}, assertAuthorized() {},
     }).projectCurrentRequest(); assert.equal(source.status, 'available');
-    const binding = bindReminderTaskPending({ kind: 'benson.self-contained-request', version: 1, request }, { results: [], assertCurrent() {} }, source,
+    const binding = bindReminderTaskPending({ kind: 'benson.self-contained-request', version: 1, request }, source.context.history, source,
       { route: { requesterId: 'reader', senderId: 'fixture-private', sourceId: 'fixture-private', sourceType: 'private' }, clock: () => new Date('2026-11-02T08:00:00Z') }, () => {});
     const expiresAt = fault === 'expired' ? '2026-11-02T07:59:00Z' : '2026-11-02T09:00:00Z';
     const value = validateDomainResult({ schemaVersion: 2, kind: 'benson.domain-result', executionMode: 'agentic', domain: 'reminder', domainSchemaVersion: 'legacy-unversioned', operation: 'create',

@@ -14,6 +14,7 @@ import { resolveTrustedIdentity } from '../../../../../agents/jessica-vacuum/lib
 import { parseReadRequest } from '../../../../../agents/jessica-vacuum/lib/schemas.js';
 import { validateResult } from '../../../../../agents/jessica-vacuum/lib/results.js';
 import { createJessicaExecutor } from '../../../../../agents/jessica-vacuum/lib/executor.js';
+import { CLEAN_START_WINDOW_MS } from '../../../../../agents/jessica-vacuum/lib/verification.js';
 import { createJessicaCompositeSource } from '../../../../../agents/jessica-vacuum/lib/ha-read.js';
 import { createHaDevice } from '../../../../../agents/jessica-vacuum/lib/adapters/ha-device.js';
 import { loadRegistry } from '../../../../../agents/jessica-vacuum/lib/registry.js';
@@ -57,7 +58,7 @@ export function createJessicaToolEntry({ deviceFor = segment => createHaDevice(c
     const identitiesPath = api.resolvePath('../../../../agents/reminder-service/config/recipients.json');
     const policyPath = api.resolvePath('../../../../agents/jessica-vacuum/config/policy.v2.json');
     const registryPath = api.resolvePath('../../../../agents/jessica-vacuum/config/registry.v1.json');
-    let observations: ReturnType<typeof createJessicaCompositeSource> | undefined;
+    let startAuthority: Required<Pick<Parameters<typeof createJessicaExecutor>[0], 'assertStartCurrent' | 'hooks'>> | undefined;
     const configured = api.registrationMode === 'full' ? completionAuthority(api.pluginConfig) : undefined;
     if (configured) {
       const signal = api.lifecycle.signal;
@@ -66,21 +67,14 @@ export function createJessicaToolEntry({ deviceFor = segment => createHaDevice(c
       const policyText = readFileSync(policyPath, 'utf8');
       const policyConfig = loadPolicy(JSON.parse(policyText));
       authorizeSubject(policyConfig, bound.subject, 'notify');
-      // The native snapshot is immutable. Parse once per publication, then compare
-      // the particular grant again at each existing source/effect boundary.
-      let snapshot: ReturnType<typeof api.runtime.config.current> | undefined;
-      let live: CompletionAuthority | undefined;
       const assertGrantCurrent: NonNullable<HaHost['assertGrantCurrent']> = scope => {
         const publishedPolicy = readFileSync(policyPath, 'utf8');
         if (publishedPolicy !== policyText && !isDeepStrictEqual(loadPolicy(JSON.parse(publishedPolicy)), policyConfig))
           throw new Error('jessica_completion_policy_changed');
-        const published = api.runtime.config.current();
-        if (snapshot !== published) {
-          const plugins = normalizePluginsConfig(api.runtime.config.current({ clone: true }).plugins);
-          const enabled = resolveEffectiveEnableState({ id: manifest.id, origin: 'config', config: plugins }).enabled;
-          live = enabled ? completionAuthority(plugins.entries[manifest.id]?.config) : undefined;
-          snapshot = published;
-        }
+        // Native publication can update an existing config object in place.
+        const plugins = normalizePluginsConfig(api.runtime.config.current({ clone: true }).plugins);
+        const enabled = resolveEffectiveEnableState({ id: manifest.id, origin: 'config', config: plugins }).enabled;
+        const live = enabled ? completionAuthority(plugins.entries[manifest.id]?.config) : undefined;
         if (!live || scope === 'read' || live.subject !== bound.subject || live.sourceRef !== bound.sourceRef ||
             !bound[scope] || !isDeepStrictEqual(live[scope], bound[scope])) throw new Error('jessica_completion_authority_changed');
       };
@@ -91,7 +85,6 @@ export function createJessicaToolEntry({ deviceFor = segment => createHaDevice(c
       const transport = completionIO?.transport ?? createHaTransport();
       const source = createJessicaCompositeSource(registry, bound.subject, Date.now,
         (entity, authority) => transport.get(`/api/states/${entity}`, authority));
-      observations = source;
       const host = createHaEventHostBinding({ endpoint: HA_EVENT_ENDPOINT, subscriptionId: 1, handshakeTimeoutMs: 10_000,
         now: Date.now, revoked: signal, grant: grant('notify', bound.notify), assertGrantCurrent,
         ...(bound.reconcile ? { reconciliation: { grant: grant('reconcile', bound.reconcile), revoked: signal } } : {}),
@@ -99,6 +92,19 @@ export function createJessicaToolEntry({ deviceFor = segment => createHaDevice(c
         ...(completionIO?.readCredential ? { readCredential: completionIO.readCredential } : {}),
         observeServiceCall: source.observeServiceCall }, 'notify');
       const identities = loadCanonicalIdentityContract(identitiesPath);
+      if (bound.reconcile) {
+        const expiresAt = Math.min(bound.notify.expiresAt, bound.reconcile.expiresAt);
+        startAuthority = {
+          hooks: { afterDispatchMarker: source.dispatch },
+          assertStartCurrent(requester, marked) {
+            // The subscribed source rechecks notify. Neither grant may lapse during
+            // the launch window. Later delivery and release keep their own fences.
+            source.assertStartCurrent(requester, marked);
+            assertGrantCurrent('reconcile');
+            if (expiresAt <= Date.now() + CLEAN_START_WINDOW_MS) throw new Error('jessica_completion_authority_expiring');
+          },
+        };
+      }
       const state = createOperationState(createNativeJessicaState(api.runtime.state, { signal, assertCurrent() { signal.throwIfAborted(); } }));
       const entry = createJessicaCompletionEventEntry({ registry, policyConfig, state, now: Date.now,
         readAuthority: host.readAuthority, readEvidence: source.readEvidence,
@@ -247,6 +253,7 @@ export function createJessicaToolEntry({ deviceFor = segment => createHaDevice(c
           },
           executor(context, source) {
             const room = resolveJessicaRoomAction(loadRegistry(registryConfig), source.request);
+            if (!startAuthority) throw new Error('jessica_completion_authority_unavailable');
             if (!api.lifecycle.signal) throw new Error('jessica_plugin_lifecycle_unavailable');
             const pluginSignal = api.lifecycle.signal;
             const authority = { signal: pluginSignal, assertCurrent() {
@@ -256,7 +263,7 @@ export function createJessicaToolEntry({ deviceFor = segment => createHaDevice(c
             } };
             return createJessicaExecutor({ registryConfig, policyConfig,
               store: createNativeJessicaState(api.runtime.state, authority),
-              driver: deviceFor(room.segmentId), ...(observations ? { hooks: { afterDispatchMarker: observations.dispatch } } : {}) });
+              driver: deviceFor(room.segmentId), ...startAuthority });
           },
         },
         ...task ? { task } : {},

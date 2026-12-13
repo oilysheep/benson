@@ -8,6 +8,15 @@ import { validateDomainResultEnvelope, readDomainFactsData } from '../../../inte
 export function renderReminderDomainResult(raw: AnyDomainResult, options: { language: 'en' | 'he'; timezone?: string; now?: string }): Presentation {
   const value = validateDomainResultEnvelope(raw);
   const data = readDomainFactsData(value.facts.data).value;
+  if (value.domain === 'reminder' && value.executionMode === 'deterministic' && value.operation === null &&
+      value.outcome.disposition === 'rejected' && value.outcome.status === 'failure' && value.facts.verified === false &&
+      value.effects.status === 'none' && !value.warnings.length && !value.uncertainty.length && !value.evidence.gaps.length &&
+      value.failures.domain === null && value.failures.handling?.retryable === false && value.pendingContext === null &&
+      value.facts.data === null && value.content?.state === 'usable' && value.content.language === options.language) {
+    const code = value.failures.handling.code;
+    if ((code === 'REMINDER_HISTORY_UNAVAILABLE' || code === 'REMINDER_EXECUTION_UNAVAILABLE') &&
+        value.content.text === renderReminderAdmissionFailure(code)) return rendered(value.content.text);
+  }
   if (value.domain === 'reminder' && value.executionMode === 'agentic' && value.operation === 'create' &&
       value.outcome.status === 'clarification_required' && value.outcome.disposition === 'handled' && value.facts.verified === false &&
       !value.warnings.length && !value.uncertainty.length && !value.evidence.gaps.length &&
@@ -38,11 +47,16 @@ export function renderReminderDomainResult(raw: AnyDomainResult, options: { lang
     !['success', 'failure'].includes(value.outcome.status)) return unsupported('unsupported_domain_presentation');
   return rendered(value.content.text);
 }
+export function renderReminderAdmissionFailure(code: 'REMINDER_HISTORY_UNAVAILABLE' | 'REMINDER_EXECUTION_UNAVAILABLE'): string {
+  return code === 'REMINDER_HISTORY_UNAVAILABLE'
+    ? 'לא הצלחתי לאמת את פרטי השיחה הקודמת. לא בוצע שינוי בבקשה הזו. מה תרצה שאעשה? אפשר לציין את כל הפרטים בהודעה אחת.'
+    : 'לא הצלחתי להתחיל את פעולת התזכורת. לא בוצע שינוי בבקשה הזו.';
+}
 export function renderReminderList(result: ListResult, now: Date): string {
   if (result.status === 'failure') return 'לא ניתן לאמת כעת את רשימת התזכורות. לא בוצע שינוי.';
   return result.matchCount === 0 ? 'לא נמצאו תזכורות הנגישות לך.' : result.matches.map((item, i) =>
     `${i + 1}. ${item.content} (${item.status === 'active' ? 'פעילה' : 'מושהית'}); ${item.schedules.map(schedule =>
-      schedule.type === 'one-shot' ? formatUserDatetime(schedule.resolvedTime, schedule.timezone, { now }) : 'לפי לוח זמנים חוזר').join('; ')}`).join('\n');
+      schedule.type === 'one-shot' ? formatUserDatetime(schedule.resolvedTime, schedule.timezone, { now }) : recurringHebrew(schedule.cron, schedule.timezone)).join('; ')}`).join('\n');
 }
 const unsupported = (reason = 'semantic_rendering_required'): Presentation => freeze({ kind: 'unsupported', reason });
 const rendered = (text: string): Presentation => freeze({ kind: 'rendered', text, pendingContext: null });
@@ -110,16 +124,85 @@ export function renderReminderPresentation(raw: unknown, language: 'en' | 'he', 
     if (restructured) line = index === 0
       ? language === 'he' ? `התזכורת שנותרה לנמענים האחרים: „${record.content.trim()}”` : `Reminder retained for the other recipients: “${record.content.trim()}”`
       : language === 'he' ? `התזכורת לנמען שנבחר עודכנה: „${record.content.trim()}”` : `Reminder updated for the selected recipient: “${record.content.trim()}”`;
-    if (schedule) line += language === 'he' && operation === 'create' ? ` ל${schedule}` : ` — ${schedule}`;
+    const first = Array.isArray(record.schedules) ? record.schedules[0] : record.schedule;
+    if (schedule) line += language === 'he' && operation === 'create' && plain(first) && first.type === 'one-shot'
+      ? ` ל${schedule}` : ` — ${schedule}`;
     line += '.';
     if (record.calendar !== undefined) {
       if (!plain(record.calendar) || typeof record.calendar.requested !== 'boolean' ||
         (record.calendar.requested && !text(record.calendar.eventId))) return unsupported('invalid_calendar_record');
-      if (record.calendar.requested) line += language === 'he' ? ' הקישור ל־Calendar טופל כחלק מהפעולה.' : ' The linked Calendar event was included in the operation.';
+      if (record.calendar.requested) {
+        if (operation === 'delete' || operation === 'pause') {
+          line += language === 'he' ? ' הקישור ליומן טופל כחלק מהפעולה.' : ' The linked Calendar event was included in the operation.';
+        } else {
+          const event = calendarText(record.calendar, language, timezone);
+          line += '\n' + (event ?? (language === 'he' ? 'לא ניתן לאמת את מועד האירוע המקושר ליומן.' : 'The linked Calendar event time could not be verified.'));
+        }
+      }
     }
     lines.push(line);
   }
   return rendered(lines.join('\n'));
+}
+
+const weekdays = ['ראשון', 'שני', 'שלישי', 'רביעי', 'חמישי', 'שישי', 'שבת'];
+
+function recurringHebrew(cron: string, timezone: string): string {
+  // Describe only complete patterns. A next occurrence cannot prove a recurrence.
+  const other = 'לוח זמנים חוזר שלא ניתן לפרט כאן';
+  const fields = cron.trim().split(/\s+/);
+  if (fields.length === 6 && fields[0] === '0') fields.shift();
+  const [minute = '', hour = '', date = '', month, days = ''] = fields;
+  if (fields.length !== 5 || month !== '*' || !/^[0-5]?\d$/.test(minute) || !/^(?:[01]?\d|2[0-3])$/.test(hour)) return other;
+  let when = 'בכל יום';
+  if (date !== '*') {
+    if (days !== '*' || !/^(?:[1-9]|[12]\d|3[01])$/.test(date)) return other;
+    when = `ב־${date} בכל חודש`;
+  } else if (days !== '*') {
+    const labels: string[] = [];
+    for (const range of days.split(',')) {
+      if (!/^[0-7](?:-[0-7])?$/.test(range)) return other;
+      const [a, b] = range.split('-').map(Number);
+      if (a === undefined || (b !== undefined && b < a)) return other;
+      const first = weekdays[a % 7]!;
+      labels.push(b === undefined ? first : `${first} עד ${weekdays[b % 7]}`);
+    }
+    when = labels.length === 1 && !days.includes('-')
+      ? labels[0] === 'שבת' ? 'בכל שבת' : `בכל יום ${labels[0]}`
+      : `בימים ${new Intl.ListFormat('he').format(labels)}`;
+  }
+  try {
+    return `${when} בשעה ${hour.padStart(2, '0')}:${minute.padStart(2, '0')}${zoneHebrew(timezone)}`;
+  } catch { return other; }
+}
+
+function zoneHebrew(timezone: string): string {
+  const zone = new Intl.DateTimeFormat('he-IL', { timeZone: timezone, timeZoneName: 'longGeneric' })
+    .formatToParts().find(part => part.type === 'timeZoneName')?.value;
+  return zone ? ' לפי ' + zone : '';
+}
+
+/** The linked event can be independent of every Reminder schedule. */
+function calendarText(calendar: Record<string, unknown>, language: 'he' | 'en', timezone?: string): string | null {
+  const { start, end, durationMinutes, eventSchedule } = calendar;
+  if (calendar.status !== 'confirmed' || !text(start) || !text(end)) return null;
+  const zone = plain(eventSchedule) ? eventSchedule.timezone : timezone;
+  if (!text(zone) || (eventSchedule !== undefined && (!plain(eventSchedule) || eventSchedule.type !== 'one-shot' ||
+    !text(eventSchedule.resolvedTime) || Date.parse(eventSchedule.resolvedTime) !== Date.parse(start)))) return null;
+  try {
+    // Use the shared strict offset-aware parser for both transaction timestamps.
+    formatUserDatetime(start, zone, { now: end });
+    const minutes = (Date.parse(end) - Date.parse(start)) / 60000;
+    if (!Number.isInteger(minutes) || minutes <= 0 || minutes !== durationMinutes) return null;
+    const date = new Intl.DateTimeFormat(language === 'he' ? 'he-IL' : 'en-GB', {
+      timeZone: zone, day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+      ...(zone !== timezone ? { timeZoneName: 'long' } : {}),
+    }).format(new Date(start));
+    const primary = calendar.calendarId === 'primary';
+    return language === 'he'
+      ? `האירוע ביומן${primary ? ' הראשי' : ''} נקבע ל־${date}, למשך ${minutes === 1 ? 'דקה' : `${minutes} דקות`}.`
+      : `The event on your ${primary ? 'primary ' : ''}calendar is scheduled for ${date} for ${minutes} minute${minutes === 1 ? '' : 's'}.`;
+  } catch { return null; }
 }
 
 /** Preserve every owned schedule; ambiguous singular/plural carriers reject. */
@@ -139,7 +222,7 @@ function scheduleText(record: Record<string, unknown>, language: 'he' | 'en', ti
       } else if (item.type === 'recurring' && text(item.cron)) {
         // The complete recurring specification is retained, never guessed from
         // a subset of cron fields or described as a one-shot occurrence.
-        lines.push(language === 'he' ? `לוח זמנים חוזר: ${item.cron} (${item.timezone})` : `Recurring schedule: ${item.cron} (${item.timezone})`);
+        lines.push(language === 'he' ? recurringHebrew(item.cron, item.timezone) : `Recurring schedule: ${item.cron} (${item.timezone})`);
       } else return null;
     }
     return lines.join(language === 'he' ? '; וגם ' : '; and ');

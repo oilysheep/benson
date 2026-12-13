@@ -1,6 +1,6 @@
 import Type from 'typebox';
 import type { OpenClawPluginToolFactory, OpenClawPluginToolContext } from 'openclaw/plugin-sdk/plugin-entry';
-import { executeReminderListTask, assertReminderCreateSource, bindReminderTaskPending, REMINDER_TASK_SCHEMA, REMINDER_TASK_ENTRY_SCHEMA } from '../../../../../agents/reminder-service/lib/task.js';
+import { executeReminderListTask, assertReminderCreateSource, bindReminderTaskPending, reminderAdmissionFailure, REMINDER_TASK_SCHEMA, REMINDER_TASK_ENTRY_SCHEMA } from '../../../../../agents/reminder-service/lib/task.js';
 import type { IdentityContract } from '../../../../../agents/reminder-service/lib/identity.js';
 import { executeReminderTool, type ReminderTransaction, type Dependencies } from '../../../../../agents/reminder-service/lib/service.js';
 import { schemaForTool } from '../../../../../agents/reminder-service/lib/tool-contracts.js';
@@ -35,7 +35,7 @@ export function createReminderToolFactory(options: {
     if (context.agentId !== 'reminder-service' || typeof context.assertInvocationCurrent !== 'function') return null;
     return { name: options.name, label: options.name,
       description: 'Execute the existing Reminder domain operation with trusted source evidence and transaction verification.',
-      parameters: schemaForTool(options.name, source.identities, source.route), executionMode: 'sequential',
+      parameters: schemaForTool(options.name, source.identities, source.route, !!options.current), executionMode: 'sequential',
       async execute(callId, raw, signal) {
         const authority = { signal: AbortSignal.any([source.authority.signal, ...(signal ? [signal] : [])]),
           assertCurrent() {
@@ -77,7 +77,8 @@ export function createReminderTaskToolFactory(options: {
   clock?: () => Date; resultVersion?: 2 | 3;
   task?: {
     source(context: OpenClawPluginToolContext<2>): CurrentRequestEvidence;
-    history?(context: OpenClawPluginToolContext<2>, callId: string): Promise<Parameters<typeof bindReminderTaskPending>[1] & { assertRetainedCurrent(): void }>;
+    history?(context: OpenClawPluginToolContext<2>, callId: string, task: TaskEnvelope):
+      Promise<'unavailable' | (Parameters<typeof bindReminderTaskPending>[1] & { assertRetainedCurrent(): void })>;
     /** Optional original-source custody; omission keeps current-input-only
      * evidence. This supplies quotes, never pending or effect authority. */
     originalUserTurns?(context: OpenClawPluginToolContext<2>): Promise<{
@@ -85,7 +86,7 @@ export function createReminderTaskToolFactory(options: {
     }>;
     run(request: TaskEnvelope, context: { callId: string; source: CurrentRequestProjection; deps: Dependencies;
       pending?: ReturnType<typeof bindReminderTaskPending> }):
-      Promise<{ completion: unknown; authority: CompletionAuthority; effects: Effects }>;
+      Promise<'launch_unavailable' | { completion: unknown; authority: CompletionAuthority; effects: Effects }>;
   };
 }): OpenClawPluginToolFactory<2>['create'] {
   const project = options.resultVersion === 3 ? createCompletionDomainResultV3 :
@@ -117,6 +118,12 @@ export function createReminderTaskToolFactory(options: {
         let result: AnyDomainResult;
         let assertResultCurrent = () => assertInvocationCurrent(authority);
         let assertCompletionCurrent: (() => void) | undefined;
+        const serialize = (value: AnyDomainResult) => {
+          assertResultCurrent();
+          const serialized = synchronous(options.jsonResult(value, callId, assertCompletionCurrent), 'reminder_task_serialization_must_be_synchronous');
+          assertResultCurrent();
+          return serialized;
+        };
         // The strict list shape retains its zero-Run path. Other input is
         // accepted only by the explicitly assembled, source-bound task entry.
         if (request !== null && typeof request === 'object' && 'operation' in request) {
@@ -149,6 +156,7 @@ export function createReminderTaskToolFactory(options: {
             originals?.assertCurrent();
           };
           const assertCurrent = () => { assertSource(); pending?.assertCurrent(); };
+          let transactionStarted = false;
           const taskDeps: Dependencies = { ...deps, authority: { signal: authority.signal, assertCurrent }, evidence: {
             async readCurrentUserText() { assertCurrent(); return source.context.current.text; },
             async readOriginalUserTurns() {
@@ -168,6 +176,8 @@ export function createReminderTaskToolFactory(options: {
             },
           }, transaction: { async execute(request, transactionAuthority) {
             assertCurrent(); pending?.assertRequest(request);
+            if (pending?.currentOnly && transactionStarted) fail('reminder_transaction_already_started');
+            transactionStarted = true;
             // Recheck the immutable request at the canonical backend's own
             // authorization fence, without changing its arguments or state.
             const guarded = { signal: transactionAuthority.signal, assertCurrent() {
@@ -181,13 +191,19 @@ export function createReminderTaskToolFactory(options: {
           if (taskStarted) throw new Error('reminder_task_already_started');
           // An ambiguous attempt must reconcile through the domain, never replay.
           taskStarted = true;
+          const rejectAdmission = (reason: 'history' | 'execution') => {
+            if (transactionStarted) fail('reminder_transaction_requires_completion');
+            return serialize(reminderAdmissionFailure(callId, reason, source, taskDeps));
+          };
           if (options.task.history) {
-            const history = await options.task.history(context, callId); assertSource();
+            const history = await options.task.history(context, callId, task); assertSource();
+            if (history === 'unavailable') return rejectAdmission('history');
             pending = bindReminderTaskPending(task, history, source, deps, () => history.assertRetainedCurrent());
           } else if (task.version === 2) fail('reminder_pending_history_unavailable');
           assertCurrent();
           const handoff = await options.task.run(task, { callId, source, deps: taskDeps, ...pending ? { pending } : {} });
           assertCurrent();
+          if (handoff === 'launch_unavailable') return rejectAdmission('execution');
           if (released.has(handoff.authority)) throw new Error('reminder_completion_already_released');
           const completion = validateCompletion(handoff.completion, handoff.authority);
           if (completion.schemaVersion !== 6 || completion.kind !== 'domain-task' || completion.binding.domain !== 'reminder' || completion.binding.agentId !== 'reminder-service' ||
@@ -202,9 +218,7 @@ export function createReminderTaskToolFactory(options: {
           if (result.operation !== null && !Object.values(SERVICE_OPERATIONS).some(operation => operation === result.operation)) throw new Error('reminder_task_operation_not_enabled');
           assertCurrent(); released.add(handoff.authority);
         }
-        const serialized = synchronous(options.jsonResult(result, callId, assertCompletionCurrent), 'reminder_task_serialization_must_be_synchronous');
-        assertResultCurrent();
-        return serialized;
+        return serialize(result);
       },
     };
   };

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { Compile } from 'typebox/compile';
 import { loadIdentityContract, resolveRoute } from '../../../../../agents/reminder-service/lib/identity.js';
 import { executeReminderTool, type Dependencies } from '../../../../../agents/reminder-service/lib/service.js';
 import { executeReminderListTask } from '../../../../../agents/reminder-service/lib/task.js';
@@ -182,7 +183,19 @@ test('current-request projection grounds self-contained Reminder creation withou
       { field: 'schedule', evidenceId: 'turn-1', quote: 'tomorrow at 10:00' },
       { field: 'calendar.requested', evidenceId: 'turn-1', quote: 'without a calendar event' },
     ] } };
-  const result = await executeReminderTool('benson_reminder_create', { input }, deps);
+  const create = createReminderToolFactory({ name: 'benson_reminder_create', source: deps, current: projection,
+    jsonResult(value) { return { content: [], details: value }; } });
+  const tool = create({ agentId: 'reminder-service', assertInvocationCurrent() {} });
+  assert(tool && !Array.isArray(tool));
+  const schema = Compile(tool.parameters);
+  const withoutBundle = { input: { ...f.input, verbatimRequest: text,
+    schedule: { type: 'recurring', cron: '0 10 * * *', timezone: 'Asia/Jerusalem' },
+    calendar: { requested: true, durationMinutes: 10, calendarId: 'primary', eventSchedule: f.input.schedule } } };
+  assert.equal(schema.Check(withoutBundle), false);
+  await assert.rejects(tool.execute('missing', withoutBundle), /reminder_original_input_provenance_required/);
+  assert.equal(transactions, 0);
+  assert(schema.Check({ input }));
+  const result = (await tool.execute('current', { input })).details;
   assert(plain(result)); assert.equal(result.operation, 'create'); assert.equal(transactions, 1);
   const earlier = { ...input, provenance: { ...input.provenance, revision: 2, currentEvidenceId: 'turn-1',
     evidence: [{ id: 'previous', text: 'Use my earlier reminder details' }, ...input.provenance.evidence] } };
