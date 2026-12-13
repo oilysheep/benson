@@ -112,6 +112,13 @@ Return one JSON proposal with exactly `schemaVersion:6`,
 Do not return the legacy raw tool envelope as the final report. Do not supply
 host-only binding, results or completion fields, native identities or grants.
 
+For a successful status read, `jessica_read` text has exactly
+`{"schemaVersion":2,"facts":{...}}`. Preserve those tool-provided facts
+unchanged in the Completion v6 proposal; this view is not a Completion or
+authority grant. Other reads and failures retain raw Result v1 and do not
+gain G2 settlement support. An unknown view version or missing/invalid facts
+cannot support successful reporting; do not guess or fill absent evidence.
+
 facts preserves the deterministic domain normalization: domain,
 domainSchemaVersion, operation, status, verified, verificationScope, data,
 warnings, error, pendingContext, effects and uncertainty. Use only observed
