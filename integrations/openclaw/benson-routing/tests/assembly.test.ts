@@ -45,6 +45,7 @@ test('emitted routing identity resource is byte-identical and loadable', () => {
 });
 
 test('release package roots select only emitted entries and exact canonical manifests', () => {
+  const workspace = JSON.parse(readFileSync('package.json', 'utf8'));
   for (const plugin of ['benson-routing', 'plugins/benson-jessica-tool', 'plugins/benson-reminder-tool']) {
     const directory = `integrations/openclaw/${plugin}`;
     const packagePath = resolve('output/typescript', directory, 'package.json');
@@ -52,6 +53,7 @@ test('release package roots select only emitted entries and exact canonical mani
     assert(plain(pkg) && plain(pkg.openclaw) && plain(pkg.peerDependencies));
     assert.deepEqual(pkg.openclaw.extensions, ['./src/index.js']);
     assert.equal(pkg.peerDependencies.openclaw, '2026.10.10');
+    assert.deepEqual(pkg.dependencies, { typebox: workspace.dependencies.typebox });
     assert(existsSync(resolve('output/typescript', directory, 'src/index.js')));
     assert.deepEqual(readFileSync(resolve('output/typescript', directory, 'openclaw.plugin.json')),
       readFileSync(resolve(directory, 'openclaw.plugin.json')));

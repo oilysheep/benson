@@ -24,7 +24,8 @@ assert.deepEqual(pkg.exports['./plugin-sdk/plugin-entry'], {
 assert.deepEqual(pkg.exports['./plugin-sdk/reply-runtime'], {
   types: './dist/plugin-sdk/reply-runtime.d.ts', default: './dist/plugin-sdk/reply-runtime.js',
 });
-assert.equal(json(join(root, 'package.json')).type, 'module');
+const workspace = json(join(root, 'package.json'));
+assert.equal(workspace.type, 'module');
 assert.equal(json(join(root, 'node_modules/typescript/package.json')).version, '7.0.2');
 assert.equal(json(join(root, 'node_modules/@types/ws/package.json')).version, '8.18.1');
 const options = json(join(root, 'tsconfig.json')).compilerOptions;
@@ -134,6 +135,7 @@ if (!process.argv.includes('--noEmit')) {
     assert.ok(existsSync(join(root, options.outDir, directory, 'src/index.js')));
     generate(join(root, options.outDir, directory, 'package.json'), JSON.stringify({
       name: source.name, version: source.version, private: true, type: 'module',
+      dependencies: { typebox: workspace.dependencies.typebox },
       peerDependencies: { openclaw: pkg.version },
       openclaw: { extensions: ['./src/index.js'] },
     }, null, 2) + '\n');
