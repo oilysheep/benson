@@ -270,7 +270,8 @@ export function createJessicaWarningEventEntry(deps: {
  * Original input, native source and independent physical proof remain separate
  * capabilities. Serialized fields and the last requester confer no authority. */
 export interface JessicaCompletionSource {
-  readEvidence(input: SourceInput, operation: OperationCorrelation, observed: Observation | null | undefined): Promise<null | {
+  readEvidence(input: SourceInput, operation: OperationCorrelation, observed: Observation | null | undefined,
+    control?: {id:string; at:string} | null): Promise<null | {
     proof: unknown; assertCurrent(proof: unknown): unknown;
   }>;
   readReadiness: Parameters<OperationState['releaseDelivered']>[2];
@@ -364,10 +365,10 @@ export function createJessicaCompletionEventEntry(deps: JessicaCompletionEntryDe
         else {
           const start = candidate.start.data;
           const observed = start && 'observation' in start ? start.observation : null;
-          witness = await deps.readEvidence(input, operation, observed); current();
+          witness = await deps.readEvidence(input, operation, observed, candidate.control); current();
           if (witness && observed) verifiedProof = verifyJessicaCompletionProof(witness.proof, event, operation, input.source, observed, deps.registry);
           current();
-          if ((verifiedProof?.version === '3' || verifiedProof?.version === '4') && !deps.notification) verifiedProof = null;
+          if ((verifiedProof?.version === '3' || verifiedProof?.version === '4' || verifiedProof?.version === '5') && !deps.notification) verifiedProof = null;
           if (verifiedProof) {
             if (deps.notification) {
               if (verifiedProof.level !== 'authenticated' || operation.version !== '2' ||
@@ -388,34 +389,39 @@ export function createJessicaCompletionEventEntry(deps: JessicaCompletionEntryDe
       const notification = disposition === 'handled' && deps.notification && operation && verifiedProof ? freeze({
         identity: completionNotificationIdentity(operation), policyRevision, evidenceRef: admission.source.inputId,
         route: { recipient: operation.owner.requesterId, channel: 'whatsapp', accountId: operation.origin.binding.accountId,
-          target: operation.origin.binding.peerId }, content: verifiedProof.version === '4' ? 'לפי היסטוריית המכשיר, מחזור הניקוי שביקשת הסתיים.' : renderJessicaCompletionText(deps.registry, operation.plan.rooms[0]!,
+          target: operation.origin.binding.peerId }, content: verifiedProof.version === '5' ? {
+            failed: 'הניקוי שביקשת נכשל. ג׳סיקה דיווחה על תקלה והמשימה לא הושלמה.',
+            interrupted: 'הניקוי שביקשת הופסק לפני שהושלם.',
+            uncertain: 'לא ניתן לאמת אם הניקוי שביקשת הושלם.',
+          }[verifiedProof.outcome] : verifiedProof.version === '4' ? 'לפי היסטוריית המכשיר, מחזור הניקוי שביקשת הסתיים.' : renderJessicaCompletionText(deps.registry, operation.plan.rooms[0]!,
           verifiedProof.version === '3' ? 'inferred' : verifiedProof.level),
       }) : null;
       function responseFor(settlement: Awaited<ReturnType<OperationState['releaseDelivered']>>) {
         const restored = settlement?.binding;
         const binding = restored ?? operation;
-        const interrupted = settlement?.delivery === 'interrupted';
-        if (interrupted && notification) fail('jessica_interrupted_notification');
-        const known = !interrupted && (!!restored || disposition === 'handled');
-        const proofLevel = interrupted ? null : restored ? 'authenticated' : level;
+        const negative = settlement?.outcome ?? (verifiedProof?.version === '5' ? verifiedProof.outcome : null);
+        const known = !negative && (!!restored || disposition === 'handled');
+        const proofLevel = restored ? 'authenticated' : level;
         const inferred = settlement ? settlement.inferred : verifiedProof?.version === '3' || verifiedProof?.version === '4';
         const reconcile = settlement?.delivery === 'unknown' ? 'JESSICA_DELIVERY_UNKNOWN' :
           settlement?.release === 'conflict' ? 'JESSICA_CUSTODY_CHANGED' : null;
         // The observer can report settlement; its result never issues a second grant.
         const eligible = settlement ? null : notification;
         const outcome = restored && (!notification || reconcile) ? 'suppressed' : disposition;
-        const facts = freeze({ status: interrupted ? 'unknown' : known ? 'success' : outcome === 'suppressed' ? 'not_applicable' : 'unknown',
+        const failed = negative === 'failed';
+        const facts = freeze({ status: failed ? 'failure' : negative ? 'unknown' : known ? 'success' : outcome === 'suppressed' ? 'not_applicable' : 'unknown',
           domain: admission.domain, domainSchemaVersion: '1', operation: 'clean_completion',
-          verified: interrupted ? false : known ? true : outcome === 'suppressed' ? 'not_applicable' : false,
+          verified: negative ? false : known ? true : outcome === 'suppressed' ? 'not_applicable' : false,
           verificationScope: known ? [inferred ? binding?.plan.targetKind === 'home' ? 'inferred_home_cleaning_completion' : 'inferred_room_cleaning_completion' : proofLevel === 'simulated' ? 'simulated_room_cleaning_completion' : 'room_cleaning_completion'] : [],
           data: { operationId: binding?.owner.operationId ?? null, room: binding?.plan.rooms.length === 1 ? binding.plan.rooms[0]!.slug : null,
-            completion: interrupted ? 'interrupted' : known ? (inferred ? 'inferred' : 'verified') : 'unknown', proofLevel,
+            completion: negative ?? (known ? (inferred ? 'inferred' : 'verified') : 'unknown'), proofLevel,
             ...(known && inferred ? { successDependentActions: false } : {}), originalReturnRoute: known ? binding!.origin.binding : null,
             ...(settlement ? { delivery: settlement.delivery, release: settlement.release, physicalCustodyReleased: settlement.release === 'released' } :
               !deps.notification ? { physicalCustodyReleased: false } : {}) },
-          warnings: [], error: null, effects: [], uncertainty: reconcile ? [{ code: reconcile }] : interrupted ? [{ code:'JESSICA_CLEANING_INTERRUPTED' }] :
+          warnings: [], error: failed ? { code:'JESSICA_CLEANING_FAILED', message:'Cleaning ended with a device fault.', retryable:false } : null,
+          effects: [], uncertainty: reconcile ? [{ code: reconcile }] : negative ? [{code:'JESSICA_CLEANING_' + negative.toUpperCase()}] :
             known || outcome === 'suppressed' ? [] : [{ code: reason }], pendingContext: null });
-        const content = notification?.content ?? (known ? proofLevel === 'simulated'
+        const content = notification?.content ?? (negative ? 'Cleaning outcome: ' + negative + '.' : known ? proofLevel === 'simulated'
           ? 'Simulation only: the requested room cleaning completed; no device or message was sent.' : 'The requested cleaning cycle completed.'
           : 'Jessica completion is unverified; no success notification is authorized.');
         expected = freeze({ schemaVersion: 1, kind: 'benson.no-run',
@@ -423,10 +429,10 @@ export function createJessicaCompletionEventEntry(deps: JessicaCompletionEntryDe
             authorityRef: admission.authority.ref, authorityRevision: admission.authority.revision,
             domain: admission.domain, subject: admission.authority.subject }, disposition: outcome,
           evidence: { ref: admission.source.inputId, observedAt: event.timeFired, freshness: 'fresh', facts },
-          effects: settlement && (!interrupted || settlement.release === 'released' || reconcile) ? { status: settlement.delivery === 'unknown' ? 'possible' : 'known',
-            refs: [interrupted ? settlement.binding.owner.operationId : completionNotificationIdentity(settlement.binding)] } : { status: 'none', refs: [] },
+          effects: settlement ? { status: settlement.delivery === 'unknown' ? 'possible' : 'known',
+            refs: [completionNotificationIdentity(settlement.binding)] } : { status: 'none', refs: [] },
           reconciliation: { required: reconcile !== null, reason: reconcile }, notification: eligible,
-          error: known || outcome === 'suppressed' ? null : { code: reason, message: 'Available evidence does not establish a unique room-cleaning completion.', retryable: false } });
+          error: known || negative || outcome === 'suppressed' ? null : { code: reason, message: 'Available evidence does not establish a unique room-cleaning completion.', retryable: false } });
         return (deps.notification ? controlNotificationResponse : controlReadResponse)(expected, { controller, admission,
           renderOutcome: () => ({ schemaVersion: 2, message: content }) });
       }

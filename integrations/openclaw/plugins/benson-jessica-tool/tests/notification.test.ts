@@ -26,7 +26,7 @@ const { createPluginStateKeyedStore } = nativeStore;
 const { default: routing } = await import('../../../benson-routing/src/index.js');
 const { default: shippedEntry, createJessicaToolEntry } = await import('../src/index.js');
 const { fixture } = await import('./fixtures/domain-state.js');
-const { JESSICA_STATE_OPTIONS } = await import('../../../../../agents/jessica-vacuum/lib/operation-state.js');
+const { JESSICA_STATE_OPTIONS, planStoppedJessicaRelease } = await import('../../../../../agents/jessica-vacuum/lib/operation-state.js');
 const { createJessicaCompositeSource, COMPLETION_HISTORY_ENTITY } = await import('../../../../../agents/jessica-vacuum/lib/ha-read.js');
 const { loadRegistry } = await import('../../../../../agents/jessica-vacuum/lib/registry.js');
 
@@ -60,7 +60,7 @@ type Session = { correlation: Extract<OperationCorrelation,{version:'2'}>; segme
 type Fields = Record<string, unknown>;
 type Controls = { controlFault?: 'missing' | 'replacement' | 'expire'; lockedRoute?: boolean; resetRoute?: boolean; editBetweenWrites?: boolean; loseRestoreAck?: boolean; editDuringRestore?: boolean; ready: boolean | 'stale' | 'revoke-during-read'; proof: boolean; duringRead?: () => void; historyOffset?: number } &
   Partial<Record<'omitTaskEvents' | 'resetProgress' | 'remapRoom' | 'extraRow' | 'rewriteRow' | 'republish' | 'omitDock' | 'dockFirst', boolean>> &
-  Partial<Record<'progressFields' | 'returningFields' | 'terminalFields' | 'rowFields',Fields>>;
+  Partial<Record<'progressFields' | 'returningFields' | 'dockFields' | 'terminalFields' | 'rowFields',Fields>>;
 
 // Only the host I/O ports are fixtures. Register the ordinary entries, execute their
 // native callbacks, and reopen the pinned SDK store for each durable-state assertion.
@@ -84,13 +84,13 @@ async function setup(t: TestContext, { allowRelease = true, configure, startServ
     nextResult: PromiseWithResolvers<Observed> | undefined, selected: Session, terminalAt: string;
   const policy = f.policy as Policy;
   if (denyNotify) policy.rules = policy.rules.filter(rule => rule.subject !== 'ilana' || rule.actionClass !== 'notify');
-  const segments = home ? [] : pair ? [8, 7] : [10];
+  const segments = home ? [] : pair ? profile ? [10,7] : [8,7] : [10];
   const segment = segments[0] ?? 0;
   const subjects = policy.rules.filter(rule => rule.actionClass === 'read').map(rule => rule.subject);
   const roster = { accountId, trustedRequesterIds: subjects, recipients: subjects.map((id, i) => ({
     id, type: 'person', channel: 'whatsapp', to: id === subject ? target : '+1202555020' + i })) };
   const writePolicy = (value: unknown) => writeFileSync(join(dir, 'policy.v2.json'), JSON.stringify(value));
-  let route = 'standard', updated = iso(), wetness = 14, wetAt = iso();
+  let route = 'standard', updated = iso(), wetness = pair ? 25 : 14, wetAt = iso();
   const geometry = 'a'.repeat(64);
   if (stopTrial && home) {
     Object.assign(f.registry.capabilities.find(cap => cap.name === 'clean_home')!, {
@@ -108,8 +108,8 @@ async function setup(t: TestContext, { allowRelease = true, configure, startServ
     writeFileSync(join(dir,'registry.v1.json'),JSON.stringify(f.registry));
   }
   if (profile) {
-    f.registry.underTest = { id:'profile-test', subject, rooms:['guest_bathroom'], capability:'clean_profiles',
-      preferences:{lifetime:'temporary', route:'quick',wetness:20}, maxDispatches:5, expiresAt:new Date(Date.now()+900_000).toISOString() };
+    f.registry.underTest = { id:'profile-test', subject, rooms:pair ? ['guest_bathroom','hallway'] : ['guest_bathroom'], capability:'clean_profiles',
+      preferences:pair ? {lifetime:'temporary',mode:'sweeping_and_mopping',suction:'strong',wetness:20,route:'standard'} : {lifetime:'temporary', route:'quick',wetness:20}, maxDispatches:5, expiresAt:new Date(Date.now()+900_000).toISOString() };
     writeFileSync(join(dir,'registry.v1.json'),JSON.stringify(f.registry));
   }
   writePolicy(policy);
@@ -187,7 +187,7 @@ async function setup(t: TestContext, { allowRelease = true, configure, startServ
       error: 'No error', docked: true, task_status_device_observation: { value: 0, source_read_at: at }, active_segments: null,
       cleaning_paused: 0, schedule: [], started: false, paused: false, running: false, returning: false,
       washing: !controls.ready, washing_paused: false, drying: false, returning_to_wash: false, returning_to_wash_paused: false,
-      returning_paused: false, scheduled_clean: false } };
+      returning_paused: false, scheduled_clean: false, ...controls.dockFields } };
   }
   let restores = 0, interrupted = false;
   const calls = { sockets: 0, credentials: 0 };
@@ -196,12 +196,12 @@ async function setup(t: TestContext, { allowRelease = true, configure, startServ
     async post(path, input, guard) {
       await guard.assertMutationCurrent(); guard.assertCurrent();
       restores++;
-      assert.equal(messages().length,interrupted ? 3 : 2);
+      assert.equal(messages().length,interrupted ? 4 : 2);
       t.mock.timers.tick(10);
       if (restores === 1) {
         assert.equal(path,'/api/services/number/set_value');
-        assert.deepEqual(input,{entity_id:'number.jesica_wetness_level',value:14});
-        wetness = 14; wetAt = iso();
+        assert.deepEqual(input,{entity_id:'number.jesica_wetness_level',value:pair?25:14});
+        wetness = pair?25:14; wetAt = iso();
       } else {
         assert.equal(path,'/api/services/select/select_option');
         assert.deepEqual(input,{entity_id:'select.jesica_cleaning_route',option:'standard'});
@@ -226,6 +226,8 @@ async function setup(t: TestContext, { allowRelease = true, configure, startServ
         if (controls.editDuringRestore) frame(3,'call_service',{domain:'number',service:'set_value',service_data:{entity_id,value:12}});
         return {entity_id,state:String(wetness),attributes:{min:1,max:32,step:1},last_updated:wetAt};
       }
+      if (pair && entity_id === 'select.jesica_cleaning_mode') return {entity_id,state:'sweeping_and_mopping',attributes:{options:['sweeping_and_mopping']},last_updated:updated};
+      if (pair && entity_id === 'select.jesica_suction_level') return {entity_id,state:'strong',attributes:{options:['strong']},last_updated:updated};
       if (entity_id === 'select.jesica_cleaning_mode') return {entity_id,state:'mopping',attributes:{options:['mopping']},last_updated:iso()};
       if (entity_id === 'switch.jesica_customized_cleaning') return {entity_id,state:'off',attributes:{},last_updated:iso()};
       if (entity_id === 'select.jesica_cleaning_route') return {entity_id,state:route,attributes:{options:['standard','quick']},last_updated:updated};
@@ -235,7 +237,7 @@ async function setup(t: TestContext, { allowRelease = true, configure, startServ
     if (controls.duringRead) { const interrupt = controls.duringRead; delete controls.duringRead; interrupt(); }
     t.mock.timers.tick(10);
     const state = idleState(controls.ready === 'stale' ? terminalAt : iso());
-    if (profile) Object.assign(state.attributes,{battery:95,wetness_level:wetness,current_segment:null,selected_map:device.map!.mapName,
+    if (profile) Object.assign(state.attributes,{battery:95,...pair?{cleaning_mode:'Sweeping and mopping',suction_level:'Strong'}:{},wetness_level:wetness,current_segment:null,selected_map:device.map!.mapName,
       rooms:{[device.map!.mapName]:device.map!.rooms},shortcuts:Object.fromEntries(device.map!.shortcuts.map(s=>[String(s.id),{id:s.id,map_id:s.mapId,tasks:s.tasks}]))});
     return state;
   } } };
@@ -246,7 +248,8 @@ async function setup(t: TestContext, { allowRelease = true, configure, startServ
         visibleSegmentIds:f.registry.rooms.filter(r=>r.enabled).map(r=>r.segmentId),hiddenSegmentIds:[3,9,15,17],
         noGoCount:1,noMopCount:0,virtualWallCount:5}} : {}),
       ...(profile && !scope.control ? {profile:{version:'1' as const,preferences:scope.preferences!,
-      fields:[{key:'route' as const,segment:null,value:'quick',previous:route,updatedAt:updated},
+      fields:[{key:'route' as const,segment:null,value:pair?'standard':'quick',previous:route,updatedAt:updated},
+        ...pair ? (['mode','suction'] as const).map(key=>{ const value=key==='mode'?'sweeping_and_mopping':'strong'; return {key,segment:null,value,previous:value,updatedAt:updated}; }) : [],
         {key:'wetness' as const,segment:null,value:20,previous:wetness,updatedAt:wetAt}]}} : {}), map: { ...device.map!, observedAt: iso() } }; },
     async dispatch(step, guard) {
       if (scope.control && controls.controlFault === 'expire') t.mock.timers.tick(900_001);
@@ -302,7 +305,7 @@ async function setup(t: TestContext, { allowRelease = true, configure, startServ
       device.taskDevice = {value:device.status.state === 'paused' ? 8 : 3,sourceReadAt:iso()};
       device.chargingStatus = {value:'not_charging',observedAt:iso(),sourceUpdatedAt:iso()};
     }
-    const command = control === 'stop' ? 'עצור את הניקוי' : control === 'dock' ? 'סיימי את הניקוי וחזרי לעמדה' : control === 'pause' ? 'השהי את הניקוי' : home ? 'נקי את כל הבית' : profile ? request + ' עם מסלול מהיר, רטיבות 20' : pair ? 'נקי את הסלון ואת המסדרון' : request;
+    const command = control === 'stop' ? 'עצור את הניקוי' : control === 'dock' ? 'סיימי את הניקוי וחזרי לעמדה' : control === 'pause' ? 'השהי את הניקוי' : home ? 'נקי את כל הבית' : profile && pair ? 'נקי את שירותי האורחים ואת המסדרון עם שאיבה ושטיפה, עוצמת שאיבה חזקה, רטיבות 20, מסלול רגיל' : profile ? request + ' עם מסלול מהיר, רטיבות 20' : pair ? 'נקי את הסלון ואת המסדרון' : request;
     const message = { Provider: 'whatsapp', Surface: 'whatsapp', AccountId: accountId, SenderId: peer,
       From: peer, To: 'offline-bot', MessageSid: id, SessionKey: sessionKey, RawBody: command };
     const ids = { agentId: 'main', sessionKey, sessionId: 'offline-session', runId: 'run-' + id, toolCallId: 'call-' + id };
@@ -369,7 +372,7 @@ async function setup(t: TestContext, { allowRelease = true, configure, startServ
     if (!controls.dockFirst && !controls.omitDock) { terminalAt = iso(); stateFrame(idleState(terminalAt)); }
     return nextResult.promise;
   }
-  return { start, terminal, event, get restores() { return restores; }, retouch() { wetAt = iso(); }, sessions, taskFrame, serviceFrame, get messages() { return messages(); }, lookup, controls, publish, calls, serviceFailures,
+  return { start, terminal, event, stateFrame, get restores() { return restores; }, retouch() { wetAt = iso(); }, sessions, taskFrame, serviceFrame, get messages() { return messages(); }, lookup, controls, publish, calls, serviceFailures,
     withdrawInPlace() { delete pluginConfig.completionAuthority!.reconcile; },
     service, startMonitoring() { return Promise.resolve(service!.start(ctx)); },
     async restart() { service!.stop?.(ctx); service = undefined; plugin.register!(api as unknown as OpenClawPluginApi); await service!.start(ctx); },
@@ -485,6 +488,12 @@ for (const home of [false,true]) test('owned interruption verified stop retains 
   assert.equal(held.version,'9');
   assert.deepEqual(held.resource.owner,clean.correlation.owner);
   assert.equal(f.messages.length,2);
+  f.terminal(); f.controls.ready = false;
+  const stopped = factData(await f.event());
+  assert.equal(stopped.completion,'interrupted');
+  assert.equal(stopped.release,'awaiting_readiness');
+  assert.equal(f.messages.length,3);
+  assert.match(f.messages[2].text,/הופסק/);
 });
 
 for (const fault of ['restart','expire','missing','replacement'] as const)
@@ -523,8 +532,162 @@ for (const profile of [false,true]) test('owned interruption suppresses completi
   assert.equal(ended.completion,'interrupted');
   assert.equal(ended.release,'released');
   assert.equal(f.restores,profile ? 2 : 0);
-  assert.equal(f.messages.length,3);
+  assert.equal(f.messages.length,4); assert.match(f.messages[3].text,/הופסק/);
   assert.equal((await f.lookup('device:jessica-vacuum')).resource.owner,null);
+});
+
+for (const outcome of ['failed','interrupted','uncertain'] as const) test('terminal outcome before restoration: ' + outcome, async t => {
+  const f = await setup(t,{pair:true,profile:true});
+  const original = await f.start('clean');
+  // Exercise both paths against the same immutable launch. The stopped
+  // projection reads a copy before the live-event fixture claims delivery.
+  if (outcome === 'failed') await t.test('stopped blocked rooms require exact original owner, failed cycle, revision and post-restore readiness',
+    () => checkStoppedRecovery(f,original.correlation));
+  f.controls.ready = false;
+  f.controls.omitDock = true;
+  f.controls.historyOffset = 131;
+  f.controls.rowFields = { completed:false, cleaned_area:'0 m²', cleaning_time:'3 min',
+    ...(outcome === 'failed' ? {mop_pad:'Installed', blocked_rooms:{7:'Blocked by detected carpet',10:'Blocked by detected carpet'},
+      cleanup_method:'Default mode',multiple_cleaning_time:Math.floor(Date.now()/1000)+400,pet:false} : {}),
+    ...(outcome === 'interrupted' ? {interrupt_reason:'Cancelled'} : {}) };
+  f.controls.progressFields = {cleaned_area:0};
+  f.terminal();
+  t.mock.timers.tick(190_000);
+  if (outcome === 'failed') f.stateFrame({entity_id:entity,state:'error',last_updated:iso(),attributes:{
+    has_error:true,error:'Route',returning:true,docked:false,active_segments:null,selected_map_id:1,
+    task_status_device_observation:{value:0,source_read_at:iso()} }});
+  t.mock.timers.tick(35_000);
+  if (outcome === 'failed') {
+    f.controls.proof=false; f.controls.omitDock=false;
+    f.taskFrame('CHARGING',true,10);
+    await f.event();
+    assert.equal(f.messages.length,1);
+    f.controls.proof=true; f.controls.omitDock=true; f.controls.omitTaskEvents=true;
+    t.mock.timers.tick(7_000);
+  }
+  const result = await f.event();
+  assert.equal(factData(result).completion,outcome);
+  assert.notEqual(result.outcome.status,'success');
+  assert.equal(f.messages.length,2);
+  assert.equal(f.messages[1].to,target);
+  assert.match(f.messages[1].text, {failed:/נכשל/,interrupted:/הופסק/,uncertain:/לא ניתן לאמת/}[outcome]);
+  assert.equal(f.restores,0);
+  assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,original.correlation.owner);
+  const archive = await f.lookup(('operation:'+original.correlation.owner.operationId) as `operation:${string}`);
+  assert.equal(archive.version,'6');
+  assert.equal(archive.ownedCompletion.notification.proof.terminal.successful,false);
+  f.controls.omitDock = false;
+  await f.event();
+  assert.equal(f.messages.length,2);
+  assert.equal(f.restores,0);
+  f.controls.ready = true;
+  const final = factData(await f.event());
+  assert.equal(final.completion,outcome);
+  assert.equal(final.release,outcome==='uncertain'?'conflict':'released');
+  assert.equal(f.restores,outcome==='uncertain'?0:1);
+  assert.equal(f.messages.length,2);
+});
+
+test('terminal outcome with lost send acknowledgement retains the grant across restart', async t => {
+  const f = await setup(t,{home:true});
+  const original = await f.start('home');
+  f.terminal();
+  f.controls.rowFields = {completed:false,cleaned_area:'0 m²'};
+  f.loseAck();
+  await assert.rejects(f.event(),/reconciliation_required/);
+  await f.restart();
+  const result = await f.event();
+  assert.equal(factData(result).delivery,'unknown');
+  assert.equal(factData(result).completion,'uncertain');
+  assert.equal(f.messages.length,2);
+  assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,original.correlation.owner);
+});
+
+async function checkStoppedRecovery(f: Awaited<ReturnType<typeof setup>>, {owner,plan}: Session['correlation']) {
+  const keys = ['device:jessica-vacuum','operation:'+owner.operationId,'request:'+owner.requestKey,'under-test:'+plan.underTestId] as (keyof StateRecords)[];
+  const rows = await Promise.all(keys.map(async key => ({key,value:await f.lookup(key)})));
+  const prior = structuredClone(rows);
+  const base = fixture('.',()=>new Date()),registry = loadRegistry(base.registry), profile = plan.profile!;
+  const at = Date.now(), stamp = (s:number)=>new Date(at+s*1000).toISOString();
+  const priorHead = Math.floor(at/1000)-3600;
+  const row = {timestamp:Math.floor(at/1000)+130,completed:false,status:'Room cleaning',cleaning_time:'3 min',
+    cleaned_area:'0 m²',blocked_rooms:{7:'Blocked by detected carpet',10:'Blocked by detected carpet'}};
+  const history = {entity_id:COMPLETION_HISTORY_ENTITY,state:new Date(row.timestamp*1000).toISOString(),last_updated:stamp(406),
+    attributes:{'12-14 19:58':row,'12-14 17:00':{timestamp:priorHead}}};
+  const snapshot = (restored:boolean) => {
+    const observedAt=stamp(restored?422:418);
+    return {...base.evidence,map:{...base.evidence.map!,observedAt},status:{...base.evidence.status,observedAt,sourceUpdatedAt:observedAt},
+      taskStatus:{state:'completed',observedAt,sourceUpdatedAt:stamp(364)},
+      profile:{...profile,fields:profile.fields.map(field=>field.key!=='wetness'?field:
+        {...field,previous:restored?25:20,updatedAt:restored?stamp(420):stamp(-0.01)})}};
+  };
+  const readiness = {deviceEntity:registry.mapBinding.deviceEntity,observedAt:stamp(423),sourceReadAt:stamp(423),
+    state:'docked',task:0,charging:'charging',hasError:false,pendingTask:false,stationIdle:true};
+  const beforeRestore=snapshot(false),restored=snapshot(true);
+  const index = await f.lookup(('operation:'+owner.operationId) as `operation:${string}`);
+  const start = index.result.data;
+  assert(start && 'observation' in start && start.observation?.profileUpdatedAt);
+  beforeRestore.profile.fields.at(-1)!.updatedAt=start.observation.profileUpdatedAt.at(-1)!;
+  const evidence = {kind:'blocked-rooms' as const,registry,history,priorHead,readiness,beforeRestore,restored,now:at+423000};
+  const release = planStoppedJessicaRelease;
+  assert.throws(()=>release(rows));
+  assert.deepEqual(release(rows,undefined,{...evidence,restored:null}),[]);
+  for (const changed of [{completed:true},{blocked_rooms:{7:'Blocked'}},{blocked_rooms:{7:'Blocked',12:'Foreign'}},
+    {cleaned_area:'2 m²'},{interrupt_reason:'Cancelled'},{saved_map_id:2}]) {
+    assert.throws(()=>release(rows,undefined,{...evidence,history:{...history,attributes:{...history.attributes,'12-14 19:58':{...row,...changed}}}}));
+  }
+  const premature = {...beforeRestore.taskStatus,sourceUpdatedAt:stamp(60)};
+  assert.throws(()=>release(rows,undefined,{...evidence,beforeRestore:{...beforeRestore,taskStatus:premature},restored:{...restored,taskStatus:premature}}));
+  const edited = structuredClone(beforeRestore);edited.profile.fields.at(-1)!.updatedAt=stamp(410);
+  for (const change of [{beforeRestore:edited},{restored:beforeRestore},{readiness:{...readiness,stationIdle:false}},{priorHead:0}])
+    assert.throws(()=>release(rows,undefined,{...evidence,...change}));
+  assert.throws(()=>release(rows.slice(0,3),undefined,evidence));
+  assert.throws(()=>release(rows,{},evidence));
+  const writes = release(rows,undefined,evidence);
+  assert.deepEqual(writes.map(w=>w.key),['device:jessica-vacuum']);
+  const released = writes[0]!.after;
+  assert('resource' in released && released.resource.owner===null && released.resource.generation===owner.generation);
+  assert.deepEqual(rows,prior);
+}
+
+for (const conflict of ['none','interrupt','blocked','foreign']) test('dock before history preserves terminal outcome, conflict ' + conflict, async t => {
+  const f = await setup(t);
+  const run = await f.start('late-history');
+  if (conflict==='blocked' || conflict==='foreign')
+    f.controls.dockFields = {blocked_rooms:{[conflict==='blocked'?run.segment:12]:'Blocked by detected carpet'}};
+  f.terminal(); f.controls.proof = false;
+  f.taskFrame('CHARGING',true,run.segment);
+  await f.event();
+  assert.equal(f.messages.length,1);
+  t.mock.timers.tick(7_000);
+  f.controls.proof=true; f.controls.omitDock=true; f.controls.omitTaskEvents=true;
+  if (conflict==='interrupt') f.controls.rowFields = {completed:true,interrupt_reason:'Cancelled'};
+  const report = factData(await f.event());
+  assert.equal(report.completion,conflict==='none'?'inferred':conflict==='foreign'?'unknown':'uncertain');
+  assert.equal(f.messages.length,conflict==='foreign'?1:2);
+  if (conflict!=='none') {
+    if (conflict!=='foreign') assert.match(f.messages[1].text,/לא ניתן לאמת/);
+    assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,run.correlation.owner);
+  }
+});
+
+test('unknown result on independent task end without matching fresh history never releases', async t => {
+  const f = await setup(t), run = await f.start('missing-outcome');
+  f.terminal(); f.controls.proof = false;
+  f.controls.ready=false;
+  f.taskFrame('CHARGING', true, run.segment);
+  await f.event();
+  assert.equal(f.messages.length,1);
+  t.mock.timers.tick(60_000);
+  f.controls.ready=true;
+  const report = await f.event();
+  assert.equal(factData(report).completion,'uncertain');
+  assert.equal(f.messages.length,2);
+  assert.match(f.messages[1].text,/לא ניתן לאמת/);
+  assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,run.correlation.owner);
+  f.controls.proof = true;
+  await f.event();
+  assert.equal(f.messages.length,2);
 });
 
 test('profile restoration waits for delivery and readiness and releases once after readback', async t => {
@@ -758,7 +921,7 @@ test('a subscription gap permanently retires the original completion source', as
   await assert.rejects(source.onSubscribed(new AbortController().signal, () => {}), /source_already_bound/);
 });
 
-for (const fault of ['two-new-rows', 'changed-room', 'running-other-room-without-task-sample', 'history-room', 'interruption', 'current-room-pause', 'foreign-return',
+for (const fault of ['two-new-rows', 'changed-room', 'running-other-room-without-task-sample', 'history-room', 'foreign blocked room', 'current-room-pause', 'foreign-return',
   'rewritten-history', 'duration-exceeds-window', 'late-history-start', 'republished-impossible-duration', 'room-map-change',
   'malformed-reported-duration', 'same-room-replacement', 'restart-before-terminal']) {
   test('composite retains custody on ' + fault, { timeout: 20_000 }, async t => {
@@ -779,7 +942,7 @@ for (const fault of ['two-new-rows', 'changed-room', 'running-other-room-without
       f.controls.progressFields = { active_segments: [12], running: true, task_status_device_observation: undefined };
     }
     if (fault === 'history-room') f.controls.rowFields = { active_segments: [12] };
-    if (fault === 'interruption') f.controls.rowFields = { interrupt_reason: 'Cancelled' };
+    if (fault === 'foreign blocked room') f.controls.rowFields = { completed:false, blocked_rooms:{12:'Blocked by detected carpet'} };
     if (fault === 'late-history-start') { f.controls.historyOffset = 241; t.mock.timers.tick(300_000); }
     if (fault === 'duration-exceeds-window') f.controls.rowFields = { cleaning_time: '40 min' };
     if (fault === 'malformed-reported-duration') f.controls.rowFields = { cleaning_time: '-40 min' };
