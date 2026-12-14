@@ -49,7 +49,8 @@ export function createDomainCore(registryConfig: unknown, policyConfig: unknown)
       mapFingerprint: room || request.operation === 'rooms' ? registry.mapFingerprint : null,
       registryVersion: registry.version, policyVersion: authorization.policyVersion, requesterSubject: authorization.subject });
   }
-  function prepareExecute(raw: unknown, identity: unknown, evidence: DomainEvidence = {}, now = new Date()): ExecutePlan {
+  function prepareExecute(raw: unknown, identity: unknown, evidence: DomainEvidence = {}, now = new Date(),
+    owned?: { binding: import('./operation-state.js').OperationCorrelation; paused: boolean }): ExecutePlan {
     const request = parseExecuteRequest(raw), authorization = authorize(policy, identity, 'control');
     const scope = registry.underTest;
     let profile: Profile | undefined, homeGeometry: string | undefined;
@@ -117,6 +118,27 @@ export function createDomainCore(registryConfig: unknown, policyConfig: unknown)
         else if (!verified) requireCapability(registry, 'clean_settings', true);
         validateOptions(request.settings, evidence.options, now);
       }
+    } else if (owned) {
+      const { binding, paused } = owned, parent = binding.plan, operation = request.operation;
+      if (operation === 'resume' || paused && operation === 'pause') deny('VERIFICATION_UNAVAILABLE', 'precondition', 'Same-task resume is unavailable');
+      mapGeneration = assertFreshMap(registry, evidence.map, now);
+      if (parent.mapGeneration !== mapGeneration || parent.mapFingerprint !== registry.mapFingerprint ||
+          parent.underTestId && (!liveScope || parent.underTestId !== scope?.id)) deny('MAP_CHANGED','precondition','Original cleaning scope expired');
+      const home = parent.targetKind === 'home';
+      rooms = home ? [] : resolveRooms(registry, parent.rooms.map(room => room.slug));
+      if (!reviewedRooms(registry, rooms) || !isDeepStrictEqual(parent.rooms, rooms.map(({slug,segmentId}) => ({slug,segmentId}))))
+        deny('ROOM_MAP_MISMATCH','precondition','Original rooms changed');
+      const cap = registry.capabilities.find(item => item.name === operation);
+      const trial = liveScope && scope?.capability === operation && scope.subject === authorization.subject &&
+        (home ? 'reviewedGeometrySha256' in scope && scope.reviewedGeometrySha256 === parent.homeGeometrySha256 :
+          'rooms' in scope ? sameRooms(scope.rooms, rooms) : 'room' in scope && sameRooms([scope.room], rooms));
+      const verified = !home && cap?.support === 'verified' && (rooms.length === 1 ?
+        cap.verifiedRooms?.some(item => item.room === rooms[0]!.slug) : cap.verifiedRoomSets?.some(set => sameRooms(set.rooms, rooms)));
+      if (!trial && !verified) deny('CAPABILITY_UNSUPPORTED','precondition','Control scope not reviewed');
+      return freeze({ operation, controlOf: binding.owner.operationId, ...(paused ? { fromPause: true as const } : {}),
+        targetKind: null, rooms: parent.rooms, workflowId: null, settings: null, mapFingerprint: registry.mapFingerprint,
+        mapGeneration, registryVersion: registry.version, policyVersion: authorization.policyVersion, requesterSubject: authorization.subject,
+        underTestId: trial && scope ? scope.id : null, ...(parent.homeGeometrySha256 ? { homeGeometrySha256:parent.homeGeometrySha256 } : {}), roomTaskSignal: true });
     } else if (request.operation === 'pause' || request.operation === 'dock') {
       mapGeneration = assertFreshMap(registry, evidence.map, now);
       let status;
@@ -128,7 +150,7 @@ export function createDomainCore(registryConfig: unknown, policyConfig: unknown)
       });
       const cap = registry.capabilities.find(item => item.name === request.operation), first = rooms[0];
       const verified = rooms.length === 1 ? cap?.verifiedRooms?.some(item => item.room === first?.slug) : cap?.verifiedRoomSets?.some(set => sameRooms(set.rooms, rooms));
-      const canary = liveScope && scope?.capability === request.operation && 'subject' in scope && scope.subject === authorization.subject &&
+      const canary = liveScope && scope?.capability === request.operation && !('owned' in scope) && 'subject' in scope && scope.subject === authorization.subject &&
         ('rooms' in scope ? sameRooms(scope.rooms, rooms) : 'room' in scope && sameRooms([scope.room], rooms));
       if (!canary) requireCapability(registry, request.operation, true);
       if (!verified && !canary) deny('CAPABILITY_UNSUPPORTED', 'precondition', 'Active task is outside reviewed control scope');

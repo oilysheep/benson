@@ -19,7 +19,7 @@ import { createJessicaCompositeSource } from '../../../../../agents/jessica-vacu
 import { createHaDevice, restoreProfile } from '../../../../../agents/jessica-vacuum/lib/adapters/ha-device.js';
 import { loadRegistry } from '../../../../../agents/jessica-vacuum/lib/registry.js';
 import { createOperationState } from '../../../../../agents/jessica-vacuum/lib/operation-state.js';
-import { createJessicaCompletionEventEntry, resolveJessicaRoomAction } from '../../../../../agents/jessica-vacuum/lib/task.js';
+import { createJessicaCompletionEventEntry, cleaningControl, resolveJessicaRoomAction } from '../../../../../agents/jessica-vacuum/lib/task.js';
 import { createNativeJessicaState } from './state.js';
 import { createHaEventHostBinding, HA_EVENT_ENDPOINT } from '../../../benson-routing/adapters/openclaw/ha-event-host.js';
 import { createHaEventService } from '../../../benson-routing/adapters/openclaw/ha-event-service.js';
@@ -59,7 +59,7 @@ export function createJessicaToolEntry({ deviceFor = scope => createHaDevice(cre
     const identitiesPath = api.resolvePath('../../../../agents/reminder-service/config/recipients.json');
     const policyPath = api.resolvePath('../../../../agents/jessica-vacuum/config/policy.v2.json');
     const registryPath = api.resolvePath('../../../../agents/jessica-vacuum/config/registry.v1.json');
-    let startAuthority: Required<Pick<Parameters<typeof createJessicaExecutor>[0], 'assertStartCurrent' | 'hooks'>> | undefined;
+    let startAuthority: Required<Pick<Parameters<typeof createJessicaExecutor>[0], 'assertStartCurrent' | 'assertControlCurrent' | 'hooks'>> | undefined;
     const configured = api.registrationMode === 'full' ? completionAuthority(api.pluginConfig) : undefined;
     if (configured) {
       const signal = api.lifecycle.signal;
@@ -109,6 +109,7 @@ export function createJessicaToolEntry({ deviceFor = scope => createHaDevice(cre
         const expiresAt = Math.min(bound.notify.expiresAt, bound.reconcile.expiresAt);
         startAuthority = {
           hooks: { afterDispatchMarker: source.dispatch },
+          assertControlCurrent: source.assertControlCurrent,
           assertStartCurrent(requester, marked) {
             // The subscribed source rechecks notify. Neither grant may lapse during
             // the launch window. Later delivery and release keep their own fences.
@@ -277,7 +278,7 @@ export function createJessicaToolEntry({ deviceFor = scope => createHaDevice(cre
               throw new Error('jessica_policy_changed');
           },
           executor(context, source) {
-            const { request, rooms } = resolveJessicaRoomAction(loadRegistry(registryConfig), source.request);
+            const control = cleaningControl(source.request);
             if (!startAuthority) throw new Error('jessica_completion_authority_unavailable');
             if (!api.lifecycle.signal) throw new Error('jessica_plugin_lifecycle_unavailable');
             const pluginSignal = api.lifecycle.signal;
@@ -287,8 +288,27 @@ export function createJessicaToolEntry({ deviceFor = scope => createHaDevice(cre
                   !isDeepStrictEqual(loadPolicy(JSON.parse(readFileSync(policyPath, 'utf8'))), loadPolicy(policyConfig)))
                 throw new Error('jessica_policy_changed');
             } };
-            return createJessicaExecutor({ registryConfig, policyConfig,
-              store: createNativeJessicaState(api.runtime.state, authority),
+            const store = createNativeJessicaState(api.runtime.state, authority);
+            if (control) {
+              let device: ReturnType<typeof createHaDevice> | undefined;
+              return createJessicaExecutor({ registryConfig, policyConfig, store, ...startAuthority, driver: {
+                async read(guard) {
+                  if (!device) {
+                    const target = await createOperationState(store).controlTarget();
+                    if (!target || control === 'resume') throw new Error('jessica_control_scope_unavailable');
+                    const plan = target.binding.plan;
+                    device = deviceFor({ control, owned:true, home:plan.targetKind === 'home', segments:plan.rooms.map(room => room.segmentId) });
+                  }
+                  return device.read(guard);
+                },
+                dispatch(step, guard) {
+                  if (!device) throw new Error('jessica_control_unbound');
+                  return device.dispatch(step, guard);
+                },
+              } });
+            }
+            const { request, rooms } = resolveJessicaRoomAction(loadRegistry(registryConfig), source.request);
+            return createJessicaExecutor({ registryConfig, policyConfig, store,
               driver: deviceFor({ segments: rooms.map(r => r.segmentId), home: request.target.kind === 'home',
                   ...request.preferences ? { preferences: request.preferences, slugs: rooms.map(r => r.slug) } : {} }), ...startAuthority });
           },

@@ -10,6 +10,7 @@ export const OutcomeSchema = Type.Enum(['not_sent', 'accepted', 'preparing', 'st
 export const DispatchSchema = Type.Enum(['not_attempted', 'accepted', 'rejected', 'unknown']);
 export const ObservationSchema = object({ observedAt: Nonempty, sourceUpdatedAt: nullable(Nonempty), state: Nonempty,
   activeSegments: nullable(Type.Array(Positive)), currentSegment: nullable(Positive),
+  deviceTask: Type.Optional(object({ value: SafeInteger, sourceReadAt: Nonempty })),
   profileUpdatedAt: Type.Optional(Type.Array(Nonempty)),
   taskStatus: Type.Optional(object({ state: Nonempty, sourceUpdatedAt: Nonempty })),
   chargingStatus: Type.Optional(object({ value: Type.Enum(['charging', 'charging_completed']), sourceUpdatedAt: Nonempty })),
@@ -56,7 +57,7 @@ export const ResultSchema = object({ schemaVersion: Type.Literal('1'), status: T
   pendingContext: nullable(object({ version: Type.Literal('1'),
     clarificationId: Type.String({ pattern: '^[A-Za-z0-9_-]{1,64}$' }), expiresAt: Nonempty })) });
 export type Result = Static<typeof ResultSchema>;
-const PlanEvidenceSchema = Type.Object({ profile: Type.Optional(ProfileSchema), operation: Type.Enum(EXECUTE_OPERATIONS),
+const PlanEvidenceSchema = Type.Object({ controlOf: Type.Optional(Nonempty), profile: Type.Optional(ProfileSchema), operation: Type.Enum(EXECUTE_OPERATIONS),
   rooms: Type.Array(Type.Object({ slug: Nonempty, segmentId: Type.Optional(Positive) })), settings: nullable(SettingsSchema),
   roomTaskSignal: Type.Optional(Type.Boolean()), targetKind: Type.Optional(nullable(Type.Enum(['rooms', 'home']))),
   underTestId: Type.Optional(nullable(Nonempty)), reviewedHome: Type.Optional(Type.Literal(true)), homeGeometrySha256: Type.Optional(Nonempty) });
@@ -105,7 +106,10 @@ function assertActionSuccess(result: Result, data: ActionData, expected: unknown
     resume: { started: ['cleaning'] }, stop: { stopped: ['stopped', 'idle'] }, dock: { returning: ['returning'], docked: ['docked'] },
   };
   if (!allowed[plan.operation]?.[data.outcome]?.includes(o.state)) reject('Observed state does not prove the claimed outcome');
-  if (plan.operation === 'pause' && (data.outcome !== 'paused' || o.taskStatus?.state !== 'room_cleaning_paused')) reject('Pause requires a room-task pause signal');
+  if (plan.controlOf && (!o.deviceTask || !validBefore(o.deviceTask.sourceReadAt, o.observedAt) ||
+      o.deviceTask.value !== (plan.operation === 'pause' ? plan.homeGeometrySha256 ? 6 : 8 : 0)))
+    reject('Control requires a matching device task read');
+  if (plan.operation === 'pause' && !plan.homeGeometrySha256 && (data.outcome !== 'paused' || o.taskStatus?.state !== 'room_cleaning_paused')) reject('Pause requires a room-task pause signal');
   if (plan.operation === 'dock' && (data.outcome !== 'docked' || !o.chargingStatus)) reject('Dock requires a charging transition');
   if (data.outcome === 'completed' && data.completionEvidence === undefined) reject('Completion requires separate task evidence');
   if (plan.operation === 'clean' && data.outcome === 'started' && data.rooms.length &&

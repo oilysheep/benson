@@ -312,6 +312,7 @@ interface ObservedCleaning {
   dispatch: Dispatch; dispatchedAt: string; segments: number[]; baseline: CleaningHistory;
   unlocks: Map<string, { locked: string; restored: string } | null>;
   candidate?: { key: number; row: Readonly<Record<string, unknown>>; publishedAt: number; observedAt: string };
+  control?: Dispatch; controlSeen?: boolean;
   invalid: boolean; sequenceChanged?: boolean; serviceAt?: string; nativeStartAt?: string;
 }
 const lockedSelectors = { route: 'select.jesica_cleaning_route', frequency: 'select.jesica_self_clean_frequency' };
@@ -387,7 +388,7 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
       Date.parse(sourceAt) <= Date.parse(state.last_updated) && Date.parse(state.last_updated) <= Date.parse(at) &&
       now() - Date.parse(sourceAt) <= WARNING_EVENT_MAX_AGE_MS;
     if (run && Date.parse(at) >= Date.parse(run.dispatchedAt)) {
-      if (['unavailable','unknown','paused','error'].includes(String(state.state)) || a.has_error === true || interrupted(a) ||
+      if (['unavailable','unknown','error'].includes(String(state.state)) || state.state === 'paused' && !run.control || a.has_error === true || interrupted(a) ||
           a.scheduled_clean === true || (a.selected_map_id != null && a.selected_map_id !== registry.mapBinding.mapId) ||
           (a.selected_map != null && a.selected_map !== registry.mapBinding.mapName)) run.invalid = true;
       const currentTask = fresh && Date.parse(sourceAt) >= Date.parse(run.dispatchedAt) && task.value !== 0;
@@ -402,7 +403,7 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
         if (v !== undefined && (typeof v !== 'string' || v.toLowerCase().replaceAll(' ', '_') !== field.value))
           run.unlocks.set(lockedSelectors[field.key], null);
       }
-      if ((currentTask && a.paused === true) || ((currentTask || running) && conflictingRoom(a, run.segments))) run.invalid = true;
+      if ((currentTask && a.paused === true && !run.control) || ((currentTask || running) && conflictingRoom(a, run.segments))) run.invalid = true;
       if (a.rooms !== undefined) {
         try { assertFreshMap(registry, projectMap(state, at), new Date(at)); } catch { run.invalid = true; }
       }
@@ -414,12 +415,29 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
       if (event.kind === 'jessica.completion-event') idle = event;
     }
   }
+  function assertControlCurrent(active: Dispatch, phase: 'prepare'|'verified') {
+    if (!authority || authority.signal.aborted || !run || !run.serviceAt || run.invalid ||
+        (run.candidate && (phase === 'prepare' || !run.controlSeen || active.plan.operation === 'pause')) ||
+        run.dispatch.operationId !== active.plan.controlOf || run.dispatch.resourceGeneration !== active.resourceGeneration ||
+        !isDeepStrictEqual(run.dispatch.plan.rooms,active.plan.rooms) ||
+        (phase === 'verified' ? !run.controlSeen || run.control?.operationId !== active.operationId :
+          active.plan.fromPause ? run.control?.plan.operation !== 'pause' || !run.controlSeen : !!run.control))
+      fail('jessica_control_source_unavailable');
+    authority.assertCurrent();
+  }
   return {
+    assertControlCurrent,
     entityIds: [device, taskAlias, COMPLETION_HISTORY_ENTITY, SENSOR_FIELDS.chargingStatus, ...Object.values(lockedSelectors)],
     assertStartCurrent(requester: string, marked?: Dispatch) {
       if (!authority || !history || authority.signal.aborted || !subjects.has(requester))
         fail('jessica_completion_source_unavailable');
       authority.assertCurrent();
+      if (marked?.plan.controlOf) {
+        if (!run || run.invalid || run.candidate || run.control?.operationId !== marked.operationId || run.controlSeen ||
+            run.dispatch.operationId !== marked.plan.controlOf || run.dispatch.resourceGeneration !== marked.resourceGeneration)
+          fail('jessica_control_dispatch_unbound');
+        return;
+      }
       if (marked && (!run || run.invalid || run.dispatch.operationId !== marked.operationId ||
           run.dispatch.resourceGeneration !== marked.resourceGeneration || run.serviceAt || run.nativeStartAt || run.candidate))
         fail('jessica_completion_dispatch_unbound');
@@ -434,6 +452,12 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
     },
     dispatch(active: Dispatch) {
       idle = undefined;
+      if (active.plan.controlOf) {
+        assertControlCurrent(active,'prepare');
+        if (!run || !timestamp(active.dispatchStartedAt)) fail('jessica_control_marker_missing');
+        run.control = active; run.controlSeen = false;
+        return;
+      }
       if (run?.dispatch.operationId === active.operationId) { run.invalid = true; return; }
       run = undefined;
       if (!authority || authority.signal.aborted || !history || !subjects.has(active.requesterId) || !timestamp(active.dispatchStartedAt) ||
@@ -476,7 +500,7 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
         d.domain === 'dreame_vacuum' && d.service === 'vacuum_set_cleaning_sequence';
       if (run && d.domain === 'select') for (const id of Object.values(lockedSelectors))
         if (!targets.length || targets.includes('all') || targets.includes(id)) run.unlocks.set(id, null);
-      if (setting && (!run || run.candidate)) {
+      if (setting && (!run || run.candidate || run.controlSeen && !activityPending)) {
         if (run && d.service === 'vacuum_set_cleaning_sequence') run.sequenceChanged = true;
         readinessRevision++;
         return;
@@ -484,6 +508,13 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
       idle = undefined;
       activityBarrier(timestamp(raw.time_fired) ? Date.parse(raw.time_fired) : now()); activityPending = true; activeSeen = false;
       if (!run || !timestamp(raw.time_fired) || Date.parse(raw.time_fired) < Date.parse(run.dispatchedAt)) return;
+      if (run.control && !run.controlSeen && timestamp(run.control.dispatchStartedAt) &&
+          Date.parse(raw.time_fired) >= Date.parse(run.control.dispatchStartedAt) && Date.parse(raw.time_fired) <= now() &&
+          plain(raw.context) && typeof raw.context.user_id === 'string' && raw.context.user_id && raw.context.parent_id === null &&
+          d.domain === 'vacuum' && d.service === (run.control.plan.operation === 'dock' ? 'return_to_base' : run.control.plan.operation) &&
+          plain(body) && body.entity_id === device && Object.keys(body).length === 1) {
+        run.controlSeen = true; activeSeen = true; return;
+      }
       const repeats = run.dispatch.plan.profile?.repeats;
       const expectedRepeats = repeats?.length === 1 ? repeats[0] : repeats;
       if (!run.serviceAt && timestamp(raw.time_fired) && Date.parse(raw.time_fired) >= Date.parse(run.dispatchedAt) && Date.parse(raw.time_fired) <= now() &&
@@ -511,11 +542,11 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
           activityPending = false; activeSeen = false;
         } else if (d.completed !== true) { activityPending = true; activeSeen = false; }
         if (run && fired >= Date.parse(run.dispatchedAt)) {
-          if (interrupted(d) || conflictingRoom(d, run.segments) || /(?:CANCEL|INTERRUPT|ABORT|PAUS|FAIL|ERROR|STOP)/iu.test(String(d.status))) run.invalid = true;
+          if (conflictingRoom(d, run.segments) || !run.control && (interrupted(d) || /(?:CANCEL|INTERRUPT|ABORT|PAUS|FAIL|ERROR|STOP)/iu.test(String(d.status)))) run.invalid = true;
           if (d.completed === false && d.status === (run.segments.length ? 'SEGMENT_CLEANING' : 'CLEANING')) {
-            if (run.nativeStartAt && run.nativeStartAt !== at) run.invalid = true;
+            if (run.control || run.nativeStartAt && run.nativeStartAt !== at) run.invalid = true;
             run.nativeStartAt = at;
-          } else if (d.completed === false && /CLEANING/u.test(String(d.status))) run.invalid = true;
+          } else if (d.completed === false && /CLEANING/u.test(String(d.status)) && !(run.control && /PAUSED/u.test(String(d.status)))) run.invalid = true;
         }
       } else if (event.event_type === 'state_changed' && Object.values(lockedSelectors).includes(d.entity_id)) {
         if (!run || fired < Date.parse(run.dispatchedAt)) return null;
@@ -550,7 +581,7 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
     },
     async readEvidence(input: { request: string; source: { ref: string; inputId: string } }, binding: OwnedRoom, observed: Observation | null | undefined) {
       const bound = authority, active = run, first = active?.candidate;
-      if (!bound || bound.signal.aborted || !active || active.invalid || !first || !observed || observed.state !== 'cleaning' ||
+      if (!bound || bound.signal.aborted || !active || active.control || active.invalid || !first || !observed || observed.state !== 'cleaning' ||
           (active.segments.length ? !matchesSegments(observed.activeSegments, active.segments) :
             !observed.homeTask || observed.homeTask.geometrySha256 !== binding.plan.homeGeometrySha256) || active.dispatch.operationId !== binding.owner.operationId ||
           active.dispatch.resourceGeneration !== binding.owner.generation || active.dispatch.requestHash !== binding.requestHash ||
@@ -559,7 +590,7 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
       const snapshot = projectCompletionHistory(await readEntity(COMPLETION_HISTORY_ENTITY, bound), now());
       recordHistory(active, snapshot, new Date(now()).toISOString());
       const { key, row } = first, mapId = registry.mapBinding.mapId;
-      if (active.invalid || !history || !isDeepStrictEqual(history.rows, snapshot.rows) || key !== Math.max(...snapshot.rows.keys()) ||
+      if (active.invalid || active.control || !history || !isDeepStrictEqual(history.rows, snapshot.rows) || key !== Math.max(...snapshot.rows.keys()) ||
           first.publishedAt <= active.baseline.updatedAt || row.completed !== true || row.status !== (active.segments.length ? 'Room cleaning' : 'Cleaning') || interrupted(row) ||
           conflictingRoom(row, active.segments) || (row.saved_map_id != null && row.saved_map_id !== mapId)) return null;
       const duration = row.cleaning_time;
@@ -582,13 +613,13 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
       if (!completionIdentityValid(proof, binding.createdAt)) return null;
       const assertCurrent = (value: unknown) => {
         bound.signal.throwIfAborted(); bound.assertCurrent();
-        if (run !== active || active.invalid || !history || !isDeepStrictEqual(snapshot.rows, history.rows) || !isDeepStrictEqual(value, proof))
+        if (run !== active || active.invalid || active.control || !history || !isDeepStrictEqual(snapshot.rows, history.rows) || !isDeepStrictEqual(value, proof))
           fail('jessica_completion_witness_changed');
       };
       assertCurrent(proof); return { proof: freeze(proof), assertCurrent };
     },
     async readReadiness() {
-      if (!authority || activityPending) return null;
+      if (!authority || activityPending || run?.control && (!run.controlSeen || run.invalid)) return null;
       const revision = readinessRevision;
       const [vacuum, charge] = await Promise.all([readEntity(device, authority), readEntity(SENSOR_FIELDS.chargingStatus, authority)]);
       const observedAt = new Date(now()).toISOString();

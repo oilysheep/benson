@@ -27,7 +27,7 @@ export function renderJessicaDomainResult(raw: AnyDomainResult, options: { langu
   const value = validateDomainResultEnvelope(raw);
   // Native Response preparation re-renders the action entry's start facts;
   // neither Main wording nor docked/completed observations prove completion.
-  if (value.domain === 'jessica-vacuum' && value.executionMode === 'deterministic' && value.operation === 'clean' &&
+  if (value.domain === 'jessica-vacuum' && value.executionMode === 'deterministic' && ['clean','pause','stop','dock','resume'].includes(value.operation ?? '') &&
     options.language === 'he' && value.pendingContext === null && !value.warnings.length && !value.evidence.gaps.length) {
     try {
       // The retained action witness owns Plan-dependent semantic validation.
@@ -37,9 +37,13 @@ export function renderJessicaDomainResult(raw: AnyDomainResult, options: { langu
         warnings: value.warnings, error: value.failures.domain, pendingContext: null }, 'start_presentation_invalid');
       if (facts.status === 'success') {
         const data = facts.data;
-        if (!data || !('appliedSettings' in data) || data.outcome !== 'started' || (!data.rooms.length && !data.observation?.homeTask) ||
+        if (!data || !('appliedSettings' in data) || !facts.verified || data.dispatch !== 'accepted' ||
+          (facts.operation === 'clean' ? data.outcome !== 'started' || (!data.rooms.length && !data.observation?.homeTask) :
+            facts.operation === 'pause' ? data.outcome !== 'paused' || data.observation?.state !== 'paused' :
+            facts.operation === 'dock' ? data.outcome !== 'docked' || data.observation?.state !== 'docked' || !data.observation.chargingStatus :
+            facts.operation !== 'stop' || data.outcome !== 'stopped' || !['idle','stopped'].includes(data.observation?.state ?? '')) ||
           Object.keys(data.appliedSettings).length || value.facts.verificationScope.length !== 1 ||
-          value.facts.verificationScope[0] !== (data.rooms.length ? 'room_cleaning_start' : 'home_cleaning_start') || value.effects.status !== 'known' ||
+          value.facts.verificationScope[0] !== (facts.operation !== 'clean' ? data.outcome : data.rooms.length ? 'room_cleaning_start' : 'home_cleaning_start') || value.effects.status !== 'known' ||
           value.effects.refs.length !== 1 || value.effects.refs[0] !== data.operationId ||
           value.effects.reconciliation.required || value.uncertainty.length || value.failures.handling !== null) return unsupported('unsupported_start_facts');
       } else if (facts.status !== 'failure' || facts.verified !== false || !facts.error || value.facts.verificationScope.length ||
@@ -81,6 +85,17 @@ const rendered = (text: string, pending: unknown = null): Presentation => freeze
 const text = (value: unknown): value is string => typeof value === 'string' && !!value.trim();
 /** The deterministic action entry supplies domain-validated start facts only. */
 export function renderJessicaStartText(value: import('./results.js').Result): string {
+  if (value.operation !== 'clean') {
+    if (value.status !== 'success') {
+      if (value.error?.sideEffects !== 'none') return 'לא הצלחתי לאמת את הפעולה. ייתכן שהיא בוצעה. לא אנסה שוב אוטומטית.';
+      if (value.operation === 'resume') return 'לא ניתן לוודא שג׳סיקה תמשיך את אותה משימה. לא שלחתי פקודת התחלה.';
+      return 'לא ניתן לאמת שהפעולה זמינה לניקוי הנוכחי. לא שלחתי פקודה.';
+    }
+    if (value.operation === 'pause') return 'ג׳סיקה השהתה את הניקוי.';
+    if (value.operation === 'stop') return 'ג׳סיקה עצרה את הניקוי. חזרה לעמדה לא אומתה.';
+    if (value.operation === 'dock') return 'הניקוי הופסק וג׳סיקה חזרה לעמדת הטעינה.';
+    throw new Error('jessica_control_presentation_unsupported');
+  }
   if (value.status === 'success') {
     const data = value.data;
     if (data && 'rooms' in data && 'outcome' in data && data.outcome === 'started') {

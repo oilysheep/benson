@@ -12,7 +12,7 @@ import { DeviceStepSchema, type JessicaDevice, type InvocationAuthority, type De
 import { createHaReader, type HaTransport } from './ha-transport.js';
 
 interface DispatchScope { readonly restoring?: Profile; readonly preferences?: Preferences; readonly slugs?: readonly string[]; readonly segments: readonly number[]; readonly suction?: Settings['suction'];
-  readonly control?: 'pause' | 'dock'; readonly pauseSets?: readonly (readonly number[])[]; readonly home?: boolean }
+  readonly control?: 'pause' | 'dock' | 'stop'; readonly owned?: boolean; readonly pauseSets?: readonly (readonly number[])[]; readonly home?: boolean }
 const EntitySignal = Type.Object({ entity_id: Nonempty, state: Nonempty, last_updated: Nonempty });
 const SuctionEntity = Type.Object({ ...EntitySignal.properties, state: SuctionSchema, attributes: Type.Object({ options: Type.Array(SuctionSchema) }) });
 const HomeTask = object({ value: SafeInteger, source_read_at: Nonempty });
@@ -200,7 +200,9 @@ export async function restoreProfile(transport: HaTransport, registry: Registry,
 
 export function createHaDevice(transport: HaTransport, scope: DispatchScope, clock = () => new Date()): JessicaDevice {
   const reviewed = structuredClone(scope);
-  if (reviewed.home ? reviewed.segments.length !== 0 || reviewed.suction !== undefined || reviewed.control !== undefined || (reviewed.pauseSets?.length ?? 0) !== 0 : !validIds(reviewed.segments)) throw new Error('Reviewed Jessica dispatch scope is invalid');
+  if (reviewed.owned && (!reviewed.control || reviewed.suction || reviewed.preferences || reviewed.pauseSets) ||
+      !reviewed.owned && reviewed.control === 'stop') throw new Error('Invalid owned control scope');
+  if (reviewed.home ? reviewed.segments.length !== 0 || reviewed.suction !== undefined || !reviewed.owned && reviewed.control !== undefined || (reviewed.pauseSets?.length ?? 0) !== 0 : !validIds(reviewed.segments)) throw new Error('Reviewed Jessica dispatch scope is invalid');
   if (reviewed.suction !== undefined) decode(SuctionSchema, reviewed.suction, 'suction_scope_invalid');
   if (reviewed.pauseSets?.some(set => reviewed.control !== 'pause' || set.length < 2 || !validIds(set) || !set.every(id => reviewed.segments.includes(id)))) throw new Error('Reviewed Jessica pause scope is invalid');
   if (reviewed.preferences) {
@@ -241,6 +243,10 @@ export function createHaDevice(transport: HaTransport, scope: DispatchScope, clo
     }
     const observedAt = clock().toISOString();
     let home: Pick<DeviceSnapshot, 'taskDevice' | 'homeGeometry'> = {};
+    if (reviewed.owned && !reviewed.home) {
+      const t = decode(HomeTask, state.attributes.task_status_device_observation, 'control_task_invalid');
+      home.taskDevice = { value:t.value, sourceReadAt:t.source_read_at };
+    }
     if (reviewed.home) {
       const t = decode(HomeTask, state.attributes.task_status_device_observation, 'home_task_invalid');
       const g = decode(Geometry, state.attributes.selected_map_geometry_observation, 'home_geometry_invalid');
@@ -261,7 +267,12 @@ export function createHaDevice(transport: HaTransport, scope: DispatchScope, clo
   }, async dispatch(raw, guard) {
     const step = decode(DeviceStepSchema, raw, 'jessica_step_invalid');
     let path: string, body: object;
-    if (step.kind === 'setting' && step.name === 'profile') {
+    if (reviewed.owned) {
+      if (step.kind !== 'command' || step.operation !== reviewed.control || step.targetKind !== null || step.repeats ||
+          !isDeepStrictEqual(step.segments,reviewed.segments)) throw new Error('Wrong active task');
+      const service = { pause:'pause', dock:'return_to_base', stop:'stop' }[step.operation];
+      path = '/api/services/vacuum/' + service; body = { entity_id: VACUUM_ENTITY };
+    } else if (step.kind === 'setting' && step.name === 'profile') {
       const { key, segment, value } = step.value;
       if (!approved?.fields.some(f => f.key === key && f.segment === segment && isDeepStrictEqual(f.value, value)))
         throw new Error('Unapproved setting');

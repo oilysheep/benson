@@ -10,7 +10,7 @@ export const CLEAN_START_WINDOW_MS = 240_000;
 
 type FreshObservation = Observation & { sourceUpdatedAt: string };
 export type Verdict = { kind: 'pending' | 'mismatch'; observation?: FreshObservation } |
-  { kind: 'verified'; observation: FreshObservation; outcome: 'started' | 'paused' | 'docked' | null;
+  { kind: 'verified'; observation: FreshObservation; outcome: 'started' | 'paused' | 'docked' | 'stopped' | null;
     taskStatus: NonNullable<DeviceSnapshot['taskStatus']> | null; settings: Settings; settingSources: DeviceSnapshot['settingSources'] };
 const time = (value: string | null | undefined): value is string => typeof value === 'string' && Number.isFinite(Date.parse(value));
 const freshRead = (value: string | undefined, now: Date, age = 90_000): value is string => time(value) &&
@@ -59,17 +59,26 @@ export function preconditions(plan: ExecutePlan, evidence: DeviceSnapshot, now: 
       if (!['idle', 'docked'].includes(before.state) || plan.targetKind !== 'home' && !idle || plan.roomTaskSignal && evidence.taskStatus?.state !== 'completed') deny('CONFLICT_ACTIVE_TASK', 'precondition', 'Vacuum already has an active task');
       break;
     }
-    case 'resume': case 'stop': deny('VERIFICATION_UNAVAILABLE', 'precondition', 'Reliable task correlation or stop verification is unavailable');
-    case 'pause': case 'dock': {
-      const task = evidence.taskStatus;
+    case 'resume': deny('VERIFICATION_UNAVAILABLE', 'precondition', 'Reliable task correlation or stop verification is unavailable');
+    case 'stop': case 'pause': case 'dock': {
+      const task = evidence.taskStatus, home = !!plan.homeGeometrySha256;
+      if (plan.operation === 'stop' && !plan.controlOf) deny('VERIFICATION_UNAVAILABLE','precondition','Owned cleaning required');
+      if (plan.controlOf) {
+        const d = evidence.taskDevice, expected = home ? (plan.fromPause ? 6 : 1) : (plan.fromPause ? 8 : 3);
+        if (!d || d.value !== expected || !freshRead(d.sourceReadAt, now) || Date.parse(d.sourceReadAt) > Date.parse(before.sourceUpdatedAt) ||
+            (home ? !homeGeometryMatches(plan,evidence,now,registry) || !!before.activeSegments?.length :
+              !before.activeSegments || !sameIds(before.activeSegments, plan.rooms.map(r=>r.segmentId))))
+          deny('STATE_UNVERIFIED','precondition','No matching current device task');
+      }
       for (const name of ['area', 'time'] as const) {
         const signal = name === 'area' ? evidence.currentArea : evidence.currentTime;
         if (signal && task && freshSignal(signal, now) && signal.value > 0 && Date.parse(signal.sourceUpdatedAt) > Date.parse(task.sourceUpdatedAt)) {
           progress = { name, ...signal }; break;
         }
       }
-      if (before.state !== 'cleaning' || !before.activeSegments || !sameIds(before.activeSegments, plan.rooms.map(room => room.segmentId)) ||
-        task?.state !== 'room_cleaning' || !freshSignal(task, now, 600_000) || !progress) deny('STATE_UNVERIFIED', 'precondition', 'Fresh active room cleaning is not proved');
+      if (before.state !== (plan.fromPause ? 'paused' : 'cleaning') || !home && (!before.activeSegments || !sameIds(before.activeSegments, plan.rooms.map(room => room.segmentId))) ||
+        !task || !home && task.state !== (plan.fromPause ? 'room_cleaning_paused' : 'room_cleaning') ||
+        (!plan.controlOf && !freshSignal(task, now, 600_000)) || !plan.fromPause && !progress) deny('STATE_UNVERIFIED', 'precondition', 'Fresh active room cleaning is not proved');
       if (plan.operation === 'dock' && (!freshSignal(evidence.chargingStatus, now, 600_000) || evidence.chargingStatus?.value !== 'not_charging')) deny('STATE_UNVERIFIED', 'precondition', 'Robot is not independently proved away from the charger');
       break;
     }
@@ -87,7 +96,7 @@ export function preconditions(plan: ExecutePlan, evidence: DeviceSnapshot, now: 
     taskStatus: plan.roomTaskSignal ? evidence.taskStatus ?? null : null, progress,
     chargingStatus: plan.operation === 'dock' ? evidence.chargingStatus ?? null : null,
     settings: evidence.settings ?? {}, settingSources: evidence.settingSources ?? null,
-    ...(plan.targetKind === 'home' ? { taskDevice: evidence.taskDevice ?? null, homeGeometry: evidence.homeGeometry ?? null } : {}) };
+    ...(plan.targetKind === 'home' || plan.controlOf ? { taskDevice: evidence.taskDevice ?? null, homeGeometry: evidence.homeGeometry ?? null } : {}) };
 }
 export function changedFields(profile: NonNullable<ExecutePlan['profile']>) {
   return profile.fields.filter(f => !isDeepStrictEqual(f.value, f.previous));
@@ -126,14 +135,14 @@ export function baselineMatches(active: Active, evidence: DeviceSnapshot): boole
     (['suction', 'mode', 'wetness'] as const).every(name => active.plan.settings?.[name] === undefined ||
       evidence.settings?.[name] === before.settings[name] && evidence.settingSources?.[name]?.sourceUpdatedAt === before.settingSources?.[name]?.sourceUpdatedAt) &&
     (!active.plan.roomTaskSignal || evidence.taskStatus?.state === before.taskStatus?.state && evidence.taskStatus?.sourceUpdatedAt === before.taskStatus?.sourceUpdatedAt) &&
-    (!['pause', 'dock'].includes(active.plan.operation) || progress?.value === before.progress?.value && progress?.sourceUpdatedAt === before.progress?.sourceUpdatedAt) &&
+    (active.plan.fromPause || !['pause', 'dock','stop'].includes(active.plan.operation) || progress?.value === before.progress?.value && progress?.sourceUpdatedAt === before.progress?.sourceUpdatedAt) &&
     (active.plan.operation !== 'dock' || evidence.chargingStatus?.value === before.chargingStatus?.value && evidence.chargingStatus?.sourceUpdatedAt === before.chargingStatus?.sourceUpdatedAt);
 }
 export function verifyStep(active: Active, step: DeviceStep, evidence: DeviceSnapshot, now: Date, registry: Registry): Verdict {
   let after: FreshObservation;
   try { after = observation(evidence, now); } catch (error) { if (error instanceof DomainError) return { kind: 'pending' }; throw error; }
   const pending: Verdict = { kind: 'pending', observation: after };
-  const verified = (outcome: 'started' | 'paused' | 'docked' | null, observed = after): Verdict => ({ kind: 'verified', observation: observed,
+  const verified = (outcome: Extract<Verdict, { kind: 'verified' }>['outcome'], observed = after): Verdict => ({ kind: 'verified', observation: observed,
     outcome, taskStatus: evidence.taskStatus ?? null, settings: evidence.settings ?? {}, settingSources: evidence.settingSources ?? null });
   const dispatchedAt = active.dispatchStartedAt;
   if (!time(dispatchedAt)) return pending;
@@ -160,6 +169,21 @@ export function verifyStep(active: Active, step: DeviceStep, evidence: DeviceSna
     return evidence.settings?.[step.name] === step.value ? verified(null) : { kind: 'mismatch', observation: after };
   }
   if (!time(active.before.sourceUpdatedAt) || Date.parse(after.sourceUpdatedAt) <= Date.parse(active.before.sourceUpdatedAt)) return pending;
+  if (active.plan.controlOf) {
+    const d = evidence.taskDevice, home = !!active.plan.homeGeometrySha256;
+    try { assertFreshMap(registry, evidence.map, now); } catch { return { kind:'mismatch', observation:after }; }
+    if (home && !homeGeometryMatches(active.plan, evidence, now, registry) || evidence.error ||
+        after.activeSegments?.length && !sameIds(after.activeSegments, step.segments)) return { kind:'mismatch', observation:after };
+    if (!d || !active.before.taskDevice || !freshRead(d.sourceReadAt,now) ||
+        Date.parse(d.sourceReadAt) <= Math.max(Date.parse(dispatchedAt),Date.parse(active.before.taskDevice.sourceReadAt)) ||
+        Date.parse(d.sourceReadAt) > Date.parse(after.sourceUpdatedAt)) return pending;
+    after.deviceTask = d;
+    if (step.operation === 'pause') {
+      if (d.value !== (home ? 6 : 8) || after.state !== 'paused') return pending;
+      if (home) return verified('paused');
+    } else if (d.value !== 0 || after.activeSegments?.length || evidence.taskStatus?.state !== 'completed') return pending;
+    else if (step.operation === 'stop') return ['idle','stopped'].includes(after.state) ? verified('stopped') : pending;
+  }
   switch (step.operation) {
     case 'clean': {
       if (after.state !== 'cleaning') return pending;

@@ -127,6 +127,21 @@ test('device reads bind selector, task, progress, charging and home geometry to 
   await assert.rejects(read({segments:[10]}));
 });
 
+test('owned command posts only the exact scoped interruption and never a start', async () => {
+  const f = fixture(), guard = {...f.authority, async assertMutationCurrent() {}};
+  for (const segments of [[],[10],[8,7],[10,8,7]]) for (const operation of ['pause','stop','dock'] as const) {
+    const paths: string[] = [];
+    const driver = createHaDevice({ async get() { throw Error('unexpected get'); }, async post(path,body) {
+      paths.push(path); assert.deepEqual(body,{entity_id:'vacuum.jesica_jesica'}); return {accepted:true};
+    } }, {segments,home:!segments.length,owned:true,control:operation});
+    const step = {kind:'command' as const,operation,targetKind:null,segments,workflowId:null};
+    await assert.rejects(driver.dispatch({...step,segments:[999]},guard));
+    for (const other of ['clean','resume'] as const) await assert.rejects(driver.dispatch({...step,operation:other},guard));
+    await driver.dispatch(step,guard);
+    assert.deepEqual(paths,['/api/services/vacuum/'+(operation === 'dock' ? 'return_to_base' : operation)]);
+  }
+});
+
 test('home, suction and controls issue only the reviewed POST and target set', async () => {
   const f = fixture(), posts: {path:string; body:unknown}[] = [];
   const guard = {...f.authority, async assertMutationCurrent() {}};

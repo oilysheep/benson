@@ -58,13 +58,13 @@ type Grant = { authorityRef: string; authorityRevision: string; expiresAt: numbe
 type Config = { completionAuthority?: { subject: string; sourceRef: string; notify: Grant; reconcile?: Grant; family?: { subject: string; notify: Grant; reconcile: Grant }[] } };
 type Session = { correlation: Extract<OperationCorrelation,{version:'2'}>; segment: number; dispatchedAt: string; published?: boolean; startAt?: string };
 type Fields = Record<string, unknown>;
-type Controls = { lockedRoute?: boolean; resetRoute?: boolean; editBetweenWrites?: boolean; loseRestoreAck?: boolean; editDuringRestore?: boolean; ready: boolean | 'stale' | 'revoke-during-read'; proof: boolean; duringRead?: () => void; historyOffset?: number } &
+type Controls = { controlFault?: 'missing' | 'replacement' | 'expire'; lockedRoute?: boolean; resetRoute?: boolean; editBetweenWrites?: boolean; loseRestoreAck?: boolean; editDuringRestore?: boolean; ready: boolean | 'stale' | 'revoke-during-read'; proof: boolean; duringRead?: () => void; historyOffset?: number } &
   Partial<Record<'omitTaskEvents' | 'resetProgress' | 'remapRoom' | 'extraRow' | 'rewriteRow' | 'republish' | 'omitDock' | 'dockFirst', boolean>> &
   Partial<Record<'progressFields' | 'returningFields' | 'terminalFields' | 'rowFields',Fields>>;
 
 // Only the host I/O ports are fixtures. Register the ordinary entries, execute their
 // native callbacks, and reopen the pinned SDK store for each durable-state assertion.
-async function setup(t: TestContext, { allowRelease = true, configure, startService = true, useShippedEntry = false, pair = false, profile = false, home = false, denyNotify = false, expectedPeer = target }: { expectedPeer?: string; pair?: boolean; profile?: boolean; home?: boolean; denyNotify?: boolean; allowRelease?: boolean; configure?: (config: Config) => void; startService?: boolean; useShippedEntry?: boolean } = {}) {
+async function setup(t: TestContext, { allowRelease = true, configure, startService = true, useShippedEntry = false, pair = false, stopTrial = false, profile = false, home = false, denyNotify = false, expectedPeer = target }: { expectedPeer?: string; pair?: boolean; stopTrial?: boolean; profile?: boolean; home?: boolean; denyNotify?: boolean; allowRelease?: boolean; configure?: (config: Config) => void; startService?: boolean; useShippedEntry?: boolean } = {}) {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const dir = mkdtempSync(join(isolated, 'domain-'));
   const registered = { hooks: [], typedHooks: [] as {hookName: string; pluginId: string; handler():void}[], plugins: [] };
@@ -92,7 +92,17 @@ async function setup(t: TestContext, { allowRelease = true, configure, startServ
   const writePolicy = (value: unknown) => writeFileSync(join(dir, 'policy.v2.json'), JSON.stringify(value));
   let route = 'standard', updated = iso(), wetness = 14, wetAt = iso();
   const geometry = 'a'.repeat(64);
-  if (home) {
+  if (stopTrial && home) {
+    Object.assign(f.registry.capabilities.find(cap => cap.name === 'clean_home')!, {
+      support:'verified', observedAt:iso(), reviewedGeometrySha256:geometry });
+    f.registry.underTest = { id:'home-stop-test', subject, capability:'stop', reviewedGeometrySha256:geometry,
+      maxDispatches:1, expiresAt:new Date(Date.now()+900_000).toISOString() };
+    writeFileSync(join(dir,'registry.v1.json'),JSON.stringify(f.registry));
+  } else if (stopTrial) {
+    f.registry.underTest = { id:'stop-test', subject, rooms:['living_room','hallway'], owned:true, capability:'stop',
+      maxDispatches:1, expiresAt:new Date(Date.now()+900_000).toISOString() };
+    writeFileSync(join(dir,'registry.v1.json'),JSON.stringify(f.registry));
+  } else if (home) {
     f.registry.underTest = { id:'home-test', subject, capability:'clean_home', reviewedGeometrySha256:geometry,
       maxDispatches:1, expiresAt:new Date(Date.now()+900_000).toISOString() };
     writeFileSync(join(dir,'registry.v1.json'),JSON.stringify(f.registry));
@@ -126,7 +136,7 @@ async function setup(t: TestContext, { allowRelease = true, configure, startServ
     lifecycle: { signal: lifetime.signal, onDispose(fn: () => void) { lifetime.signal.addEventListener('abort', fn, { once: true }); } },
     resolvePath(path: string) {
       if (path.endsWith('manifest.json')) return resolve('integrations/openclaw/patches/tool-execution-receipts/manifest.json');
-      if (path.endsWith('registry.v1.json')) return profile || home ? join(dir,'registry.v1.json') : resolve('agents/jessica-vacuum/config/registry.v1.json');
+      if (path.endsWith('registry.v1.json')) return profile || home || stopTrial ? join(dir,'registry.v1.json') : resolve('agents/jessica-vacuum/config/registry.v1.json');
       assert(['recipients.json', 'policy.v2.json'].includes(basename(path))); return join(dir, basename(path));
     },
     runtime: { config: { current(options?: {clone?: boolean}) { return options?.clone ? structuredClone(publishedConfig) : publishedConfig; } }, state: { openKeyedStore: open }, channel: { runtimeContexts: {
@@ -179,14 +189,14 @@ async function setup(t: TestContext, { allowRelease = true, configure, startServ
       washing: !controls.ready, washing_paused: false, drying: false, returning_to_wash: false, returning_to_wash_paused: false,
       returning_paused: false, scheduled_clean: false } };
   }
-  let restores = 0;
+  let restores = 0, interrupted = false;
   const calls = { sockets: 0, credentials: 0 };
   const completionIO: IO = { async loadSocket() { calls.sockets++; return Socket as unknown as Awaited<ReturnType<NonNullable<IO['loadSocket']>>>; }, async readCredential() { calls.credentials++; return 'synthetic-only'; },
     observe(value) { nextResult?.resolve(value); }, transport: {
     async post(path, input, guard) {
       await guard.assertMutationCurrent(); guard.assertCurrent();
       restores++;
-      assert.equal(messages().length,2);
+      assert.equal(messages().length,interrupted ? 3 : 2);
       t.mock.timers.tick(10);
       if (restores === 1) {
         assert.equal(path,'/api/services/number/set_value');
@@ -235,10 +245,11 @@ async function setup(t: TestContext, { allowRelease = true, configure, startServ
         homeGeometry:{sha256:geometry,mapId:1,deviceMapListReadAt:iso(),savedMapLoadedAt:iso(),
         visibleSegmentIds:f.registry.rooms.filter(r=>r.enabled).map(r=>r.segmentId),hiddenSegmentIds:[3,9,15,17],
         noGoCount:1,noMopCount:0,virtualWallCount:5}} : {}),
-      ...(profile ? {profile:{version:'1' as const,preferences:scope.preferences!,
+      ...(profile && !scope.control ? {profile:{version:'1' as const,preferences:scope.preferences!,
       fields:[{key:'route' as const,segment:null,value:'quick',previous:route,updatedAt:updated},
         {key:'wetness' as const,segment:null,value:20,previous:wetness,updatedAt:wetAt}]}} : {}), map: { ...device.map!, observedAt: iso() } }; },
     async dispatch(step, guard) {
+      if (scope.control && controls.controlFault === 'expire') t.mock.timers.tick(900_001);
       await guard.assertMutationCurrent(); guard.assertCurrent();
       if (step.kind === 'setting' && profile) {
         t.mock.timers.tick(10);
@@ -250,6 +261,19 @@ async function setup(t: TestContext, { allowRelease = true, configure, startServ
       const held = await lookup('device:jessica-vacuum');
       t.mock.timers.tick(10);
       assert('correlation' in held && held.correlation?.version === '2');
+      if (scope.control) {
+        assert.equal(step.operation,scope.control); interrupted = true;
+        if (controls.controlFault !== 'missing') frame(3,'call_service',{domain:'vacuum',service:scope.control === 'dock' ? 'return_to_base' : scope.control,
+          service_data:{entity_id:entity}},iso(),{user_id:'offline-user',parent_id:null});
+        t.mock.timers.tick(10);
+        if (controls.controlFault === 'replacement') serviceFrame('start', { entity_id:entity });
+        const paused = scope.control === 'pause', stopped = scope.control === 'stop';
+        device.status = { observedAt:iso(),sourceUpdatedAt:iso(),state:paused ? 'paused' : stopped ? 'idle' : 'docked',activeSegments:paused ? segments : [],currentSegment:null };
+        device.taskDevice = {value:paused ? 8 : 0,sourceReadAt:iso()};
+        device.taskStatus = {state:paused ? 'room_cleaning_paused' : 'completed',observedAt:iso(),sourceUpdatedAt:iso()};
+        if (!paused && !stopped) device.chargingStatus = {value:'charging',observedAt:iso(),sourceUpdatedAt:iso()};
+        return {accepted:true};
+      }
       sessions.push({ correlation: held.correlation, segment, dispatchedAt: iso() });
       if (controls.lockedRoute) updated = iso();
       if (!controls.omitTaskEvents) {
@@ -270,8 +294,15 @@ async function setup(t: TestContext, { allowRelease = true, configure, startServ
     reportFailure(error: unknown) { serviceFailures.push(error instanceof Error ? error.message : String(error)); nextResult?.reject(error); }, clearFailure() {} } };
   t.after(() => { service?.stop?.(ctx); lifetime.abort(); });
   if (startService) await service!.start(ctx);
-  async function start(id: string, peer = target) {
-    const command = home ? 'נקי את כל הבית' : profile ? request + ' עם מסלול מהיר, רטיבות 20' : pair ? 'נקי את הסלון ואת המסדרון' : request;
+  async function start(id: string, peer = target, control?: 'pause'|'dock'|'stop') {
+    if (control) {
+      t.mock.timers.tick(1000);
+      device.status.observedAt = device.status.sourceUpdatedAt = iso();
+      device.currentArea = {value:2,observedAt:iso(),sourceUpdatedAt:iso()};
+      device.taskDevice = {value:device.status.state === 'paused' ? 8 : 3,sourceReadAt:iso()};
+      device.chargingStatus = {value:'not_charging',observedAt:iso(),sourceUpdatedAt:iso()};
+    }
+    const command = control === 'stop' ? 'עצור את הניקוי' : control === 'dock' ? 'סיימי את הניקוי וחזרי לעמדה' : control === 'pause' ? 'השהי את הניקוי' : home ? 'נקי את כל הבית' : profile ? request + ' עם מסלול מהיר, רטיבות 20' : pair ? 'נקי את הסלון ואת המסדרון' : request;
     const message = { Provider: 'whatsapp', Surface: 'whatsapp', AccountId: accountId, SenderId: peer,
       From: peer, To: 'offline-bot', MessageSid: id, SessionKey: sessionKey, RawBody: command };
     const ids = { agentId: 'main', sessionKey, sessionId: 'offline-session', runId: 'run-' + id, toolCallId: 'call-' + id };
@@ -286,7 +317,7 @@ async function setup(t: TestContext, { allowRelease = true, configure, startServ
       return { text: 'untrusted model candidate' };
     }, Object.freeze({ ctx: message, abortSignal: lifetime.signal }));
     const approved = turn.beforeNativeDeliver(prepared, { kind: 'final' });
-    assert.deepEqual(approved, { text: home ? 'ניקוי הבית התחיל.' : profile ? 'הניקוי התחיל. ההגדרות לבקשה זו בלבד. שחזור הגדרות טרם אומת.' : pair ? 'הניקוי בחדרים שביקשת התחיל.' : startText }); assert.equal(turn.beforeNativeDeliver(prepared, { kind: 'final' }), null);
+    assert.deepEqual(approved, { text: control === 'stop' ? 'ג׳סיקה עצרה את הניקוי. חזרה לעמדה לא אומתה.' : control === 'dock' ? 'הניקוי הופסק וג׳סיקה חזרה לעמדת הטעינה.' : control === 'pause' ? 'ג׳סיקה השהתה את הניקוי.' : home ? 'ניקוי הבית התחיל.' : profile ? 'הניקוי התחיל. ההגדרות לבקשה זו בלבד. שחזור הגדרות טרם אומת.' : pair ? 'הניקוי בחדרים שביקשת התחיל.' : startText }); assert.equal(turn.beforeNativeDeliver(prepared, { kind: 'final' }), null);
     const sent = await sendDurableMessageBatch({ cfg, channel: 'whatsapp', accountId, to: peer, payloads: [approved], durability: 'required' });
     assert(sent.status === 'sent', 'offline delivery failed'); assert.equal(sent.receipt.primaryPlatformMessageId, messages().at(-1).messageId);
     selected = sessions.at(-1)!;
@@ -444,6 +475,56 @@ for (const edited of ['none','during','between']) test('Dreame unlocks the same 
   f.terminal();
   assert.equal(factData(await f.event()).release,edited === 'none' ? 'released' : 'conflict');
   assert.equal(f.restores,edited === 'none' ? 2 : edited === 'between' ? 1 : 0);
+});
+
+for (const home of [false,true]) test('owned interruption verified stop retains custody away from dock, home ' + home, async t => {
+  const f = await setup(t, {pair:!home,home,stopTrial:true});
+  const clean = await f.start('original');
+  await f.start('stop',target,'stop');
+  const held = await f.lookup('device:jessica-vacuum');
+  assert.equal(held.version,'9');
+  assert.deepEqual(held.resource.owner,clean.correlation.owner);
+  assert.equal(f.messages.length,2);
+});
+
+for (const fault of ['restart','expire','missing','replacement'] as const)
+  test('owned interruption rejects ' + fault, { timeout: 55_000 }, async t => {
+    const f = await setup(t, { profile:fault === 'expire' });
+    await f.start('original');
+    const original = await f.lookup('device:jessica-vacuum');
+    if (fault === 'restart') await f.restart();
+    else f.controls.controlFault = fault;
+    await assert.rejects(f.start('pause', target,'pause'), /unverified start/);
+    const held = await f.lookup('device:jessica-vacuum');
+    if (fault === 'restart' || fault === 'expire') assert.deepEqual(held,original);
+    else {
+      assert.equal(held.version,'9');
+      assert.equal(held.resource.uncertain,true);
+      assert.deepEqual(held.resource.owner,original.resource.owner);
+    }
+    assert.equal(f.messages.length,1);
+  });
+
+for (const profile of [false,true]) test('owned interruption suppresses completion, restores only temporary settings and releases after readiness ' + profile, async t => {
+  const f = await setup(t,{profile});
+  const clean = await f.start('original');
+  await f.start('second',target,'pause');
+  assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,clean.correlation.owner);
+  await f.start('third',target,'dock');
+  assert.equal(f.restores,0);
+  assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,clean.correlation.owner);
+  f.terminal(); f.controls.ready = false;
+  const waiting = factData(await f.event());
+  assert.equal(waiting.completion,'interrupted');
+  assert.equal(waiting.release,'awaiting_readiness');
+  assert.equal(f.restores,0);
+  f.controls.ready = true;
+  const ended = factData(await f.event());
+  assert.equal(ended.completion,'interrupted');
+  assert.equal(ended.release,'released');
+  assert.equal(f.restores,profile ? 2 : 0);
+  assert.equal(f.messages.length,3);
+  assert.equal((await f.lookup('device:jessica-vacuum')).resource.owner,null);
 });
 
 test('profile restoration waits for delivery and readiness and releases once after readback', async t => {

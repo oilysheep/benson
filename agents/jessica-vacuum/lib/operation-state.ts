@@ -75,7 +75,11 @@ const OwnedCompletionSchema = object({ correlation: CorrelationSchema, completio
 // original owner still in custody. Readers without v8 support must refuse it.
 const DeviceV8Schema = object({ ...DeviceV2Schema.properties, ...OwnedCompletionSchema.properties, version: Type.Literal('8'),
   restoration: Type.Optional(Type.Enum(['claimed', 'verified'])) });
-const DeviceSchema = Type.Union([DeviceV2Schema, DeviceV3Schema, DeviceV4Schema, DeviceV5Schema, DeviceV8Schema]);
+// v9 keeps the physical clean owner. A new input owns only its control command.
+// Older readers reject this version. Completion and control race on this same row.
+const DeviceV9Schema = object({ ...DeviceV2Schema.properties, version: Type.Literal('9'),
+  cleaning: CorrelationSchema, correlation: CorrelationSchema, restoration: DeviceV8Schema.properties.restoration });
+const DeviceSchema = Type.Union([DeviceV2Schema, DeviceV3Schema, DeviceV4Schema, DeviceV5Schema, DeviceV8Schema, DeviceV9Schema]);
 type Device = Static<typeof DeviceSchema>;
 export const HistorySchema = object({ version: Type.Literal('1'), requestHash: Nonempty, planHash: Nonempty, result: ResultSchema });
 type History = Static<typeof HistorySchema>;
@@ -135,8 +139,9 @@ export function matchesOperation(a: Active, b: Active | null): boolean {
 }
 export const matchesSnapshot = (a: Active, b: Active | null): boolean => matchesOperation(a, b) && b !== null &&
   a.revision === b.revision && a.stepIndex === b.stepIndex && a.phase === b.phase;
-function owns(resource: Device['resource'], active: Active): boolean {
-  const owner = resource.owner;
+function owns(value: Device, active: Active): boolean {
+  const { resource } = value;
+  const owner = value.version === '9' ? value.correlation.owner : resource.owner;
   return owner !== null && owner.requestKey === active.requestKey && owner.operationId === active.operationId &&
     owner.requestEpoch === active.requestEpoch && owner.requesterId === active.requesterId && resource.generation === active.resourceGeneration;
 }
@@ -152,12 +157,21 @@ function device(raw: unknown): Device {
   if (value.version !== '2' && (resource.owner === null) !== (value.correlation === null)) throw new Error('Jessica correlation custody invalid');
   if (resource.owner === null ? active !== null || resource.inFlight !== null || resource.uncertain :
     resource.owner.generation !== resource.generation || resource.generation < 1 ||
-    active !== null && (!owns(resource, active) || active.phase === 'terminal' && !active.result) ||
+    active !== null && (!owns(value, active) || active.phase === 'terminal' && !active.result) ||
     resource.inFlight !== null && (active === null || !sameMutation(resource.inFlight, active))) throw new Error('Jessica resource state is invalid');
   if (value.version !== '2' && value.correlation !== null) {
     const correlation = value.correlation;
     validateCorrelation(correlation);
-    if (!isDeepStrictEqual(correlation.owner, resource.owner) || active !== null &&
+    if (value.version === '9') {
+      const parent = value.cleaning;
+      validateCorrelation(parent);
+      if (parent.plan.operation !== 'clean' || !isDeepStrictEqual(parent.owner, resource.owner) ||
+          !matchesControl(parent, correlation.plan) || correlation.owner.generation !== resource.generation ||
+          correlation.owner.operationId === parent.owner.operationId || correlation.owner.requestKey === parent.owner.requestKey)
+        throw new Error('Jessica control owner invalid');
+    } else if (correlation.plan.operation !== 'clean' || !isDeepStrictEqual(correlation.owner, resource.owner))
+      throw new Error('Jessica cleaning owner invalid');
+    if (active !== null &&
       (active.requestHash !== correlation.requestHash || active.planHash !== correlation.planHash ||
         active.createdAt !== correlation.createdAt || !isDeepStrictEqual(active.plan, correlation.plan))) {
       throw new Error('Jessica operation correlation changed');
@@ -190,11 +204,18 @@ export function completionNotificationIdentity(binding: OperationCorrelation): s
 function validateCorrelation(value: OperationCorrelation): void {
   validateOrigin(value.origin, value.owner.requestEpoch, value.owner.requesterId, value.plan);
 }
+function matchesControl(parent: OperationCorrelation, plan: Intent['plan']) {
+  return plan.controlOf === parent.owner.operationId && ['pause','dock','stop'].includes(plan.operation) &&
+    plan.mapFingerprint === parent.plan.mapFingerprint && plan.mapGeneration === parent.plan.mapGeneration &&
+    plan.homeGeometrySha256 === parent.plan.homeGeometrySha256 && isDeepStrictEqual(plan.rooms, parent.plan.rooms);
+}
 function validateOrigin(origin: OperationOrigin, requestEpoch: string, requesterId: string, plan: OperationCorrelation['plan']): void {
   if (operationInputId(origin) !== requestEpoch || origin.binding.channel !== 'whatsapp' || origin.binding.kind !== 'direct' ||
     origin.binding.requesterId.length === 0 ||
-    plan.requesterSubject !== requesterId || plan.operation !== 'clean' || !(plan.targetKind === 'rooms' && plan.rooms.length > 0 && new Set(plan.rooms.map(r => r.segmentId)).size === plan.rooms.length ||
-      plan.targetKind === 'home' && plan.rooms.length === 0 && plan.homeGeometrySha256 && (plan.underTestId || plan.reviewedHome)) || plan.settings !== null || plan.mapFingerprint === null || plan.mapGeneration === null) {
+    plan.requesterSubject !== requesterId || !(plan.controlOf ?
+      ['pause','stop','dock'].includes(plan.operation) && !plan.profile && plan.targetKind === null :
+      plan.operation === 'clean' && (plan.targetKind === 'rooms' && plan.rooms.length > 0 && new Set(plan.rooms.map(r => r.segmentId)).size === plan.rooms.length ||
+      plan.targetKind === 'home' && plan.rooms.length === 0 && plan.homeGeometrySha256 && (plan.underTestId || plan.reviewedHome))) || plan.settings !== null || plan.mapFingerprint === null || plan.mapGeneration === null) {
     throw new Error('Jessica operation correlation scope invalid');
   }
 }
@@ -231,7 +252,7 @@ function deliveredIndex(held: Static<typeof DeviceV8Schema>, prior: ReturnType<t
     throw new Error('Jessica completion archive preimage changed');
   return operationIndex(binding.owner.operationId, { ...prior, version: '6', ownedCompletion: ownedCompletion(held), nativeDelivery: receipt });
 }
-function releasedDevice(held: Static<typeof DeviceV8Schema>) {
+function releasedDevice(held: Static<typeof DeviceV8Schema | typeof DeviceV9Schema>) {
   return device({ version: '5', active: null, resource: { ...held.resource, owner: null }, correlation: null, completion: null });
 }
 
@@ -362,7 +383,7 @@ export function createOperationState(store: AtomicKeyedState<StateRecords>, { ve
    * A verified start is necessary but does not itself prove physical completion. */
   async function completionCandidate() {
     const current = await read();
-    if (current.version === '2' || current.version === '8' ||
+    if (current.version === '2' || current.version === '8' || current.version === '9' ||
       !current.correlation || current.active || current.resource.inFlight || current.resource.uncertain) return null;
     const binding = current.correlation;
     const raw = await store.lookup(`operation:${binding.owner.operationId}`);
@@ -375,7 +396,7 @@ export function createOperationState(store: AtomicKeyedState<StateRecords>, { ve
       !isDeepStrictEqual(index.result.data.rooms, binding.plan.rooms.map(room => room.slug)) ||
       Object.keys(index.result.data.appliedSettings).length !== 0) return null;
     const latest = await read();
-    if (latest.version === '2' || latest.version === '8' || !isDeepStrictEqual(latest.correlation, binding) || latest.active ||
+    if (latest.version === '2' || latest.version === '8' || latest.version === '9' || !isDeepStrictEqual(latest.correlation, binding) || latest.active ||
       latest.resource.inFlight || latest.resource.uncertain) return null;
     return { correlation: structuredClone(binding), start: index.result,
       claimed: (latest.version === '4' || latest.version === '5') && latest.completion !== null };
@@ -383,7 +404,7 @@ export function createOperationState(store: AtomicKeyedState<StateRecords>, { ve
   async function claimCompletion(binding: OperationCorrelation, raw: CompletionClaim): Promise<'claimed' | 'duplicate' | 'changed'> {
     const claim = decode(CompletionClaimSchema, raw, 'jessica_completion_claim_invalid');
     const observed = await store.observe(DEVICE_KEY), current = device(observed.value);
-    if (current.version === '2' || current.version === '8' || !isDeepStrictEqual(current.correlation, binding) || current.active ||
+    if (current.version === '2' || current.version === '8' || current.version === '9' || !isDeepStrictEqual(current.correlation, binding) || current.active ||
       current.resource.inFlight || current.resource.uncertain) return 'changed';
     if ((current.version === '4' || current.version === '5') && current.completion !== null) return 'duplicate';
     return await store.compareAndSet(DEVICE_KEY, observed, device({ ...current, version: binding.version === '2' || current.version === '5' ? '5' : '4', completion: claim })) === 'applied' ? 'claimed' : 'changed';
@@ -432,18 +453,38 @@ export function createOperationState(store: AtomicKeyedState<StateRecords>, { ve
     acquireRelease: (binding: OperationCorrelation) => (() => void) | null,
     restore?: (binding: OperationCorrelation, updatedAt: string[], assertCurrent: () => void, assertMutationCurrent: () => Promise<void>) => Promise<void>) {
     const observed = await store.observe(DEVICE_KEY), held = device(observed.value);
-    if (held.version !== '8' || held.notification.preparation.contract !== DURABLE_COMPLETION_CONTRACT) return null;
-    const binding = held.correlation;
+    if (held.version !== '9' && (held.version !== '8' || held.notification.preparation.contract !== DURABLE_COMPLETION_CONTRACT)) return null;
+    const binding = held.version === '9' ? held.cleaning : held.correlation;
     const raw = await store.lookup(`operation:${binding.owner.operationId}`);
     const index = operationIndex(binding.owner.operationId, raw);
     const status = (delivery: 'confirmed' | 'unknown', release: 'released' | 'awaiting_readiness' | 'awaiting_authority' | 'awaiting_receipt' | 'conflict') =>
-      ({ binding, delivery, release, inferred: held.notification.proof.version !== '1' });
-    if (index.version !== '6') {
+      ({ binding, delivery: held.version === '9' ? 'interrupted' as const : delivery, release,
+        inferred: held.version === '8' && held.notification.proof.version !== '1' });
+    let terminalAt: string;
+    if (held.version === '9') {
+      const control = held.correlation;
+      if (held.active || held.resource.inFlight || held.resource.uncertain || control.plan.operation === 'pause' ||
+          (index.version !== '2' && index.version !== '3') || !isDeepStrictEqual(index.correlation, binding) ||
+          !index.result.verified || index.result.operation !== 'clean' || index.result.status !== 'success' ||
+          !index.result.data || !('outcome' in index.result.data) || index.result.data.outcome !== 'started') return null;
+      const id = control.owner.operationId, terminal = operationIndex(id, await store.lookup(`operation:${id}`));
+      const result = terminal.result, data = result.data;
+      if ((terminal.version !== '2' && terminal.version !== '3') || !isDeepStrictEqual(terminal.correlation, control) ||
+          result.operation !== control.plan.operation || result.status !== 'success' || !result.verified ||
+          !data || !('observation' in data) || !data.observation || data.outcome !== (result.operation === 'stop' ? 'stopped' : 'docked') ||
+          !isDeepStrictEqual(await history(control.owner.requestKey), { version:'1', requestHash:control.requestHash, planHash:control.planHash, result })) return null;
+      terminalAt = data.observation.observedAt;
+      validateResult(result, control.plan, new Date(terminalAt));
+    } else if (index.version !== '6') {
       if (index.version !== '3' || !isDeepStrictEqual(index.correlation, binding)) throw new Error('Jessica completion archive preimage changed');
       return status('unknown', 'awaiting_receipt');
+    } else {
+      if (!isDeepStrictEqual(index.ownedCompletion, ownedCompletion(held))) throw new Error('Jessica released archive changed');
+      const proof = held.notification.proof;
+      terminalAt = proof.version === '2' && Date.parse(proof.identity.nativeTerminalAt) > Date.parse(held.completion.observedAt)
+        ? proof.identity.nativeTerminalAt : held.completion.observedAt;
     }
-    if (!isDeepStrictEqual(index.ownedCompletion, ownedCompletion(held)) ||
-        !isDeepStrictEqual(await store.lookup(`request:${binding.owner.requestKey}`),
+    if (!isDeepStrictEqual(await store.lookup(`request:${binding.owner.requestKey}`),
           { version: '1', requestHash: binding.requestHash, planHash: binding.planHash, result: index.result }))
       throw new Error('Jessica released history changed');
     if (!store.compareAndSetAuthorized) throw new Error('Jessica guarded state write unavailable');
@@ -453,9 +494,6 @@ export function createOperationState(store: AtomicKeyedState<StateRecords>, { ve
     const witness = await readReadiness(binding);
     if (!witness) return status('confirmed', 'awaiting_readiness');
     const observation = Object.freeze(decode(JessicaCompletionReadinessSchema, structuredClone(witness.observation), 'jessica_release_evidence_invalid'));
-    const proof = held.notification.proof;
-    const terminalAt = proof.version === '2' && Date.parse(proof.identity.nativeTerminalAt) > Date.parse(held.completion.observedAt)
-      ? proof.identity.nativeTerminalAt : held.completion.observedAt;
     if (!completionReadinessCurrent(observation, deviceEntity, terminalAt, now())) return status('confirmed', 'awaiting_readiness');
     const current = () => {
       assertion(guard(), 'jessica_release_authority_async');
@@ -499,7 +537,23 @@ export function createOperationState(store: AtomicKeyedState<StateRecords>, { ve
     const existing = decode(CanaryClaimSchema, await store.lookup(`under-test:${id}`), 'jessica_canary_claim_invalid');
     return existing.requestKey === key && existing.operationId === operationId;
   }
-  async function reserve(raw: Intent, rawOrigin?: OperationOrigin): Promise<Reservation> {
+  async function controlTarget() {
+    const held = await read();
+    if (held.active || held.resource.inFlight || held.resource.uncertain) return null;
+    if (held.version === '9') {
+      const control = held.correlation, id = control.owner.operationId;
+      if (held.restoration || control.plan.operation !== 'pause') return null;
+      const last = operationIndex(id, await store.lookup(`operation:${id}`));
+      const result = last.result;
+      if ((last.version !== '2' && last.version !== '3') || !isDeepStrictEqual(last.correlation, control) ||
+          result.status !== 'success' || result.operation !== 'pause' || !result.verified ||
+          !isDeepStrictEqual(await history(control.owner.requestKey), { version:'1', requestHash:control.requestHash, planHash:control.planHash, result })) return null;
+      return { binding: held.cleaning, paused: true };
+    }
+    const candidate = await completionCandidate();
+    return candidate && !candidate.claimed ? { binding: candidate.correlation, paused: false } : null;
+  }
+  async function reserve(raw: Intent, rawOrigin?: OperationOrigin, control?: { at: string; assertCurrent(): void }): Promise<Reservation> {
     const intent = decode(IntentSchema, raw, 'jessica_intent_invalid');
     const origin = rawOrigin === undefined ? undefined : structuredClone(decode(OperationOriginSchema, rawOrigin, 'jessica_origin_invalid'));
     if (origin) validateOrigin(origin, intent.requestEpoch, intent.requesterId, intent.plan);
@@ -509,7 +563,23 @@ export function createOperationState(store: AtomicKeyedState<StateRecords>, { ve
     const completed = await history(intent.requestKey);
     if (completed) return { kind: 'completed', active: null, completed };
     if (current.active) return { kind: current.active.requestKey === intent.requestKey ? 'duplicate' : 'conflict', active: current.active, completed: null };
-    if (current.resource.owner) return { kind: 'busy', active: null, completed: null };
+    if (intent.plan.controlOf) {
+      const target = await controlTarget();
+      if (!control || !store.compareAndSetAuthorized || !origin || !target || !matchesControl(target.binding, intent.plan) || target.paused !== !!intent.plan.fromPause ||
+          target.paused && intent.plan.operation === 'pause' || !isDeepStrictEqual(current.resource.owner, target.binding.owner))
+        return { kind: 'busy', active: null, completed: null };
+      const generation = current.resource.generation;
+      const active: Active = { ...intent, resourceGeneration: generation, revision: 1, phase: 'dispatching',
+        dispatch:'unknown', dispatchStartedAt:control.at };
+      const owner = { requestKey: intent.requestKey, operationId: intent.operationId, requestEpoch: intent.requestEpoch, requesterId: intent.requesterId, generation };
+      const next = device({ version: '9', active, resource: { ...current.resource,
+        inFlight:{requestKey:active.requestKey,operationId:active.operationId,generation,stepIndex:0} }, cleaning: target.binding,
+        correlation: { version: 'cutoff' in origin ? '1' : '2', origin, owner, requestHash: intent.requestHash,
+          planHash: intent.planHash, plan: intent.plan, createdAt: intent.createdAt } });
+      return await store.compareAndSetAuthorized(DEVICE_KEY, observed, next, control.assertCurrent) === 'applied' ? { kind:'reserved', active, completed:null } :
+        { kind:'conflict', active:null, completed:null };
+    }
+    if (control || current.resource.owner) return { kind: 'busy', active: null, completed: null };
     if (current.version !== '2' && origin === undefined) throw new Error('Jessica operation origin required after correlated-state activation');
     if (current.resource.generation === Number.MAX_SAFE_INTEGER) throw new Error('Jessica resource generation exhausted');
     const generation = current.resource.generation + 1;
@@ -525,18 +595,20 @@ export function createOperationState(store: AtomicKeyedState<StateRecords>, { ve
     const write = await store.compareAndSet(DEVICE_KEY, observed, candidate);
     return write === 'applied' ? { kind: 'reserved', active: next, completed: null } : { kind: 'conflict', active: null, completed: null };
   }
-  async function change(expected: Active, transform: (current: Device, found: Active) => Device | null): Promise<Transition> {
+  async function change(expected: Active, transform: (current: Device, found: Active) => Device | null, guard?: () => void): Promise<Transition> {
     const observed = await store.observe(DEVICE_KEY);
     const current = device(observed.value);
     const found = current.active;
-    if (!found || !owns(current.resource, expected) || !matchesSnapshot(expected, found) || found.revision === Number.MAX_SAFE_INTEGER) return { changed: false, active: found };
+    if (!found || !owns(current, expected) || !matchesSnapshot(expected, found) || found.revision === Number.MAX_SAFE_INTEGER) return { changed: false, active: found };
     const next = transform(current, found);
     if (next === null) return { changed: false, active: found };
     device(next);
-    const write = await store.compareAndSet(DEVICE_KEY, observed, next);
+    if (guard && !store.compareAndSetAuthorized) throw new Error('Jessica guarded state write unavailable');
+    const write = guard ? await store.compareAndSetAuthorized!(DEVICE_KEY, observed, next, guard) :
+      await store.compareAndSet(DEVICE_KEY, observed, next);
     return write === 'applied' ? { changed: true, active: next.active } : { changed: false, active: await active() };
   }
-  async function transition(expected: Active, phases: readonly Active['phase'][], update: (value: Active) => Active | null): Promise<Transition> {
+  async function transition(expected: Active, phases: readonly Active['phase'][], update: (value: Active) => Active | null, guard?: () => void): Promise<Transition> {
     return change(expected, (current, found) => {
       if (!phases.includes(found.phase) || found.phase === 'dispatching' && current.resource.inFlight !== null) return null;
       const next = update(structuredClone(found));
@@ -544,7 +616,7 @@ export function createOperationState(store: AtomicKeyedState<StateRecords>, { ve
       if (next !== null && !matchesOperation(found, next)) throw new Error('Jessica operation owner cannot change');
       return { ...current, active: next === null ? null : { ...next, revision: found.revision + 1 },
         resource: { ...current.resource, uncertain: current.resource.uncertain || next?.phase === 'uncertain' } };
-    });
+    }, guard);
   }
   async function claimMutation(expected: Active, now: Date): Promise<Transition> {
     return change(expected, (current, found) => found.phase !== 'prepared' || current.resource.inFlight !== null || current.resource.uncertain ? null :
@@ -553,7 +625,7 @@ export function createOperationState(store: AtomicKeyedState<StateRecords>, { ve
   }
   async function mutationCurrent(expected: Active): Promise<boolean> {
     const current = await read();
-    return owns(current.resource, expected) && matchesSnapshot(expected, current.active) && current.active?.phase === 'dispatching' &&
+    return owns(current, expected) && matchesSnapshot(expected, current.active) && current.active?.phase === 'dispatching' &&
       sameMutation(current.resource.inFlight, expected) && !current.resource.uncertain;
   }
   async function settleMutation(expected: Active, accepted: boolean): Promise<Transition> {
@@ -564,7 +636,7 @@ export function createOperationState(store: AtomicKeyedState<StateRecords>, { ve
   async function releaseResource(owner: Owner, evidence: unknown): Promise<boolean> {
     const observed = await store.observe(DEVICE_KEY);
     const current = device(observed.value);
-    if (current.version === '8' || current.version !== '2' && current.correlation?.plan.profile) return false;
+    if (current.version === '8' || current.version === '9' || current.version !== '2' && current.correlation?.plan.profile) return false;
     const retained = current.resource.owner;
     if (!retained || current.active || current.resource.inFlight || retained.requestKey !== owner.requestKey ||
       retained.operationId !== owner.operationId || retained.requestEpoch !== owner.requestEpoch || retained.requesterId !== owner.requesterId || retained.generation !== owner.generation ||
@@ -581,7 +653,7 @@ export function createOperationState(store: AtomicKeyedState<StateRecords>, { ve
     return await store.compareAndSet(DEVICE_KEY, observed, current.version === '5' ? { ...released, version: '5', correlation: null, completion: null } : current.version === '4' ? { ...released, version: '4', correlation: null, completion: null } :
       current.version !== '2' ? { ...released, version: '3', correlation: null } : released) === 'applied';
   }
-  async function finish(expected: Active, result: Result): Promise<Result> {
+  async function finish(expected: Active, result: Result, guard?: () => void): Promise<Result> {
     const retained = await history(expected.requestKey);
     let current = await active();
     if (retained) {
@@ -592,7 +664,8 @@ export function createOperationState(store: AtomicKeyedState<StateRecords>, { ve
     if ((await resource()).inFlight !== null) throw new Error('Jessica dispatch requires reconciliation');
     if (current.phase !== 'terminal') {
       decode(ResultSchema, result, 'jessica_terminal_result_invalid');
-      const moved = await transition(expected, ['prepared', 'dispatching', 'verifying', 'uncertain'], value => ({ ...value, phase: 'terminal', result }));
+      if (current.plan.controlOf && result.status === 'success' && !guard) throw new Error('Jessica control witness unavailable');
+      const moved = await transition(expected, ['prepared', 'dispatching', 'verifying', 'uncertain'], value => ({ ...value, phase: 'terminal', result }), guard);
       current = moved.active;
     }
     if (!current || current.phase !== 'terminal' || !current.result || !matchesOperation(expected, current)) throw new Error('Jessica terminal state is invalid');
@@ -611,7 +684,7 @@ export function createOperationState(store: AtomicKeyedState<StateRecords>, { ve
     await transition(current, ['terminal'], () => null);
     return record.result;
   }
-  return Object.freeze({ active, resource, history, operation, correlation, reserve, transition, finish, claimUnderTest,
+  return Object.freeze({ active, resource, history, operation, correlation, controlTarget, reserve, transition, finish, claimUnderTest,
     completionCandidate, claimCompletion, completionCurrent, commitNotification, archiveDelivery, releaseDelivered, matchesSnapshot, matchesOperation, claimMutation, mutationCurrent, settleMutation, releaseResource });
 }
 export type OperationState = ReturnType<typeof createOperationState>;

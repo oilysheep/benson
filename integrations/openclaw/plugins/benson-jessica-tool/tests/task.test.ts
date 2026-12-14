@@ -33,13 +33,27 @@ function roomActionFixture() {
     assertCurrent() { assert(live, 'source retired'); f.authority.assertCurrent(); },
     assertAuthorized() { assert(live, 'source unauthorized'); },
   };
+  let lost: 'prepare' | 'verified' | undefined;
+  Object.assign(f.store, {
+    compareAndSetAuthorized(key: string, observed: Parameters<typeof f.store.compareAndSet>[1], value: unknown, current: () => void) {
+      current(); return f.store.compareAndSet(key, observed, value);
+    },
+  });
   const executor = createJessicaExecutor({ registryConfig: f.registry, policyConfig: f.policy, store: f.store,
-    clock: f.clock, wait: async () => {}, pollCounts: { clean: 1 },
+    assertControlCurrent(_active, phase) { assert.notEqual(lost, phase); },
+    clock: f.clock, wait: async () => {}, pollCounts: { clean: 1, pause: 1, stop: 1, dock: 1 },
     driver: { async read() { const evidence = structuredClone(f.evidence); evidence.status.observedAt = f.clock().toISOString(); return evidence; },
       async dispatch(step, guard) {
         beforeMutation(); await guard.assertMutationCurrent(); guard.assertCurrent();
         assert.equal(step.kind, 'command'); effects++; f.tick();
-        if (!unknown) {
+        if (!unknown && step.operation !== 'clean') {
+          const at = f.clock().toISOString(), paused = step.operation === 'pause', dock = step.operation === 'dock';
+          f.evidence.status = { observedAt:at, sourceUpdatedAt:at, state: paused ? 'paused' : dock ? 'docked' : 'idle',
+            activeSegments: paused ? step.segments : [], currentSegment:null };
+          f.evidence.taskStatus = { observedAt:at, sourceUpdatedAt:at, state: paused ? 'room_cleaning_paused' : 'completed' };
+          f.evidence.taskDevice = { value:paused ? 8 : 0, sourceReadAt:at };
+          if (dock) f.evidence.chargingStatus = { observedAt:at, sourceUpdatedAt:at, value:'charging' };
+        } else if (!unknown) {
           const at = f.clock().toISOString();
           f.evidence.status = { observedAt: at, sourceUpdatedAt: at, state: 'cleaning', activeSegments: mismatch ? [999] : step.segments, currentSegment: null };
           f.evidence.taskStatus = { observedAt: at, sourceUpdatedAt: at, state: 'room_cleaning' };
@@ -51,11 +65,62 @@ function roomActionFixture() {
   const deps = { source, executor, registryConfig: f.registry, policyConfig: f.policy, clock: f.clock, authority: f.authority,
     roster: { accountId: 'fixture-account', approvedIds: [...new Set(loadPolicy(f.policy).rules.map(rule => rule.subject))],
       subjectForRoute: (route: string) => route === 'tal-route' ? 'tal' : null } };
-  return { ...f, source, deps, executor, effects: () => effects, retire: () => { live = false; },
+  return { ...f, source, deps, executor, lose: (phase: 'prepare' | 'verified') => { lost = phase; }, effects: () => effects, retire: () => { live = false; },
     unknown: () => { unknown = true; }, mismatch: () => { mismatch = true; },
     beforeMutation: (fn: () => void) => { beforeMutation = fn; }, afterDispatch: (fn: () => void) => { afterDispatch = fn; },
     run: (request: unknown = { kind: 'benson.self-contained-request', version: 1, request: source.request }) => executeJessicaRoomTask(request, deps) };
 }
+test('interactive controls consume one explicit directive, never a negation, a question or a compound start', () => {
+  for (const command of ['גסיקה, השהי את הניקוי', 'עצור את גסיקה', 'המשך את הניקוי', 'גסיקה, חזרי לעמדה',
+    'Pause Jessica', 'stop cleaning', 'resume cleaning', 'terminate cleaning and return to the dock']) assert(isJessicaRoomActionRequest(command));
+  for (const command of ['stop','pause','עצור','השהי','dock','אל תעצור', 'גסיקה בהשהיה?', 'stop and clean kitchen', 'stop cleaning?', 'pause Reminder', 'המשך מחר'])
+    assert(!isJessicaRoomActionRequest(command));
+});
+
+async function controlFixture() {
+  const f = roomActionFixture();
+  f.source.request = 'Clean the guest bathroom';
+  assert.equal((await f.run()).outcome.status, 'success');
+  const owner = await f.executor.state.resource(), task = f.evidence.taskStatus!;
+  const original = await f.executor.state.completionCandidate(); assert(original);
+  f.tick();
+  const at = f.clock().toISOString();
+  f.evidence.currentArea = { value: 2, observedAt: at, sourceUpdatedAt: at };
+  f.evidence.status.sourceUpdatedAt = at;
+  f.evidence.taskDevice = { value: 3, sourceReadAt: at };
+  f.source.cutoff = { ...f.source.cutoff, entryId: 'pause-input' };
+  f.source.request = 'גסיקה, השהי את הניקוי';
+  return { f, owner, task, original, at };
+}
+
+for (const loss of ['prepare','scope','verified'] as const) test('interactive control evidence loss at ' + loss, async () => {
+  const { f, original, owner } = await controlFixture();
+  f.beforeMutation(() => {
+    if (loss === 'scope') f.evidence.status.activeSegments = [999];
+    else f.lose(loss);
+  });
+  assert.notEqual((await f.run()).outcome.status, 'success');
+  assert.equal(f.effects(), loss === 'verified' ? 2 : 1);
+  assert.deepEqual(await f.executor.state.completionCandidate(), loss === 'verified' ? null : original);
+  assert.deepEqual((await f.executor.state.resource()).owner, owner.owner);
+});
+
+test('interactive control binds a new input to the owned clean, preserves the generation and suppresses completion', async () => {
+  const { f, owner, task, original, at } = await controlFixture();
+  const result = validateDomainResult(await f.run());
+  assert.equal(result.operation, 'pause'); assert.equal(result.outcome.status, 'success');
+  assert.deepEqual(result.facts.verificationScope, ['paused']);
+  assert.equal(renderJessicaDomainResult(result, { language:'he' }).kind, 'rendered');
+  assert.deepEqual(await f.executor.state.resource(), owner);
+  assert.equal(await f.executor.state.completionCandidate(), null);
+  assert.equal(await f.executor.state.claimCompletion(original.correlation, { evidenceRef:'late', sourceRef:'fixture', observedAt:at }), 'changed');
+  assert.deepEqual(await f.run(), result); assert.equal(f.effects(), 2);
+  f.source.cutoff = { ...f.source.cutoff, entryId: 'resume-input' };
+  f.source.request = 'Resume cleaning';
+  assert.equal((await f.run()).outcome.status, 'failure');
+  assert.equal(f.effects(), 2); assert.notEqual(task.state, f.evidence.taskStatus!.state);
+});
+
 test('source-bound room action: Tal original input to verified start and Response preparation without a Run or send', async () => {
   const f = roomActionFixture(), result = validateDomainResult(await f.run());
   assert.equal(result.executionMode, 'deterministic'); assert.equal(result.outcome.status, 'success');
