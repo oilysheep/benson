@@ -30,7 +30,16 @@ export const JESSICA_TASK_SCHEMA = object({ operation: Type.Literal('status') })
 // The original message must be fully consumed. A missing or ambiguous token never
 // downgrades an override to an ordinary clean.
 const prefix = /^(?:(?:jessica|ג['׳]?סיקה)[, ]+)?(?:(?:please|בבקשה) )?(clean|vacuum and mop|mop after vacuum|vacuum|mop|נקה|נקי|תנקי|תנקה|שאבי|תשאבי|שטפי|תשטפי) (?:the |את )?(.+)$/iu;
-export function isJessicaRoomActionRequest(text: string): boolean { return prefix.test(text.trim()); }
+function cleaningCommand(text: string) {
+  const input = text.trim().toLowerCase().replace(/\s+/gu,' ').replace(/[.!]$/u,'');
+  const send = /^(?:בבקשה )?שלחי? את ג['׳]?סיקה (.+)$/u.exec(input);
+  if (!send) return prefix.exec(input);
+  const clean = /^לנקות (.+)$/u.exec(send[1]!);
+  if (clean) return prefix.exec(`נקי ${clean[1]}`);
+  const destination = /^ל(.+) ל(שטיפה בלבד|שאיבה בלבד|שאיבה ושטיפה|שטיפה אחרי שאיבה)$/u.exec(send[1]!);
+  return destination ? prefix.exec(`נקי ${destination[1]} עם ${destination[2]}`) : null;
+}
+export function isJessicaRoomActionRequest(text: string): boolean { return !!cleaningCommand(text); }
 const modes = new Map<string, NonNullable<RoomProfile['mode']>>([
   ...['vacuum', 'vacuum only', 'שאיבה', 'שאיבה בלבד', 'שאבי', 'תשאבי'].map(v => [v, 'sweeping'] as const),
   ...['mop', 'mop only', 'שטיפה', 'שטיפה בלבד', 'שטפי', 'תשטפי'].map(v => [v, 'mopping'] as const),
@@ -69,7 +78,7 @@ function parsePreferences(input: string): Partial<Preferences> {
   return values;
 }
 export function resolveJessicaRoomAction(registry: Registry, text: string) {
-  const match = prefix.exec(text.trim().toLowerCase().replace(/\s+/gu,' ').replace(/[.!]$/u,''));
+  const match = cleaningCommand(text);
   if (!match) return fail('jessica_action_request_unsupported');
   const save = /(?:,? (?:and save settings|and save as default|ושמור כברירת מחדל|ושמרי כברירת מחדל))$/u;
   const lifetime = save.test(match[2]!) ? 'persistent' : 'temporary';

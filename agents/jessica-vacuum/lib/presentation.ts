@@ -11,9 +11,16 @@ export function renderJessicaStatusText(raw: unknown, now: Date): string {
   const facts = validateResult(raw, null, now);
   if (facts.operation !== 'status') throw new Error('jessica_status_presentation_operation');
   const data = facts.data && 'kind' in facts.data && facts.data.kind === 'status' ? facts.data : null;
-  return data && facts.status === 'success' ?
-    `מצב Jessica: ${data.state}; סוללה: ${data.batteryLevel === null ? 'לא ידוע' : `${data.batteryLevel}%`}. לפי נתוני Home Assistant שנקראו ${formatUserDatetime(data.observedAt, 'Asia/Jerusalem', { now })}.` :
-    'לא ניתן לאמת כעת את מצב Jessica. לא בוצעה פעולה במכשיר.';
+  if (!data || facts.status !== 'success') return 'לא ניתן לאמת כעת את מצב Jessica. לא בוצעה פעולה במכשיר.';
+  const health = facts.data && 'health' in facts.data ? facts.data.health : [];
+  const reports = (name: string, value: string) => health.some(item =>
+    item.name === name && 'availability' in item && item.availability === 'available' && item.value === value);
+  // Dreame also maps dock washing to HA's cleaning state.
+  const state = data.state === 'cleaning' && !data.activeSegments?.length &&
+    reports('chargingStatus', 'charging') && reports('taskStatus', 'completed')
+    ? 'בטעינה. המשימה מסומנת כהושלמה ואין דיווח על חדר פעיל. ייתכן שמתבצעת שטיפת מטליות בעמדה'
+    : data.state;
+  return `מצב Jessica: ${state}; סוללה: ${data.batteryLevel === null ? 'לא ידוע' : `${data.batteryLevel}%`}. לפי נתוני Home Assistant שנקראו ${formatUserDatetime(data.observedAt, 'Asia/Jerusalem', { now })}.`;
 }
 /** Live custody establishes provenance; domain facts establish response claims. */
 export function renderJessicaDomainResult(raw: AnyDomainResult, options: { language: 'en' | 'he'; now?: string }): Presentation {

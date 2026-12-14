@@ -12,7 +12,7 @@ import { validateDomainResult, readDomainFactsData } from '../../../benson-routi
 import { createJessicaExecuteToolFactory } from '../src/execute-tool.js';
 import { createCompletionAuthority, acceptAgentCompletion } from '../../../benson-routing/core/completion.js';
 import { normalizeLegacyTaskResult } from '../../../benson-routing/core/legacy-response.js';
-import { resolveJessicaRoomAction, executeJessicaRoomTask } from '../../../../../agents/jessica-vacuum/lib/task.js';
+import { isJessicaRoomActionRequest, resolveJessicaRoomAction, executeJessicaRoomTask } from '../../../../../agents/jessica-vacuum/lib/task.js';
 import { createJessicaExecutor } from '../../../../../agents/jessica-vacuum/lib/executor.js';
 import { ingressInputId, ingressTextHash, type NativeCurrentInputEvidence, type CurrentRequestEvidence, type ConversationCutoff } from '../../../benson-routing/core/conversation-context.js';
 import { renderJessicaDomainResult } from '../../../../../agents/jessica-vacuum/lib/presentation.js';
@@ -77,6 +77,22 @@ test('source-bound room action: Hebrew command resolves only an exact accepted a
   const f = roomActionFixture(); f.source.request = 'נקה את הסלון';
   const result = await f.run(); assert.equal(result.outcome.status, 'success');
   assert(plain(result.facts.data)); assert.deepEqual(result.facts.data.rooms, ['living_room']); assert.equal(f.effects(), 1);
+});
+test('Hebrew send-to-clean imperatives enter the action path with the complete original scope', () => {
+  const registry = loadRegistry(domainFixture().registry);
+  const parse = (text: string) => resolveJessicaRoomAction(registry, text).request;
+  for (const [text, equivalent] of [
+    ['שלח את גסיקה לנקות שירותי אורחים', 'נקי את שירותי האורחים'],
+    ['שלחי את ג׳סיקה לשירותי אורחים לשטיפה בלבד', 'שטפי את שירותי האורחים'],
+    ['שלח את גסיקה לנקות את המטבח ואת שירותי האורחים עם שאיבה ושטיפה, עוצמת שאיבה חזקה, רטיבות 20, מסלול רגיל',
+      'נקי את המטבח ואת שירותי האורחים עם שאיבה ושטיפה, עוצמת שאיבה חזקה, רטיבות 20, מסלול רגיל'],
+  ] as const) {
+    assert(isJessicaRoomActionRequest(text));
+    assert.deepEqual(parse(text), parse(equivalent));
+  }
+  for (const text of ['שלו את גסיקה לשירותי אורחים לשטיפה בלבד', 'למה גסיקה לא מנקה', 'אל תשלח את גסיקה לנקות את המטבח',
+    'שלח את גסיקה לשירותי אורחים', 'שלח את גסיקה לנקות את המטבח בלי לשטוף', 'שלח את גסיקה לנקות את המטבח?'])
+    assert.throws(() => parse(text));
 });
 test('natural cleaning requests keep exact modes, lifetimes, ranges and ordered profiles', () => {
   const registry = loadRegistry(domainFixture().registry);
