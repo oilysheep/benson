@@ -4,7 +4,7 @@ import Type from 'typebox';
 import { object, decode, fail, freeze, boundedCopy, assertion } from '../../../integrations/openclaw/benson-routing/core/value.js';
 import { isDeepStrictEqual } from 'node:util';
 import type { GrantedSourceDependencies } from '../../../integrations/openclaw/benson-routing/core/request-control.js';
-import type { SourceInput, NoRunOutcome } from '../../../integrations/openclaw/benson-routing/core/contracts.js';
+import type { DomainNotification, SourceInput, NoRunOutcome } from '../../../integrations/openclaw/benson-routing/core/contracts.js';
 import { prepareJessicaWarningEvent, projectJessicaWarningEvent, prepareJessicaCompletionEvent, projectJessicaCompletionEvent, verifyJessicaCompletionProof } from './ha-read.js';
 import { loadRegistry, resolveRooms, reviewedRooms, type Registry } from './registry.js';
 import { createSourceAdmissionController, NATIVE_READ_ADMISSION_VERSION, type SourceAdmissionController } from '../../../integrations/openclaw/benson-routing/core/request-control.js';
@@ -20,7 +20,7 @@ import { IdentitySchema, parseExecuteRequest, type Preferences, type RoomProfile
 import type { InvocationAuthority } from './ports.js';
 import { loadPolicy, authorize } from './policy.js';
 import { assertRosterPolicyAgreement, resolveTrustedIdentity, type FamilyRoutes } from './identity.js';
-import { DURABLE_COMPLETION_CONTRACT, completionNotificationIdentity, type NotificationGrant, OperationOriginSchema, operationInputId, type OperationOrigin, type OperationState, type OperationCorrelation } from './operation-state.js';
+import { DURABLE_COMPLETION_CONTRACT, completionNotificationIdentity, type NotificationGrant, type CompletionReceipt, OperationOriginSchema, operationInputId, type OperationOrigin, type OperationState, type OperationCorrelation } from './operation-state.js';
 import type { createJessicaExecutor } from './executor.js';
 function sourceOrigin(source: (CurrentRequestEvidence & { readonly cutoff: ConversationCutoff }) | NativeCurrentInputEvidence): OperationOrigin {
   return 'origin' in source ? source.origin : { binding: source.binding, cutoff: source.cutoff };
@@ -239,7 +239,8 @@ export async function executeJessicaRoomTask(raw: unknown, deps: {
 export function createJessicaWarningEventEntry(deps: {
   registry: Registry; now(): number; readAuthority: GrantedSourceDependencies['readAuthority'];
 }) {
-  return Object.freeze({ entityIds: Object.freeze([deps.registry.mapBinding.deviceEntity]),
+  return Object.freeze({ id:'jessica.device-warning', description:'Observe a device error or verified clear',
+    eventTypes:['state_changed'], scope:'read' as const, entityIds: Object.freeze([deps.registry.mapBinding.deviceEntity]),
     prepareRequest: prepareJessicaWarningEvent,
     execute(input: SourceInput, assertCurrent: () => void) {
       let expected: NoRunOutcome | undefined;
@@ -266,7 +267,86 @@ export function createJessicaWarningEventEntry(deps: {
         effects: [], uncertainty: [], pendingContext: null }) });
     } });
 }
-/** Opt-in event consumer, never installed/registered by this source slice.
+/** A device alert makes no claim about the origin or outcome of a task. */
+export function createJessicaFaultEventEntry(deps: {
+  registry: Registry; now():number; readAuthority: GrantedSourceDependencies['readAuthority'];
+  route: DomainNotification['route']; policyRevision:string;
+  state: Pick<OperationState,'transitionFault'|'archiveFault'>;
+  deliver(notification:DomainNotification, guard:()=>void, commit:(guard:()=>void)=>Promise<boolean>,
+    archive:(receipt:CompletionReceipt,guard:()=>void)=>Promise<void>):Promise<boolean>;
+}) {
+  let previous: boolean | undefined, episodeAt: string | undefined, last = -Infinity;
+  return Object.freeze({ id:'jessica.device-fault', description:'Notify once per active fault until a verified clear',
+    eventTypes:['state_changed'], entityIds:[deps.registry.mapBinding.deviceEntity], scope:'notify' as const,
+    prepareRequest(frame:unknown) {
+      const request = prepareJessicaWarningEvent(frame);
+      const facts = projectJessicaWarningEvent(JSON.parse(request),deps.registry,deps.now());
+      const observed = Date.parse(facts.observedAt);
+      if (observed <= last || !facts.active && facts.fault !== 'clear') return null;
+      last = observed;
+      if (previous === facts.active) return null;
+      previous = facts.active;
+      episodeAt = facts.observedAt;
+      return request;
+    },
+    async execute(input:SourceInput, assertCurrent:()=>void) {
+      if (input.domain !== 'jessica-vacuum' || input.source.type !== 'ha' || input.scope !== 'notify')
+        fail('jessica_fault_admission_invalid');
+      const project = () => projectJessicaWarningEvent(JSON.parse(input.request),deps.registry,deps.now());
+      let expected:NoRunOutcome;
+      const controller = createSourceAdmissionController({now:deps.now,readAuthority:deps.readAuthority,assertCurrent,
+        assertDomainOutcome(outcome) {
+          project();
+          if (!isDeepStrictEqual(outcome,boundedCopy(expected))) fail('jessica_fault_outcome_mismatch');
+        }});
+      const admission = controller.admit(input), facts = project(), recipient = deps.route.recipient;
+      if (admission.authority.subject !== recipient || !facts.active && facts.fault !== 'clear') fail('jessica_fault_scope_invalid');
+      const identity = 'fault-' + createHash('sha256').update(JSON.stringify([facts.deviceEntity,recipient,facts.observedAt])).digest('hex');
+      const content = facts.fault === 'brush' ? 'ג׳סיקה מדווחת על תקלה במברשת. יש לבדוק את המברשת.' :
+        'ג׳סיקה מדווחת על תקלה. יש לבדוק את המכשיר באפליקציית Dreame.';
+      const response = (status:'prepare'|'suppressed'|'confirmed'|'unknown') => {
+        const sent = status === 'confirmed', unknown = status === 'unknown';
+        expected = freeze({schemaVersion:1,kind:'benson.no-run',
+          admission:{inputId:admission.source.inputId, sourceType:'ha', sourceRef:admission.source.ref,
+            authorityRef:admission.authority.ref, authorityRevision:admission.authority.revision, domain:admission.domain, subject:recipient},
+          disposition: sent || status === 'prepare' ? 'handled' : 'suppressed',
+          evidence:{ref:admission.source.inputId,observedAt:facts.observedAt,freshness:'fresh',facts},
+          effects:{status:sent?'known':unknown?'possible':'none',refs:sent||unknown?[identity]:[]},
+          reconciliation:{required:unknown,reason:unknown?'JESSICA_FAULT_DELIVERY_UNKNOWN':null},
+          notification: status === 'prepare' ? {identity,route:deps.route,policyRevision:deps.policyRevision,
+            evidenceRef:admission.source.inputId,content} : null,error:null});
+        return controlNotificationResponse(expected,{controller,admission,renderOutcome:()=>({schemaVersion:2,message:content})});
+      };
+      let status:'suppressed'|'confirmed'|'unknown' = 'suppressed';
+      if (!facts.active) {
+        const clear = response('suppressed').outcome;
+        await deps.state.transitionFault(false,facts.observedAt,identity,()=>{controller.validateOutcome(admission,clear);});
+      } else {
+        const approved = response('prepare').outcome;
+        if (!approved.notification) fail('jessica_fault_notification_unavailable');
+        let claimed = false;
+        const superseded = new Error('jessica_fault_superseded');
+        const current = () => {
+          if (episodeAt !== facts.observedAt) throw superseded;
+          controller.validateOutcome(admission,approved);
+        };
+        try {
+          if (await deps.deliver(approved.notification,current,
+              async guard => claimed = await deps.state.transitionFault(true,facts.observedAt,identity,guard),
+              deps.state.archiveFault)) status = 'confirmed';
+        } catch (error) {
+          if (claimed) status = 'unknown';
+          else if (error !== superseded) throw error;
+        }
+      }
+      return createNoRunDomainResult(response(status), {controller,admission,language:'he',normalizeFacts:()=>({
+        status:status==='unknown'?'unknown':'success',domain:admission.domain,domainSchemaVersion:'1',operation:'device_fault',
+        verified:status!=='unknown',verificationScope:['ha_device_error_observation'],data:facts,warnings:[],error:null,effects:[],
+        uncertainty:status==='unknown'?[{code:'JESSICA_FAULT_DELIVERY_UNKNOWN'}]:[],pendingContext:null})});
+    } });
+}
+
+/** Completion evidence and delivery authority remain separate.
  * Original input, native source and independent physical proof remain separate
  * capabilities. Serialized fields and the last requester confer no authority. */
 export interface JessicaCompletionSource {
@@ -299,7 +379,8 @@ export function createJessicaCompletionEventEntry(deps: JessicaCompletionEntryDe
   const policy = loadPolicy(deps.policyConfig); assertRosterPolicyAgreement(deps.roster, policy);
   if (!deps.source && !deps.notification) fail('jessica_completion_authority_missing');
   const policyRevision = 'policy-' + createHash('sha256').update(JSON.stringify(policy)).digest('hex');
-  return Object.freeze({ scope: deps.notification ? 'notify' as const : 'read' as const,
+  return Object.freeze({ id:'jessica.cleaning-completion', description:'Correlate cleaning evidence and settle the owned operation',
+    eventTypes:['state_changed'], scope: deps.notification ? 'notify' as const : 'read' as const,
     entityIds: Object.freeze([deps.registry.mapBinding.deviceEntity]),
     prepareRequest: prepareJessicaCompletionEvent,
     async execute(input: SourceInput, assertCurrent: () => void) {

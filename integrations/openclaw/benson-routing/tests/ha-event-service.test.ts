@@ -7,7 +7,7 @@ import { createJessicaWarningEventEntry } from '../../../../agents/jessica-vacuu
 import { loadRegistry } from '../../../../agents/jessica-vacuum/lib/registry.js';
 import { prepareJessicaWarningEvent, WARNING_EVENT_MAX_AGE_MS, VACUUM_ENTITY } from '../../../../agents/jessica-vacuum/lib/ha-read.js';
 import { validateDomainResultEnvelope, createNoRunDomainResult } from '../core/domain-result.js';
-import { createSourceAdmissionController } from '../core/request-control.js';
+import { initializeEventRoutes, createSourceAdmissionController } from '../core/request-control.js';
 import { controlReadResponse } from '../core/response-control.js';
 import type { DomainResult, NoRunOutcome, SourceInput } from '../core/contracts.js';
 import { boundedCopy } from '../core/value.js';
@@ -45,7 +45,7 @@ function fixture(prepareRequest = prepareJessicaWarningEvent,
       return () => { state.unsubscribes++; };
     }, close() { state.closes++; },
   };
-  const service = createHaEventService({ sourceRef, entries: [{ domain: 'jessica-vacuum', entityIds: entry.entityIds, prepareRequest,
+  const service = createHaEventService({ sourceRef, entries: [{ domain: 'jessica-vacuum', ...entry, prepareRequest,
     execute(input, current) {
       try { return execute ? execute(input, current, () => entry.execute(input, current)) : entry.execute(input, current); }
       catch (error) { state.domainFailures.push(error instanceof Error ? error.message : 'unknown'); throw error; }
@@ -57,6 +57,19 @@ function fixture(prepareRequest = prepareJessicaWarningEvent,
     serviceHealth: { reportFailure() { state.failures++; }, clearFailure() {} } };
   return { state, service, context, connection, send(value: unknown = frame()) { state.receive(JSON.stringify(value)); } };
 }
+
+test('startup freezes domain bindings, accepts shared entities and rejects ambiguous definitions',()=>{
+  const entry=createJessicaWarningEventEntry({registry,now:()=>epoch,readAuthority:()=>assert.fail()});
+  const one={...entry,domain:'jessica-vacuum' as const};
+  const two={...one,id:'second',domain:'reminder' as const,description:'Second domain fixture',eventTypes:['state_changed']};
+  const source={type:'ha' as const,ref:sourceRef,inputId:'fixture'};
+  const route=initializeEventRoutes([one,two]);
+  two.eventTypes.length=0;
+  assert.deepEqual(route('state_changed',VACUUM_ENTITY,frame(),source).map(x=>x.input.domain),['jessica-vacuum','reminder']);
+  assert.deepEqual(route('unbound',VACUUM_ENTITY,frame(),source),[]);
+  assert.throws(()=>initializeEventRoutes([one,one]),/ha_route_binding_invalid/);
+  assert.throws(()=>initializeEventRoutes([{...one,description:''}]),/ha_route_binding_invalid/);
+});
 
 test('synthetic HA attribute-only warning crosses service, grant, domain, Response and DomainResult with no Run/effects', async () => {
   const f = fixture(); await f.service.start(f.context); f.send();

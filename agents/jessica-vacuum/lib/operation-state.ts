@@ -95,7 +95,13 @@ const IndexSchema = Type.Union([
   object({ version: Type.Literal('3'), operationId: Nonempty, result: ResultSchema, correlation: CorrelationV2Schema }),
 ]);
 const CanaryClaimSchema = object({ version: Type.Literal('1'), requestKey: Nonempty, operationId: Nonempty, claimedAt: Nonempty });
+const FaultEpisodeSchema = object({version:Type.Literal('1'), observedAt:Nonempty,
+  active:Type.Boolean(), identity:Nonempty, receipt:nullable(SentReceiptSchema)});
+type FaultEpisode = Static<typeof FaultEpisodeSchema>;
+const FAULT_KEY = 'fault:jessica-vacuum';
 export interface StateRecords {
+  'fault:jessica-vacuum': FaultEpisode;
+  [key: `fault-history:${string}`]: FaultEpisode;
   'device:jessica-vacuum': Device;
   [key: `request:${string}`]: History;
   [key: `operation:${string}`]: Static<typeof IndexSchema>;
@@ -580,6 +586,29 @@ export function createOperationState(store: AtomicKeyedState<StateRecords>, { ve
     const write = await store.compareAndSetAuthorized(DEVICE_KEY, observed, releasedDevice(held), current);
     return status('confirmed', write === 'applied' ? 'released' : 'conflict');
   }
+  // A fault is device evidence, independent of the cleaning owner and terminal grant.
+  // Only a newer, verified clear re-arms. Never replay an unconfirmed send.
+  async function transitionFault(active:boolean, observedAt:string, identity:string, guard:()=>void) {
+    const before = await store.observe(FAULT_KEY);
+    const prior = before.value === undefined ? null : decode(FaultEpisodeSchema,before.value,'jessica_fault_state_invalid');
+    if (!store.compareAndSetAuthorized || !Number.isFinite(Date.parse(observedAt)) ||
+        prior && !(Date.parse(prior.observedAt) < Date.parse(observedAt)) || active === (prior?.active ?? false)) return false;
+    guard();
+    if (prior && !active) {
+      const key = `fault-history:${prior.identity}` as const;
+      if (!await store.registerIfAbsent(key, prior) && !isDeepStrictEqual(await store.lookup(key),prior))
+        throw new Error('Jessica fault history conflict');
+    }
+    return await store.compareAndSetAuthorized(FAULT_KEY,before,
+      {version:'1',observedAt,active,identity,receipt:null},guard) === 'applied';
+  }
+  async function archiveFault(receipt:CompletionReceipt, guard:()=>void) {
+    const before = await store.observe(FAULT_KEY);
+    const prior = decode(FaultEpisodeSchema,before.value,'jessica_fault_state_invalid');
+    if (!prior.active || prior.identity !== receipt.identity || prior.receipt || !store.compareAndSetAuthorized ||
+        await store.compareAndSetAuthorized(FAULT_KEY,before,{...prior,receipt:decode(SentReceiptSchema,receipt,'jessica_fault_receipt_invalid')},guard) !== 'applied')
+      throw new Error('Jessica fault receipt conflict');
+  }
   async function claimUnderTest(id: string, key: string, operationId: string, now: Date): Promise<boolean> {
     const entry: Static<typeof CanaryClaimSchema> = { version: '1', requestKey: key, operationId, claimedAt: now.toISOString() };
     if (await store.registerIfAbsent(`under-test:${id}`, entry)) return true;
@@ -734,6 +763,6 @@ export function createOperationState(store: AtomicKeyedState<StateRecords>, { ve
     return record.result;
   }
   return Object.freeze({ active, resource, history, operation, correlation, controlTarget, reserve, transition, finish, claimUnderTest,
-    completionCandidate, claimCompletion, completionCurrent, commitNotification, archiveDelivery, releaseDelivered, matchesSnapshot, matchesOperation, claimMutation, mutationCurrent, settleMutation, releaseResource });
+    transitionFault, archiveFault, completionCandidate, claimCompletion, completionCurrent, commitNotification, archiveDelivery, releaseDelivered, matchesSnapshot, matchesOperation, claimMutation, mutationCurrent, settleMutation, releaseResource });
 }
 export type OperationState = ReturnType<typeof createOperationState>;

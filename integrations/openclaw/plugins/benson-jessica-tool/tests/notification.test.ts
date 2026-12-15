@@ -23,7 +23,7 @@ const storeModule: string = 'openclaw/plugin-sdk/plugin-state-store-runtime';
 const nativeStore: unknown = await import(storeModule);
 assert(plain(nativeStore) && typeof nativeStore.createPluginStateKeyedStore === 'function');
 const { createPluginStateKeyedStore } = nativeStore;
-const { default: routing } = await import('../../../benson-routing/src/index.js');
+const { createRoutingEntry } = await import('../../../benson-routing/src/index.js');
 const { default: shippedEntry, createJessicaToolEntry } = await import('../src/index.js');
 const { fixture } = await import('./fixtures/domain-state.js');
 const { JESSICA_STATE_OPTIONS, planStoppedJessicaRelease } = await import('../../../../../agents/jessica-vacuum/lib/operation-state.js');
@@ -64,7 +64,7 @@ type Controls = { controlFault?: 'missing' | 'replacement' | 'expire'; lockedRou
 
 // Only the host I/O ports are fixtures. Register the ordinary entries, execute their
 // native callbacks, and reopen the pinned SDK store for each durable-state assertion.
-async function setup(t: TestContext, { allowRelease = true, configure, startService = true, useShippedEntry = false, pair = false, stopTrial = false, profile = false, home = false, denyNotify = false, expectedPeer = target }: { expectedPeer?: string; pair?: boolean; stopTrial?: boolean; profile?: boolean; home?: boolean; denyNotify?: boolean; allowRelease?: boolean; configure?: (config: Config) => void; startService?: boolean; useShippedEntry?: boolean } = {}) {
+async function setup(t: TestContext, { warnings, allowRelease = true, configure, startService = true, useShippedEntry = false, pair = false, stopTrial = false, profile = false, home = false, denyNotify = false, expectedPeer = target }: { warnings?:'read'|'notify'; expectedPeer?: string; pair?: boolean; stopTrial?: boolean; profile?: boolean; home?: boolean; denyNotify?: boolean; allowRelease?: boolean; configure?: (config: Config) => void; startService?: boolean; useShippedEntry?: boolean } = {}) {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const dir = mkdtempSync(join(isolated, 'domain-'));
   const registered = { hooks: [], typedHooks: [] as {hookName: string; pluginId: string; handler():void}[], plugins: [] };
@@ -114,8 +114,9 @@ async function setup(t: TestContext, { allowRelease = true, configure, startServ
   }
   writePolicy(policy);
   writeFileSync(join(dir, 'recipients.json'), JSON.stringify(roster));
+  // One disposable SDK database, independent namespaces below its per-process writer limit.
   const open = (options: typeof JESSICA_STATE_OPTIONS) => createPluginStateKeyedStore('benson-jessica-tool', {
-    ...options, env: { ...process.env, OPENCLAW_STATE_DIR: dir } });
+    ...options, namespace: options.namespace + '-' + basename(dir).toLowerCase(), env: process.env });
   const lookup = async <K extends keyof StateRecords>(key: K) => {
     const value = await open(JESSICA_STATE_OPTIONS).lookup(key);
     assert(plain(value), 'missing native state row ' + key);
@@ -127,9 +128,13 @@ async function setup(t: TestContext, { allowRelease = true, configure, startServ
     notify: { authorityRef: 'offline-notify', authorityRevision: '1', expiresAt },
     ...(allowRelease ? { reconcile: { authorityRef: 'offline-release', authorityRevision: '1', expiresAt } } : {}) } };
   configure?.(pluginConfig);
-  const pluginRoot = resolve('output/typescript/integrations/openclaw/plugins/benson-jessica-tool');
-  const cfg = { plugins: { enabled: true, allow: ['whatsapp', id], load: { paths: [provider, pluginRoot] },
-    entries: { whatsapp: { enabled: true, config: { dir, expectedPeer } }, [id]: { enabled: true, config: pluginConfig } } }, channels: { whatsapp: { enabled: true } } };
+  const pluginRoot = resolve(import.meta.dirname,'..');
+  const routingConfig = warnings ? {knownEventAuthority:{subject:'observer',sourceRef:'offline-ha',
+    authorityRef:'offline-read',authorityRevision:'1',expiresAt,...warnings==='notify'?{faultNotify:{
+      subject:'oren',authorityRef:'offline-fault',authorityRevision:'1',expiresAt}}:{}}} : {};
+  let eventBinding:unknown;
+  const cfg = { plugins: { enabled: true, allow: ['whatsapp', 'benson-routing', id], load: { paths: [provider, pluginRoot] },
+    entries: { 'benson-routing':{enabled:true,config:routingConfig}, whatsapp: { enabled: true, config: { dir, expectedPeer } }, [id]: { enabled: true, config: pluginConfig } } }, channels: { whatsapp: { enabled: true } } };
   let publishedConfig = cfg;
   function publish(change: (entry: {config: Config}) => void) { const next = structuredClone(publishedConfig); change(next.plugins.entries[id]! as {config: Config}); publishedConfig = next; }
   const api = { config: cfg, get pluginConfig() { return publishedConfig.plugins.entries[id]?.config; }, registrationMode: 'full', logger,
@@ -140,7 +145,10 @@ async function setup(t: TestContext, { allowRelease = true, configure, startServ
       assert(['recipients.json', 'policy.v2.json'].includes(basename(path))); return join(dir, basename(path));
     },
     runtime: { config: { current(options?: {clone?: boolean}) { return options?.clone ? structuredClone(publishedConfig) : publishedConfig; } }, state: { openKeyedStore: open }, channel: { runtimeContexts: {
-      get() { return binding; }, register({ context }: { context: NonNullable<typeof binding> }) { assert.equal(binding, undefined); binding = context; return { dispose() { binding = undefined; } }; } } } },
+      get(key:{channelId:string;accountId:string}) { return key.channelId==='ha'?(key.accountId===id?eventBinding:undefined):binding; },
+      register({context,channelId}: {context: NonNullable<typeof binding>;channelId:string}) {
+        if(channelId==='ha') {assert.equal(eventBinding,undefined);eventBinding=context;return {dispose(){eventBinding=undefined;}};}
+        assert.equal(binding, undefined); binding = context; return { dispose() { binding = undefined; } }; } } } },
     on(name: string, fn: (...args: unknown[]) => unknown) { hooks.set(name, [...(hooks.get(name) ?? []), fn]); },
     registerTool(factory: unknown, { name }: { name: string }) { tools.set(name, factory); },
     registerService(value: NonNullable<typeof service>) { assert.equal(service, undefined); service = value; } };
@@ -155,7 +163,7 @@ async function setup(t: TestContext, { allowRelease = true, configure, startServ
     frame(value: unknown) { this.emit('message', Buffer.from(JSON.stringify(value)), false); }
     terminate() { this.emit('close'); }
   }
-  routing.register!(api as unknown as OpenClawPluginApi);
+  let notice:PromiseWithResolvers<Observed> | undefined, noticeAt: string;
   function frame(id: number, event_type: string, data: unknown, at = iso(), context?: unknown) {
     socket.frame({ type: 'event', id, event: { event_type, time_fired: at, data, ...(context ? { context } : {}) } });
   }
@@ -192,11 +200,14 @@ async function setup(t: TestContext, { allowRelease = true, configure, startServ
   let restores = 0, interrupted = false;
   const calls = { sockets: 0, credentials: 0 };
   const completionIO: IO = { async loadSocket() { calls.sockets++; return Socket as unknown as Awaited<ReturnType<NonNullable<IO['loadSocket']>>>; }, async readCredential() { calls.credentials++; return 'synthetic-only'; },
-    observe(value) { nextResult?.resolve(value); }, transport: {
+    observe(value) {
+      if (value.operation === 'device_fault' && factData(value).observedAt === noticeAt) notice?.resolve(value);
+      if(value.operation==='clean_completion') nextResult?.resolve(value);
+    }, transport: {
     async post(path, input, guard) {
       await guard.assertMutationCurrent(); guard.assertCurrent();
       restores++;
-      assert.equal(messages().length,interrupted ? 4 : 2);
+      assert.equal(messages().length,interrupted ? 4 : warnings==='notify'?3:2);
       t.mock.timers.tick(10);
       if (restores === 1) {
         assert.equal(path,'/api/services/number/set_value');
@@ -292,9 +303,11 @@ async function setup(t: TestContext, { allowRelease = true, configure, startServ
       device.taskStatus = { state: 'room_cleaning', observedAt: iso(), sourceUpdatedAt: iso() }; return { accepted: true };
     } });
   const plugin = useShippedEntry ? shippedEntry : createJessicaToolEntry({ completionIO, deviceFor });
+  const routing = createRoutingEntry(completionIO);
+  routing.register!({...api,pluginConfig:routingConfig} as unknown as OpenClawPluginApi);
   plugin.register!(api as unknown as OpenClawPluginApi);
   const ctx = { config: {}, stateDir: dir, logger, serviceHealth: {
-    reportFailure(error: unknown) { serviceFailures.push(error instanceof Error ? error.message : String(error)); nextResult?.reject(error); }, clearFailure() {} } };
+    reportFailure(error: unknown) { if (warnings === 'notify') notice?.reject(error); serviceFailures.push(error instanceof Error ? error.message : String(error)); nextResult?.reject(error); }, clearFailure() {} } };
   t.after(() => { service?.stop?.(ctx); lifetime.abort(); });
   if (startService) await service!.start(ctx);
   async function start(id: string, peer = target, control?: 'pause'|'dock'|'stop') {
@@ -374,13 +387,83 @@ async function setup(t: TestContext, { allowRelease = true, configure, startServ
   }
   return { start, terminal, event, stateFrame, get restores() { return restores; }, retouch() { wetAt = iso(); }, sessions, taskFrame, serviceFrame, get messages() { return messages(); }, lookup, controls, publish, calls, serviceFailures,
     withdrawInPlace() { delete pluginConfig.completionAuthority!.reconcile; },
+    faultEvent(active:boolean,repeated=false) {
+      noticeAt = iso();
+      notice = Promise.withResolvers();
+      const emit=()=>stateFrame({entity_id:entity,state:active?'error':'cleaning',last_updated:iso(),
+        attributes:{has_error:active,error:active?'Brush':'No error',started:true,running:!active,paused:active,
+          active_segments:segments,cleaned_area:7,selected_map_id:1,docked:false,
+          task_status_device_observation:{value:3,source_read_at:iso()}}});
+      emit();
+      if(repeated){t.mock.timers.tick(1000);emit();}
+      return notice.promise;
+    },
     service, startMonitoring() { return Promise.resolve(service!.start(ctx)); },
-    async restart() { service!.stop?.(ctx); service = undefined; plugin.register!(api as unknown as OpenClawPluginApi); await service!.start(ctx); },
+    async restart() { service!.stop?.(ctx); eventBinding = undefined; plugin.register!(api as unknown as OpenClawPluginApi); await service!.start(ctx); },
     loseAck() { writeFileSync(join(dir, 'lose-ack'), ''); },
     addOutboundHook() { registered.typedHooks.push({ hookName: 'message_sending', pluginId: 'synthetic', handler() {} }); },
     select(value: Session) { selected = value; },
     revokeNotify() { writePolicy({ ...policy, rules: policy.rules.filter(rule => rule.actionClass !== 'notify') }); } };
 }
+
+test('shared ingress routes Brush once, retains the owned launch through recovery and settles separately', async t => {
+  const f=await setup(t,{warnings:'notify',pair:true,profile:true});
+  const original=await f.start('brush');
+  t.mock.timers.tick(60000);
+  const alert=await f.faultEvent(true,true);
+  assert.equal(alert.effects.status,'known');
+  assert.equal(f.messages.length,2);
+  assert.match(f.messages[1].text,/מברשת/);
+  assert.equal(f.messages[1].to,target);
+  assert.equal(f.restores,0);
+  assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,original.correlation.owner);
+  t.mock.timers.tick(60000);
+  await f.faultEvent(false);
+  f.controls.progressFields={started:true,running:true,paused:false,docked:false,error:'No error',cleaned_area:13};
+  f.terminal();
+  const result=await f.event();
+  assert.equal(factData(result).completion,'inferred');
+  assert.equal(f.messages.length,3);
+  assert.equal(f.restores,1);
+  assert.equal((await f.lookup('device:jessica-vacuum')).resource.owner,null);
+  assert.deepEqual(f.calls,{sockets:1,credentials:1});
+  assert.deepEqual(f.serviceFailures,[]);
+});
+
+test('a read grant cannot send a fault or turn a paused cycle into a successful completion',async t=>{
+  const f=await setup(t,{warnings:'read'});
+  const launch=await f.start('no-fault-grant');
+  t.mock.timers.tick(60000);
+  void f.faultEvent(true);
+  f.terminal();
+  const result=await f.event();
+  assert.equal(factData(result).completion,'uncertain');
+  assert.equal(f.messages.length,2);
+  assert.match(f.messages[1].text,/לא ניתן לאמת/);
+  assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,launch.correlation.owner);
+});
+
+test('external fault uses its own grant and survives a restart without replay',async t=>{
+  const f=await setup(t,{warnings:'notify',configure:cfg=>{delete cfg.completionAuthority;}});
+  const stale = f.faultEvent(true);
+  t.mock.timers.tick(1000);
+  f.stateFrame({entity_id:entity,state:'cleaning',last_updated:iso(),attributes:{has_error:false,error:'No error'}});
+  assert.equal((await stale).outcome.disposition,'suppressed');
+  assert.equal(f.messages.length,0);
+  t.mock.timers.tick(1000);
+  await f.faultEvent(true);
+  assert.equal(f.messages.length,1);
+  assert((await f.lookup('fault:jessica-vacuum')).receipt);
+  await f.restart();
+  t.mock.timers.tick(1000);
+  assert.equal((await f.faultEvent(true)).outcome.disposition,'suppressed');
+  t.mock.timers.tick(1000);
+  await f.faultEvent(false);
+  t.mock.timers.tick(1000);
+  await f.faultEvent(true);
+  assert.equal(f.messages.length,2);
+  assert.equal(f.sessions.length,0);
+});
 
 test('the shipped entry registers the completion service for an authorized configuration', async t => {
   const f = await setup(t, { useShippedEntry: true, startService: false });
@@ -588,18 +671,22 @@ for (const outcome of ['failed','interrupted','uncertain'] as const) test('termi
   assert.equal(f.messages.length,2);
 });
 
-test('terminal outcome with lost send acknowledgement retains the grant across restart', async t => {
-  const f = await setup(t,{home:true});
+test('terminal outcome with lost send acknowledgement retains the grant across restart', {timeout:20_000}, async t => {
+  const f = await setup(t,{home:true,warnings:'notify'});
   const original = await f.start('home');
   f.terminal();
   f.controls.rowFields = {completed:false,cleaned_area:'0 m²'};
   f.loseAck();
   await assert.rejects(f.event(),/reconciliation_required/);
+  t.mock.timers.tick(1000);
+  await f.faultEvent(true);
+  assert.match(f.messages.at(-1).text,/מברשת/);
+  assert.equal(f.calls.sockets,1);
   await f.restart();
   const result = await f.event();
   assert.equal(factData(result).delivery,'unknown');
   assert.equal(factData(result).completion,'uncertain');
-  assert.equal(f.messages.length,2);
+  assert.equal(f.messages.length,3);
   assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,original.correlation.owner);
 });
 
@@ -923,9 +1010,18 @@ test('a subscription gap permanently retires the original completion source', as
 
 for (const fault of ['two-new-rows', 'changed-room', 'running-other-room-without-task-sample', 'history-room', 'foreign blocked room', 'current-room-pause', 'foreign-return',
   'rewritten-history', 'duration-exceeds-window', 'late-history-start', 'republished-impossible-duration', 'room-map-change',
-  'malformed-reported-duration', 'same-room-replacement', 'restart-before-terminal']) {
+  'malformed-reported-duration', 'same-room-replacement', 'replacement-after-terminal', 'restart-before-terminal']) {
   test('composite retains custody on ' + fault, { timeout: 20_000 }, async t => {
     const f = await setup(t), run = await f.start('contradiction');
+    if (fault === 'replacement-after-terminal') {
+      t.mock.timers.tick(60000);
+      void f.faultEvent(true);
+      t.mock.timers.tick(1000);
+      f.taskFrame('CHARGING',true,run.segment);
+      t.mock.timers.tick(1000);
+      f.taskFrame('SEGMENT_CLEANING',false,run.segment);
+      f.controls.progressFields={started:true,running:true,paused:false,docked:false,error:'No error',cleaned_area:13};
+    }
     if (fault === 'same-room-replacement') f.serviceFrame('vacuum_clean_segment', { entity_id: entity, segments: run.segment });
     if (fault === 'restart-before-terminal') await f.restart();
     if (fault === 'rewritten-history') f.controls.rewriteRow = true;

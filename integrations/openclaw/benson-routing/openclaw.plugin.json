@@ -21,6 +21,17 @@
         "properties": {
           "sourceRef": { "$ref": "#/$defs/id" },
           "subject": { "$ref": "#/$defs/id" },
+          "faultNotify": {
+            "description": "Separate permission for Jessica device fault episodes on the approved private route.",
+            "type": "object", "additionalProperties": false,
+            "required": ["subject","authorityRef","authorityRevision","expiresAt"],
+            "properties": {
+              "subject": { "const": "oren" },
+              "authorityRef": { "$ref": "#/$defs/id" },
+              "authorityRevision": { "$ref": "#/$defs/id" },
+              "expiresAt": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 }
+            }
+          },
           "authorityRef": { "$ref": "#/$defs/id" },
           "authorityRevision": { "$ref": "#/$defs/id" },
           "expiresAt": { "type": "integer", "minimum": 1, "maximum": 9007199254740991, "description": "Absolute expiry in Unix milliseconds." }

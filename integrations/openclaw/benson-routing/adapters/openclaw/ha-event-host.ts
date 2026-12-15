@@ -9,7 +9,7 @@ import { MAX_HA_EVENT_BYTES, reportHaEventDiagnostic, type HaEventConnection,
 
 // Same canonical grant; inputId is supplied only by the actual admitted event.
 const MonitoringGrantSchema = Type.Omit(GrantSchema, ['inputId']);
-type MonitoringGrant = Static<typeof MonitoringGrantSchema>;
+export type MonitoringGrant = Static<typeof MonitoringGrantSchema>;
 export const HA_EVENT_ENDPOINT = `${HA_URL.replace(/^http:/, 'ws:')}/api/websocket`;
 // Preserve the existing outbound auth/command bound as raw intake grows.
 const MAX_HA_COMMAND_BYTES = 8192;
@@ -58,6 +58,7 @@ function adaptSocket(socket: NativeSocket, diagnose: HaEventDiagnostics | undefi
  * Default callbacks are production-capable and require separate live approval. */
 export function createHaEventHostBinding(deps: {
   endpoint: string; grant: MonitoringGrant; revoked: AbortSignal; now(): number;
+  monitorUntil?: number;
   reconciliation?: { grant: MonitoringGrant; revoked: AbortSignal };
   assertGrantCurrent?(scope: 'read' | 'notify' | 'reconcile'): void;
   subscriptionId: number; handshakeTimeoutMs: number;
@@ -72,6 +73,7 @@ export function createHaEventHostBinding(deps: {
   const grant = freeze(read(MonitoringGrantSchema, deps.grant, 'ha_host_grant_invalid'));
   if (endpoint !== HA_EVENT_ENDPOINT || grant.sourceType !== 'ha' || grant.scopes.length !== 1 || grant.scopes[0] !== scope || (scope === 'notify' && grant.domain !== 'jessica-vacuum') ||
       ![grant.sourceRef, grant.subject, grant.authorityRef, grant.authorityRevision].every(identifier)) fail('ha_host_binding_invalid');
+  const expiresAt = deps.monitorUntil ?? grant.expiresAt;
   const release = deps.reconciliation;
   const releaseGrant = release && freeze(read(MonitoringGrantSchema, release.grant, 'ha_reconciliation_grant_invalid'));
   if (releaseGrant && (scope !== 'notify' || releaseGrant.sourceType !== 'ha' || releaseGrant.sourceRef !== grant.sourceRef ||
@@ -96,7 +98,7 @@ export function createHaEventHostBinding(deps: {
   const onCallerAbort = () => retire('host_caller_abort');
   const onRevoked = () => retire('host_revoked');
   const current = () => {
-    if (lifetime.signal.aborted || revoked.aborted || caller?.aborted || clock() >= grant.expiresAt) {
+    if (lifetime.signal.aborted || revoked.aborted || caller?.aborted || clock() >= expiresAt) {
       retire(revoked.aborted ? 'host_revoked' : caller?.aborted ? 'host_caller_abort' : 'host_grant_expired');
       fail('ha_host_authority_retired');
     }
@@ -130,7 +132,7 @@ export function createHaEventHostBinding(deps: {
       used = true; caller = signal;
       try {
         current();
-        const remaining = grant.expiresAt - clock();
+        const remaining = expiresAt - clock();
         if (remaining < 1 || remaining > 2_147_483_647) fail('ha_host_lifetime_invalid');
         caller.addEventListener('abort', onCallerAbort, { once: true }); revoked.addEventListener('abort', onRevoked, { once: true });
         timer = setTimeout(() => retire('host_grant_expired'), remaining);
