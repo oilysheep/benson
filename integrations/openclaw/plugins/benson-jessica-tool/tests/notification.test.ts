@@ -41,7 +41,7 @@ writeFileSync(join(provider, 'openclaw.plugin.json'), JSON.stringify({ id: 'what
 copyFileSync(new URL('./fixtures/notification-provider.js', import.meta.url), join(provider, 'index.js'));
 
 const target = '+12025550101', accountId = 'offline-account', subject = 'oren';
-const request = 'נקה את שירותי האורחים', startText = 'הניקוי בחדר שביקשת התחיל.';
+const request = 'נקה את שירותי האורחים', startText = 'התחלתי לנקות את שירותי האורחים.';
 const endText = 'לפי נתוני הניקוי, ג׳סיקה סיימה לנקות את שירותי האורחים.';
 const sessionKey = 'agent:main:whatsapp:direct:offline', entity = 'vacuum.jesica_jesica';
 const iso = () => new Date().toISOString();
@@ -333,9 +333,11 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
       return { text: 'untrusted model candidate' };
     }, Object.freeze({ ctx: message, abortSignal: lifetime.signal }));
     const approved = turn.beforeNativeDeliver(prepared, { kind: 'final' });
-    const profileStart = pair && initialWetness === 20 ? 'הניקוי התחיל.' :
-      'הניקוי התחיל. ההגדרות לבקשה זו בלבד. שחזור הגדרות טרם אומת.';
-    assert.deepEqual(approved, { text: control === 'stop' ? 'ג׳סיקה עצרה את הניקוי. חזרה לעמדה לא אומתה.' : control === 'dock' ? 'הניקוי הופסק וג׳סיקה חזרה לעמדת הטעינה.' : control === 'pause' ? 'ג׳סיקה השהתה את הניקוי.' : home ? 'ניקוי הבית התחיל.' : profile ? profileStart : pair ? 'הניקוי בחדרים שביקשת התחיל.' : startText }); assert.equal(turn.beforeNativeDeliver(prepared, { kind: 'final' }), null);
+    const profileStart = pair
+      ? 'התחלתי לנקות את שירותי האורחים ואת המסדרון בשאיבה ושטיפה, בעוצמת שאיבה חזקה, ברמת רטיבות 20 ובמסלול רגיל.' +
+        (initialWetness === 20 ? '' : ' בסיום אחזיר את רמת הרטיבות להגדרה הקודמת.')
+      : 'התחלתי לנקות את שירותי האורחים ברמת רטיבות 20 ובמסלול מהיר. בסיום אחזיר את ההגדרות ששיניתי למצבן הקודם.';
+    assert.deepEqual(approved, { text: control === 'stop' ? 'ג׳סיקה עצרה את הניקוי. חזרה לעמדה לא אומתה.' : control === 'dock' ? 'הניקוי הופסק וג׳סיקה חזרה לעמדת הטעינה.' : control === 'pause' ? 'ג׳סיקה השהתה את הניקוי.' : home ? 'התחלתי לנקות את כל הבית.' : profile ? profileStart : pair ? 'התחלתי לנקות את הסלון ואת המסדרון.' : startText }); assert.equal(turn.beforeNativeDeliver(prepared, { kind: 'final' }), null);
     const sent = await sendDurableMessageBatch({ cfg, channel: 'whatsapp', accountId, to: peer, payloads: [approved], durability: 'required' });
     assert(sent.status === 'sent', 'offline delivery failed'); assert.equal(sent.receipt.primaryPlatformMessageId, messages().at(-1).messageId);
     selected = sessions.at(-1)!;

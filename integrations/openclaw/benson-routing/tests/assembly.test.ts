@@ -487,7 +487,7 @@ for (const fault of ['none', 'cancel-before-effect', 'domain-before-effect', 'pe
       assert.equal(native.controller.beforeNativeDeliver(payload(), { kind: 'final' }), null);
     } else {
       const approved = await resolved; assert(plain(approved));
-      assert.equal(approved.text, 'הניקוי בחדר שביקשת התחיל.'); assert.equal(effects, 1); assert(reads > 0);
+      assert.equal(approved.text, 'התחלתי לנקות את הסלון.'); assert.equal(effects, 1); assert(reads > 0);
       assert(captured); const retainedTurn = captured; assert.throws(() => retainedTurn.source(toolContext));
       if (fault === 'cancel-before-deliver') abort.abort();
       if (fault === 'route-changed') native.ctx.From = '+15550000003';
