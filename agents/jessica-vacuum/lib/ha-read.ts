@@ -643,7 +643,12 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
         if (d.entity_id !== taskAlias) return null;
         const afterBarrier = fired >= readinessAfter;
         activityBarrier(fired);
-        if (run && fired >= Date.parse(run.dispatchedAt)) observeScope(run,d,registry);
+        if (run && fired >= Date.parse(run.dispatchedAt)) {
+          // Dreame task events can carry an empty point dictionary after clearing cruise targets.
+          const points = d.active_cruise_points;
+          observeScope(run, plain(points) && Object.keys(points).length === 0
+            ? { ...d, active_cruise_points: [] } : d, registry);
+        }
         const returned = d.completed === true && (d.status === 'CHARGING' || d.status === 'BACK_HOME');
         // Dreame can retain PAUSED on the final task event after an owned
         // return-to-base. This only permits a fresh physical readiness read.
