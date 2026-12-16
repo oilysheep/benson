@@ -15,7 +15,7 @@ import { normalizeLegacyTaskResult } from '../../../benson-routing/core/legacy-r
 import { isJessicaRoomActionRequest, resolveJessicaRoomAction, executeJessicaRoomTask } from '../../../../../agents/jessica-vacuum/lib/task.js';
 import { createJessicaExecutor } from '../../../../../agents/jessica-vacuum/lib/executor.js';
 import { ingressInputId, ingressTextHash, type NativeCurrentInputEvidence, type CurrentRequestEvidence, type ConversationCutoff } from '../../../benson-routing/core/conversation-context.js';
-import { renderJessicaDomainResult, renderJessicaStartText } from '../../../../../agents/jessica-vacuum/lib/presentation.js';
+import { renderJessicaDomainResult, renderJessicaStartText, startRoomLabels } from '../../../../../agents/jessica-vacuum/lib/presentation.js';
 import { createMainResponseDelivery } from '../../../benson-routing/core/response-control.js';
 import { createResponseV4Envelope } from '../../../benson-routing/core/legacy-response.js';
 
@@ -168,7 +168,7 @@ test('cleaning start names verified targets, requested settings and only actual 
       verified:true,warnings:[],error:null,pendingContext:null,data:{operationId:'start',rooms:rooms.map(r=>r.slug),
         outcome:'started',dispatch:'accepted',appliedSettings:{},requestedProfile:request.preferences!,
         profileChanges:changes!,observation:{state:'cleaning',observedAt:at,sourceUpdatedAt:at,
-          activeSegments:rooms.map(r=>r.segmentId),currentSegment:null}}});
+          activeSegments:rooms.map(r=>r.segmentId),currentSegment:null}}}, startRoomLabels(rooms));
   };
   const command = 'נקי את שירותי האורחים עם עוצמת שאיבה רגילה';
   const start = 'התחלתי לנקות את שירותי האורחים בעוצמת שאיבה רגילה.';
@@ -355,11 +355,27 @@ function nativeActionResponse(f: ReturnType<typeof nativeRoomActionFixture>, res
       assertResponseCurrent: current, renderDomainResult: renderJessicaDomainResult } });
 }
 
+test('a room name that cannot be presented fails before dispatch', async () => {
+  const f = roomActionFixture();
+  f.room.label = 'Living Room';
+  await assert.rejects(f.run(), /jessica_completion_room_label_invalid/);
+  assert.equal(f.effects(), 0);
+});
+
 test('native room action: native Response owner prepares only the verified start and rechecks retained custody', async () => {
-  const f = nativeRoomActionFixture(), result = validateDomainResult((await f.run()).details);
+  const f = nativeRoomActionFixture();
+  // Only the selected registry knows the reviewed spelling. The captured plugin
+  // may have no adjacent config directory at all.
+  f.room.aliases = f.room.aliases.filter(alias => alias !== 'הסלון');
+  const result = validateDomainResult((await f.run()).details);
+  assert.equal(result.content?.state === 'usable' && result.content.text, 'התחלתי לנקות את סלון.');
   const response = nativeActionResponse(f, result);
   const prepared = response.prepare({ text: 'Untrusted completion claim from Main' });
-  assert.equal(prepared.text, 'התחלתי לנקות את הסלון.');
+  assert.equal(prepared.text, 'התחלתי לנקות את סלון.');
+  assert(plain(result.facts.data));
+  assert.equal(renderJessicaDomainResult({ ...result, facts: { ...result.facts,
+    data: { ...result.facts.data, roomLabels: [{ slug: f.room.slug, segmentId: 999, label: f.room.label }] } } },
+    { language: 'he' }).kind, 'unsupported');
   assert.equal(response.snapshot().outcome, 'prepared');
   assert.equal(renderJessicaDomainResult({ ...result, facts: { ...result.facts,
     verificationScope: ['room_cleaning_completion'] } }, { language: 'he' }).kind, 'unsupported');

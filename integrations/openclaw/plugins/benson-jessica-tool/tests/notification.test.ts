@@ -582,10 +582,17 @@ for (const home of [false,true]) test('owned interruption verified stop retains 
   assert.equal(held.version,'9');
   assert.deepEqual(held.resource.owner,clean.correlation.owner);
   assert.equal(f.messages.length,2);
+  if (!home) f.controls.terminalFields = { status: 'PAUSED' };
   f.terminal(); f.controls.ready = false;
   const stopped = factData(await f.event());
   assert.equal(stopped.completion,'interrupted');
   assert.equal(stopped.release,'awaiting_readiness');
+  if (!home) {
+    // A stop has no witnessed return-to-base. PAUSED cannot clear its barrier.
+    f.controls.ready = true;
+    assert.equal(factData(await f.event()).release,'awaiting_readiness');
+    assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,clean.correlation.owner);
+  }
   assert.equal(f.messages.length,3);
   assert.equal(f.messages[2].text, 'הניקוי הופסק לבקשתך.');
 });
@@ -614,6 +621,12 @@ for (const profile of [false,true]) test('owned interruption suppresses completi
   await f.start('second',target,'pause');
   assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,clean.correlation.owner);
   await f.start('third',target,'dock');
+  if (profile) {
+    // Generation 20 had no subsequent CHARGING/BACK_HOME task event.
+    f.taskFrame('PAUSED', true, clean.segment);
+    f.controls.omitTaskEvents = true;
+    f.controls.rowFields = { completed: false };
+  }
   assert.equal(f.restores,0);
   assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,clean.correlation.owner);
   f.terminal(); f.controls.ready = false;
@@ -622,6 +635,16 @@ for (const profile of [false,true]) test('owned interruption suppresses completi
   assert.equal(waiting.release,'awaiting_readiness');
   assert.equal(f.restores,0);
   f.controls.ready = true;
+  if (profile) {
+    // A fresh dock event cannot make an old device task sample current.
+    f.controls.duringRead = () => {
+      f.controls.dockFields = { task_status_device_observation: { value: 0, source_read_at: clean.dispatchedAt } };
+    };
+    assert.equal(factData(await f.event()).release,'awaiting_readiness');
+    delete f.controls.dockFields;
+    assert.equal(f.restores,0);
+    assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,clean.correlation.owner);
+  }
   const ended = factData(await f.event());
   assert.equal(ended.completion,'interrupted');
   assert.equal(ended.release,'released');

@@ -14,7 +14,7 @@ import { validateTaskEnvelope } from '../../../integrations/openclaw/benson-rout
 import { readDomainFactsData, withDomainPending } from '../../../integrations/openclaw/benson-routing/core/domain-result.js';
 import { createNoRunDomainResult, NATIVE_READ_OUTCOME_VERSION, RESPONSE_CONTRACT_VERSION } from '../../../integrations/openclaw/benson-routing/core/envelope.js';
 import { controlReadResponse, controlActionResponse, controlNotificationResponse } from '../../../integrations/openclaw/benson-routing/core/response-control.js';
-import { renderJessicaStatusText, renderJessicaStartText, renderJessicaCompletionText } from './presentation.js';
+import { renderJessicaStatusText, renderJessicaStartText, renderJessicaCompletionText, startRoomLabels } from './presentation.js';
 import { validateResult, type Observation, type Result } from './results.js';
 import { changedFields } from './verification.js';
 import { IdentitySchema, parseExecuteRequest, type Preferences, type RoomProfile, type ExecuteRequest } from './schemas.js';
@@ -154,6 +154,8 @@ export async function executeJessicaRoomTask(raw: unknown, deps: {
   const control = cleaningControl(task.request);
   const { request, rooms, target } = control ? { request: { operation: control }, rooms: [], target: 'current-cleaning' }
     : resolveJessicaRoomAction(registry, task.request);
+  // Resolve display names before dispatch. A verified start must be renderable.
+  const labels = rooms.length ? startRoomLabels(rooms) : undefined;
   freeze(request);
   const action = { operation: request.operation, target };
   const current = () => {
@@ -216,12 +218,13 @@ export async function executeJessicaRoomTask(raw: unknown, deps: {
     ? changedFields(profile) : [];
   const display = changes.length && data ? { ...facts, data: { ...data,
     profileChanges: changes.map(({ key, segment, value }) => ({ key, segment, value, status: 'verified' as const })) } } : facts;
+  const roomLabels = facts.status === 'success' ? labels : undefined;
   const response = controlActionResponse(expected, { controller, admission,
-    renderOutcome: () => ({ schemaVersion: 2, message: renderJessicaStartText(display) }) });
+    renderOutcome: () => ({ schemaVersion: 2, message: renderJessicaStartText(display, roomLabels) }) });
   const result = createNoRunDomainResult(response, { controller, admission, language: 'he', normalizeFacts: () => ({
     status: facts.status, domain: facts.domain, domainSchemaVersion: facts.schemaVersion, operation: facts.operation,
     verified: facts.verified, verificationScope: facts.status === 'success' ? control ? [outcome] : rooms.length ? ['room_cleaning_start'] : ['home_cleaning_start'] : [],
-    data: display.data, warnings: facts.warnings, error: facts.error, effects: details,
+    data: roomLabels ? { ...display.data, roomLabels } : display.data, warnings: facts.warnings, error: facts.error, effects: details,
     uncertainty: possible || reconciliation.required ? [{ code: reason }] : [], pendingContext: null }) });
   const retainedWitness = witness;
   deps.retainResult?.(() => {

@@ -624,13 +624,19 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
         if (d.entity_id !== taskAlias) return null;
         const afterBarrier = fired >= readinessAfter;
         activityBarrier(fired);
+        if (run && fired >= Date.parse(run.dispatchedAt)) observeScope(run,d,registry);
+        const returned = d.completed === true && (d.status === 'CHARGING' || d.status === 'BACK_HOME');
+        // Dreame can retain PAUSED on the final task event after an owned
+        // return-to-base. This only permits a fresh physical readiness read.
+        const terminated = d.completed === true && d.status === 'PAUSED' &&
+          run?.control?.plan.operation === 'dock' && run.controlSeen && !run.invalid &&
+          !run.blocked && !run.faultAt && !run.interruption;
         if (d.completed === false) { idle = undefined; activityPending = true; activeSeen = afterBarrier; }
-        else if (activeSeen && afterBarrier && d.completed === true && (d.status === 'CHARGING' || d.status === 'BACK_HOME')) {
+        else if (activeSeen && afterBarrier && (returned || terminated)) {
           activityPending = false; activeSeen = false;
         } else if (d.completed !== true) { activityPending = true; activeSeen = false; }
         if (run && fired >= Date.parse(run.dispatchedAt)) {
-          observeScope(run,d,registry);
-          if (d.completed === true && (d.status === 'CHARGING' || d.status === 'BACK_HOME')) run.ended = true;
+          if (returned) run.ended = true;
           if (run.faultPause && run.ended && d.completed === false) run.invalid = true;
           const faultPaused = !run.ended && run.faultPause && !run.faultPause.resumed && !run.candidate &&
             fired >= Date.parse(run.faultPause.at);

@@ -1,10 +1,9 @@
-import { readFileSync } from 'node:fs';
 import { freeze, plain, boundedCopy, decode } from '../../../integrations/openclaw/benson-routing/core/value.js';
 import type { Presentation } from '../../../integrations/openclaw/benson-routing/core/response-control.js';
 import type { AnyDomainResult } from '../../../integrations/openclaw/benson-routing/core/contracts.js';
 import { validateDomainResultEnvelope, readDomainFactsData } from '../../../integrations/openclaw/benson-routing/core/domain-result.js';
 import { validateResult, ResultSchema, type ActionData } from './results.js';
-import { loadRegistry, type Registry } from './registry.js';
+import type { Registry } from './registry.js';
 import type { ExecutePlan, Preferences } from './schemas.js';
 import { formatUserDatetime } from '../../../shared/benson-datetime.js';
 /** Shared status wording derives only from validated domain facts, never model prose. */
@@ -33,8 +32,15 @@ export function renderJessicaDomainResult(raw: AnyDomainResult, options: { langu
     try {
       // The retained action witness owns Plan-dependent semantic validation.
       // Presentation decodes its validated facts without inventing a second Plan.
+      let action = readDomainFactsData(value.facts.data).value;
+      let roomLabels: unknown;
+      if (value.operation === 'clean' && value.outcome.status === 'success' && plain(action)) {
+        const { roomLabels: labels, ...result } = action;
+        roomLabels = labels;
+        action = result;
+      }
       const facts = decode(ResultSchema, { schemaVersion: value.domainSchemaVersion, domain: value.domain, operation: value.operation,
-        status: value.outcome.status, verified: value.facts.verified, data: readDomainFactsData(value.facts.data).value,
+        status: value.outcome.status, verified: value.facts.verified, data: action,
         warnings: value.warnings, error: value.failures.domain, pendingContext: null }, 'start_presentation_invalid');
       if (facts.status === 'success') {
         const data = facts.data;
@@ -51,7 +57,7 @@ export function renderJessicaDomainResult(raw: AnyDomainResult, options: { langu
         value.effects.status !== (facts.error.sideEffects === 'possible' ? 'possible' : facts.error.sideEffects === 'observed' ? 'known' : 'none') ||
         !value.failures.handling || value.failures.handling.code !== facts.error.code ||
         value.failures.handling.message !== facts.error.message || value.failures.handling.retryable !== false) return unsupported('unsupported_start_failure');
-      return rendered(renderJessicaStartText(facts));
+      return rendered(renderJessicaStartText(facts, roomLabels));
     } catch { return unsupported('unsupported_start_facts'); }
   }
   if (value.domain === 'jessica-vacuum' && value.executionMode === 'agentic' && value.outcome.status === 'unknown' &&
@@ -101,16 +107,20 @@ function cleaningOptions(p: Partial<Preferences>) {
       (wash.minutes ? `כל ${wash.minutes} דקות` : 'לפי זמן')));
   return parts.length ? ' ' + hebrewList(parts) : '';
 }
-function cleaningStart(data: ActionData) {
+/** Carry only the approved display names and their bindings across Response preparation. */
+export function startRoomLabels(rooms: readonly Registry['rooms'][number][]) {
+  return rooms.map(room => ({ slug: room.slug, segmentId: room.segmentId, label: roomName(room) }));
+}
+function cleaningStart(data: ActionData, labels: unknown) {
   const p = data.requestedProfile;
-  // The two rendering passes share the shipped map labels. Only the verified
-  // action supplies targets and settings, never the original message.
-  const registry = loadRegistry(JSON.parse(readFileSync(new URL('../config/registry.v1.json', import.meta.url),'utf8')));
-  const targets = data.rooms.map(slug => {
-    const room = registry.rooms.find(item => item.enabled && item.slug === slug);
-    if (!room || !data.observation?.activeSegments?.includes(room.segmentId)) throw new Error('jessica_start_room_invalid');
+  if (!Array.isArray(labels) || labels.length !== data.rooms.length) throw new Error('jessica_start_room_invalid');
+  const targets = data.rooms.map((slug, index) => {
+    const room = labels[index];
+    if (!plain(room) || room.slug !== slug || typeof room.segmentId !== 'number' ||
+        !data.observation?.activeSegments?.includes(room.segmentId) || !validRoomLabel(room.label))
+      throw new Error('jessica_start_room_invalid');
     const options = p?.profiles?.find(item => item.room === slug)?.settings;
-    return 'את ' + roomName(room) + (p?.profiles ? cleaningOptions({ ...p, ...options }) : '');
+    return 'את ' + room.label + (p?.profiles ? cleaningOptions({ ...p, ...options }) : '');
   });
   const target = !targets.length ? 'את כל הבית' : p?.ordered ? targets.join(' ואז ') : hebrewList(targets);
   // Order and pass counts are plans, not observations of later progress.
@@ -128,7 +138,7 @@ function cleaningStart(data: ActionData) {
     ? ` בסיום אחזיר את ${fields[0]} להגדרה הקודמת.` : ' בסיום אחזיר את ההגדרות ששיניתי למצבן הקודם.');
 }
 /** The deterministic action entry supplies domain-validated start facts only. */
-export function renderJessicaStartText(value: import('./results.js').Result): string {
+export function renderJessicaStartText(value: import('./results.js').Result, roomLabels: unknown = []): string {
   if (value.operation !== 'clean') {
     if (value.status !== 'success') {
       if (value.error?.sideEffects !== 'none') return 'לא הצלחתי לאמת את הפעולה. ייתכן שהיא בוצעה. לא אנסה שוב אוטומטית.';
@@ -145,7 +155,7 @@ export function renderJessicaStartText(value: import('./results.js').Result): st
     if (!value.verified || !data || !('appliedSettings' in data) || data.outcome !== 'started' ||
         data.dispatch !== 'accepted' || (!data.rooms.length && !data.observation?.homeTask))
       throw new Error('jessica_start_presentation_unsupported');
-    return cleaningStart(data);
+    return cleaningStart(data, roomLabels);
   }
   if (value.data && 'profileChanges' in value.data && value.data.profileChanges?.length) {
     const labels = { mode:'מצב ניקוי', suction:'עוצמת שאיבה', wetness:'רטיבות', route:'מסלול', repeats:'חזרות',
@@ -158,8 +168,11 @@ export function renderJessicaStartText(value: import('./results.js').Result): st
     ? 'לא אומתה תחילת ניקוי. לא אבצע ניסיון נוסף אוטומטית.'
     : 'לא הצלחתי לאמת את תחילת הניקוי. ייתכן שהפעולה בוצעה; לא אבצע אותה שוב אוטומטית.';
 }
+function validRoomLabel(label: unknown): label is string {
+  return typeof label === 'string' && label.trim() === label && /^[א-ת][א-ת ׳״-]*$/u.test(label);
+}
 function roomName(room: Registry['rooms'][number] | undefined) {
-  if (!room || room.label.trim() !== room.label || !/^[א-ת][א-ת ׳״-]*$/u.test(room.label))
+  if (!room || !validRoomLabel(room.label))
     throw new Error('jessica_completion_room_label_invalid');
   // In a Hebrew construct phrase the article belongs on the last word. Use
   // that spelling only if the registry lists it for this very label.
