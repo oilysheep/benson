@@ -416,6 +416,7 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
   const subjects = new Set(typeof subject === 'string' ? [subject] : subject);
   let history: CleaningHistory | undefined, authority: ReadAuthority | undefined, run: ObservedCleaning | undefined;
   let idle: Static<typeof CompletionEventSchema> | undefined, readinessRevision = 0;
+  let readyAttributes: Record<string, unknown> | undefined;
   const device = registry.mapBinding.deviceEntity;
   let readinessAfter = 0, activityPending = false, activeSeen = false;
   function activityBarrier(at: number) {
@@ -431,12 +432,21 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
     if (run) recordHistory(run, next, observedAt);
     history = next;
   }
+  function readySample(state: Record<string, unknown>, a: Record<string, unknown>) {
+    const t = a.task_status_device_observation;
+    if (state.state !== 'docked' || !plain(t) || t.value !== 0 || !timestamp(t.source_read_at) || !timestamp(state.last_updated) ||
+        Date.parse(t.source_read_at) <= readinessAfter || Date.parse(t.source_read_at) > Date.parse(state.last_updated) || Date.parse(state.last_updated) > now() ||
+        a.docked !== true || a.has_error !== false || a.error !== 'No error' || a.cleaning_paused !== 0 || !emptyScope(a.active_segments) ||
+        a.selected_map_id !== registry.mapBinding.mapId || !Array.isArray(a.schedule) || a.schedule.length ||
+        ['started','paused','running','returning','washing','washing_paused','drying','returning_to_wash','returning_to_wash_paused','returning_paused','scheduled_clean'].some(k => a[k] !== false)) return null;
+    return t.source_read_at;
+  }
   function observeVacuum(frame: unknown, at: string, state: Record<string, unknown>, a: Record<string, unknown>) {
-    idle = undefined; readinessRevision++;
     const task = a.task_status_device_observation;
     const sourceAt = plain(task) ? task.source_read_at : undefined;
-    const fresh = plain(task) && timestamp(sourceAt) && timestamp(state.last_updated) &&
-      Date.parse(sourceAt) <= Date.parse(state.last_updated) && Date.parse(state.last_updated) <= Date.parse(at) &&
+    const updated = state.last_updated;
+    const fresh = plain(task) && timestamp(sourceAt) && timestamp(updated) &&
+      Date.parse(sourceAt) <= Date.parse(updated) && Date.parse(updated) <= Date.parse(at) &&
       now() - Date.parse(sourceAt) <= WARNING_EVENT_MAX_AGE_MS;
     if (run && Date.parse(at) >= Date.parse(run.dispatchedAt)) {
       const taskMatches = fresh && Date.parse(sourceAt) >= Date.parse(run.dispatchedAt) &&
@@ -484,6 +494,15 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
         try { assertFreshMap(registry, projectMap(state, at), new Date(at)); } catch { run.invalid = true; }
       }
     }
+    // HA can republish a task sample with unrelated telemetry during a guarded claim.
+    // Keep processing every frame. Only consecutive, fully ready observations can agree.
+    const ready = fresh && !run?.invalid && !otherScope(a) && !interrupted(a) && readySample(state, a);
+    if (!ready || !readyAttributes || !idle || ready !== idle.task.sourceReadAt ||
+        Date.parse(updated) < Date.parse(idle.lastUpdated) || Date.parse(at) < Date.parse(idle.timeFired)) readinessRevision++;
+    // A physical settings write also depends on attributes outside the idle predicate.
+    if (!ready) readyAttributes = undefined;
+    else if (!isDeepStrictEqual(readyAttributes, a)) readyAttributes = a;
+    idle = undefined;
     const maintenance = state.state === 'cleaning' && a.docked === true && a.started === false && a.running === false &&
       emptyScope(a.active_segments) && (a.washing === true || a.drying === true);
     const stopped = run?.controlSeen && run.control?.plan.operation === 'stop' && ['stopped','idle'].includes(String(state.state));
@@ -567,9 +586,9 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
       });
     },
     restorationFence(operationId: string, sequence: boolean) {
-      const revision = readinessRevision;
+      const revision = readinessRevision, attributes = readyAttributes;
       return () => {
-        if (revision !== readinessRevision || !authority || authority.signal.aborted ||
+        if (revision !== readinessRevision || attributes !== readyAttributes || !authority || authority.signal.aborted ||
             sequence && (!run || run.dispatch.operationId !== operationId || run.sequenceChanged))
           fail('jessica_restoration_source_changed');
       };
@@ -770,15 +789,11 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
       const revision = readinessRevision;
       const [vacuum, charge] = await Promise.all([readEntity(device, authority), readEntity(SENSOR_FIELDS.chargingStatus, authority)]);
       const observedAt = new Date(now()).toISOString();
-      if (activityPending || revision !== readinessRevision || !plain(vacuum) || vacuum.entity_id !== device || vacuum.state !== 'docked' || !plain(vacuum.attributes) ||
+      if (activityPending || revision !== readinessRevision || !plain(vacuum) || vacuum.entity_id !== device || !plain(vacuum.attributes) ||
           !plain(charge) || charge.entity_id !== SENSOR_FIELDS.chargingStatus || !timestamp(charge.last_updated) || Date.parse(charge.last_updated) > now() || !['charging', 'charging_completed'].includes(String(charge.state))) return null;
-      const a = vacuum.attributes, t = a.task_status_device_observation;
-      if (!plain(t) || t.value !== 0 || !timestamp(t.source_read_at) || !timestamp(vacuum.last_updated) ||
-          Date.parse(t.source_read_at) <= readinessAfter || Date.parse(t.source_read_at) > Date.parse(vacuum.last_updated) || Date.parse(vacuum.last_updated) > now() ||
-          a.docked !== true || a.has_error !== false || a.error !== 'No error' || a.cleaning_paused !== 0 || !emptyScope(a.active_segments) ||
-          a.selected_map_id !== registry.mapBinding.mapId || !Array.isArray(a.schedule) || a.schedule.length ||
-          ['started','paused','running','returning','washing','washing_paused','drying','returning_to_wash','returning_to_wash_paused','returning_paused','scheduled_clean'].some(k => a[k] !== false)) return null;
-      const observation = { deviceEntity: device, observedAt, sourceReadAt: t.source_read_at, state: 'docked', task: 0,
+      const sourceReadAt = readySample(vacuum, vacuum.attributes);
+      if (!sourceReadAt) return null;
+      const observation = { deviceEntity: device, observedAt, sourceReadAt, state: 'docked', task: 0,
         charging: charge.state, hasError: false, pendingTask: false, stationIdle: true };
       return { observation, assertCurrent(value: JessicaCompletionReadiness) {
         authority!.assertCurrent();

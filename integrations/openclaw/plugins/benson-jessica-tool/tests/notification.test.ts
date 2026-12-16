@@ -1,7 +1,7 @@
 import type { OpenClawPluginApi, OpenClawPluginService } from 'openclaw/plugin-sdk/plugin-entry';
 import type { StateRecords, OperationCorrelation } from '../../../../../agents/jessica-vacuum/lib/operation-state.js';
 import type { Policy } from '../../../../../agents/jessica-vacuum/lib/schemas.js';
-import { plain } from '../../../benson-routing/core/value.js';
+import { decode, plain } from '../../../benson-routing/core/value.js';
 import assert from 'node:assert/strict';
 import test, { after, type TestContext } from 'node:test';
 import { EventEmitter } from 'node:events';
@@ -27,7 +27,7 @@ const { createRoutingEntry } = await import('../../../benson-routing/src/index.j
 const { default: shippedEntry, createJessicaToolEntry } = await import('../src/index.js');
 const { fixture } = await import('./fixtures/domain-state.js');
 const { JESSICA_STATE_OPTIONS, planStoppedJessicaRelease } = await import('../../../../../agents/jessica-vacuum/lib/operation-state.js');
-const { createJessicaCompositeSource, COMPLETION_HISTORY_ENTITY } = await import('../../../../../agents/jessica-vacuum/lib/ha-read.js');
+const { createJessicaCompositeSource, COMPLETION_HISTORY_ENTITY, JessicaCompletionReadinessSchema } = await import('../../../../../agents/jessica-vacuum/lib/ha-read.js');
 const { loadRegistry } = await import('../../../../../agents/jessica-vacuum/lib/registry.js');
 
 // A text-only provider at the public channel boundary. The pinned SDK owns
@@ -61,6 +61,14 @@ type Fields = Record<string, unknown>;
 type Controls = { controlFault?: 'missing' | 'replacement' | 'expire'; lockedRoute?: boolean; resetRoute?: boolean; editBetweenWrites?: boolean; loseRestoreAck?: boolean; editDuringRestore?: boolean; ready: boolean | 'stale' | 'revoke-during-read'; proof: boolean; duringRead?: () => void; historyOffset?: number } &
   Partial<Record<'omitTaskEvents' | 'resetProgress' | 'remapRoom' | 'extraRow' | 'rewriteRow' | 'republish' | 'omitDock' | 'dockFirst', boolean>> &
   Partial<Record<'progressFields' | 'returningFields' | 'dockFields' | 'terminalFields' | 'rowFields',Fields>>;
+
+function dockState(at: string, controls: Pick<Controls,'ready'|'dockFields'>) {
+  return { entity_id: entity, state: controls.ready === false ? 'cleaning' : 'docked', last_updated: at, attributes: { selected_map_id: 1, has_error: false,
+    error: 'No error', docked: true, task_status_device_observation: { value: 0, source_read_at: at }, active_segments: null,
+    cleaning_paused: 0, schedule: [], started: false, paused: false, running: false, returning: false,
+    washing: !controls.ready, washing_paused: false, drying: false, returning_to_wash: false, returning_to_wash_paused: false,
+    returning_paused: false, scheduled_clean: false, ...controls.dockFields } };
+}
 
 // Only the host I/O ports are fixtures. Register the ordinary entries, execute their
 // native callbacks, and reopen the pinned SDK store for each durable-state assertion.
@@ -190,13 +198,7 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
     }
     return { entity_id: historyEntity, state: new Date(Math.max(...historyRows.keys()) * 1000).toISOString(), last_updated: published, attributes: attrs };
   }
-  function idleState(at: string) {
-    return { entity_id: entity, state: controls.ready === false ? 'cleaning' : 'docked', last_updated: at, attributes: { selected_map_id: 1, has_error: false,
-      error: 'No error', docked: true, task_status_device_observation: { value: 0, source_read_at: at }, active_segments: null,
-      cleaning_paused: 0, schedule: [], started: false, paused: false, running: false, returning: false,
-      washing: !controls.ready, washing_paused: false, drying: false, returning_to_wash: false, returning_to_wash_paused: false,
-      returning_paused: false, scheduled_clean: false, ...controls.dockFields } };
-  }
+  const idleState = (at: string) => dockState(at, controls);
   let restores = 0, interrupted = false;
   const calls = { sockets: 0, credentials: 0 };
   const completionIO: IO = { async loadSocket() { calls.sockets++; return Socket as unknown as Awaited<ReturnType<NonNullable<IO['loadSocket']>>>; }, async readCredential() { calls.credentials++; return 'synthetic-only'; },
@@ -389,7 +391,12 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
     if (!controls.dockFirst && !controls.omitDock) { terminalAt = iso(); stateFrame(idleState(terminalAt)); }
     return nextResult.promise;
   }
-  return { start, terminal, event, stateFrame, get restores() { return restores; }, retouch() { wetAt = iso(); }, sessions, taskFrame, serviceFrame, get messages() { return messages(); }, lookup, controls, publish, calls, serviceFailures,
+  function repeatDock() {
+    const dock = idleState(terminalAt);
+    t.mock.timers.tick(296);
+    stateFrame({ ...dock, last_updated: iso() });
+  }
+  return { start, terminal, event, stateFrame, repeatDock, get restores() { return restores; }, retouch() { wetAt = iso(); }, sessions, taskFrame, serviceFrame, get messages() { return messages(); }, lookup, controls, publish, calls, serviceFailures,
     withdrawInPlace() { delete pluginConfig.completionAuthority!.reconcile; },
     faultEvent(active:boolean,repeated=false) {
       noticeAt = iso();
@@ -644,6 +651,7 @@ for (const profile of [false,true]) test('owned interruption suppresses completi
     delete f.controls.dockFields;
     assert.equal(f.restores,0);
     assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,clean.correlation.owner);
+    f.controls.duringRead = f.repeatDock;
   }
   const ended = factData(await f.event());
   assert.equal(ended.completion,'interrupted');
@@ -1028,6 +1036,42 @@ test('counter resets, return transitions and cleared terminal scope allow the ma
   const result = await f.event();
   assert.equal(factData(result).completion, 'inferred');
   assert.equal(factData(result).release, 'released');
+});
+
+test('repeated dock publications preserve a readiness witness until a real transition', async () => {
+  const registry = loadRegistry(JSON.parse(readFileSync('agents/jessica-vacuum/config/registry.v1.json', 'utf8')));
+  const at = '2026-12-16T11:09:34Z', sample = '2026-12-16T11:09:38.496515Z';
+  let now = Date.parse(at);
+  const history = { entity_id: COMPLETION_HISTORY_ENTITY, state: at, last_updated: at,
+    attributes: { '12-16 11:09': { timestamp: now / 1000 } } };
+  const dock = dockState(sample, {ready:true});
+  const source = createJessicaCompositeSource(registry, subject, () => now, async id =>
+    id === COMPLETION_HISTORY_ENTITY ? history : id === entity ? dock : {entity_id:id, state:'charging', last_updated:at});
+  await source.onSubscribed(new AbortController().signal, () => {});
+  function publish(updated: string, fields: Fields = {}) {
+    now = Date.parse(updated);
+    const state = { ...dock, last_updated: updated, attributes: { ...dock.attributes, ...fields } };
+    assert(source.prepareRequest({type:'event',event:{event_type:'state_changed',time_fired:updated,
+      data:{entity_id:entity,new_state:state}}}));
+  }
+  publish('2026-12-16T11:09:38.619214Z');
+  const witness = await source.readReadiness();
+  assert(witness);
+  const observation = decode(JessicaCompletionReadinessSchema, witness.observation, "invalid_test_readiness");
+  const fence = source.restorationFence('original',false);
+  publish('2026-12-16T11:09:38.915433Z');
+  publish('2026-12-16T11:09:39Z');
+  witness.assertCurrent(observation);
+  fence();
+  publish('2026-12-16T11:09:39.500Z', {battery:95});
+  witness.assertCurrent(observation);
+  assert.throws(fence, /jessica_restoration_source_changed/);
+  const beforeWash = source.restorationFence('original',false);
+  // The task sample and dock label stay the same. A busy station invalidates even after it returns to idle.
+  publish('2026-12-16T11:09:40Z', {battery:95, washing:true});
+  publish('2026-12-16T11:09:41Z');
+  assert.throws(() => witness.assertCurrent(observation), /jessica_readiness_changed/);
+  assert.throws(beforeWash, /jessica_restoration_source_changed/);
 });
 
 test('a subscription gap permanently retires the original completion source', async () => {
