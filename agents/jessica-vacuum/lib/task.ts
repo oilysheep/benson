@@ -479,7 +479,7 @@ export function createJessicaCompletionEventEntry(deps: JessicaCompletionEntryDe
         route: { recipient: operation.owner.requesterId, channel: 'whatsapp', accountId: operation.origin.binding.accountId,
           target: operation.origin.binding.peerId }, content: verifiedProof.version === '5' ? {
             failed: 'הניקוי שביקשת נכשל. ג׳סיקה דיווחה על תקלה והמשימה לא הושלמה.',
-            interrupted: 'הניקוי שביקשת הופסק לפני שהושלם.',
+            interrupted: candidate?.controlByRequester ? 'הניקוי הופסק לבקשתך.' : 'הניקוי שביקשת הופסק לפני שהושלם.',
             uncertain: 'לא ניתן לאמת אם הניקוי שביקשת הושלם.',
           }[verifiedProof.outcome] : verifiedProof.version === '4' ? 'לפי היסטוריית המכשיר, מחזור הניקוי שביקשת הסתיים.' : renderJessicaCompletionText(deps.registry, operation.plan.rooms[0]!,
           verifiedProof.version === '3' ? 'inferred' : verifiedProof.level),

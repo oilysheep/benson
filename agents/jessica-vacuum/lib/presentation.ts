@@ -137,7 +137,7 @@ export function renderJessicaStartText(value: import('./results.js').Result): st
     }
     if (value.operation === 'pause') return 'ג׳סיקה השהתה את הניקוי.';
     if (value.operation === 'stop') return 'ג׳סיקה עצרה את הניקוי. חזרה לעמדה לא אומתה.';
-    if (value.operation === 'dock') return 'הניקוי הופסק וג׳סיקה חזרה לעמדת הטעינה.';
+    if (value.operation === 'dock') return 'ג׳סיקה חזרה לעמדת הטעינה.';
     throw new Error('jessica_control_presentation_unsupported');
   }
   if (value.status === 'success') {

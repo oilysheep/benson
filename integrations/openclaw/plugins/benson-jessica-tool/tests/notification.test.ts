@@ -337,7 +337,7 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
       ? 'התחלתי לנקות את שירותי האורחים ואת המסדרון בשאיבה ושטיפה, בעוצמת שאיבה חזקה, ברמת רטיבות 20 ובמסלול רגיל.' +
         (initialWetness === 20 ? '' : ' בסיום אחזיר את רמת הרטיבות להגדרה הקודמת.')
       : 'התחלתי לנקות את שירותי האורחים ברמת רטיבות 20 ובמסלול מהיר. בסיום אחזיר את ההגדרות ששיניתי למצבן הקודם.';
-    assert.deepEqual(approved, { text: control === 'stop' ? 'ג׳סיקה עצרה את הניקוי. חזרה לעמדה לא אומתה.' : control === 'dock' ? 'הניקוי הופסק וג׳סיקה חזרה לעמדת הטעינה.' : control === 'pause' ? 'ג׳סיקה השהתה את הניקוי.' : home ? 'התחלתי לנקות את כל הבית.' : profile ? profileStart : pair ? 'התחלתי לנקות את הסלון ואת המסדרון.' : startText }); assert.equal(turn.beforeNativeDeliver(prepared, { kind: 'final' }), null);
+    assert.deepEqual(approved, { text: control === 'stop' ? 'ג׳סיקה עצרה את הניקוי. חזרה לעמדה לא אומתה.' : control === 'dock' ? 'ג׳סיקה חזרה לעמדת הטעינה.' : control === 'pause' ? 'ג׳סיקה השהתה את הניקוי.' : home ? 'התחלתי לנקות את כל הבית.' : profile ? profileStart : pair ? 'התחלתי לנקות את הסלון ואת המסדרון.' : startText }); assert.equal(turn.beforeNativeDeliver(prepared, { kind: 'final' }), null);
     const sent = await sendDurableMessageBatch({ cfg, channel: 'whatsapp', accountId, to: peer, payloads: [approved], durability: 'required' });
     assert(sent.status === 'sent', 'offline delivery failed'); assert.equal(sent.receipt.primaryPlatformMessageId, messages().at(-1).messageId);
     selected = sessions.at(-1)!;
@@ -587,7 +587,7 @@ for (const home of [false,true]) test('owned interruption verified stop retains 
   assert.equal(stopped.completion,'interrupted');
   assert.equal(stopped.release,'awaiting_readiness');
   assert.equal(f.messages.length,3);
-  assert.match(f.messages[2].text,/הופסק/);
+  assert.equal(f.messages[2].text, 'הניקוי הופסק לבקשתך.');
 });
 
 for (const fault of ['restart','expire','missing','replacement'] as const)
@@ -626,7 +626,7 @@ for (const profile of [false,true]) test('owned interruption suppresses completi
   assert.equal(ended.completion,'interrupted');
   assert.equal(ended.release,'released');
   assert.equal(f.restores,profile ? 2 : 0);
-  assert.equal(f.messages.length,4); assert.match(f.messages[3].text,/הופסק/);
+  assert.equal(f.messages.length,4); assert.equal(f.messages[3].text, 'הניקוי הופסק לבקשתך.');
   assert.equal((await f.lookup('device:jessica-vacuum')).resource.owner,null);
 });
 
@@ -664,7 +664,7 @@ for (const outcome of ['failed','interrupted','uncertain'] as const) test('termi
   assert.notEqual(result.outcome.status,'success');
   assert.equal(f.messages.length,2);
   assert.equal(f.messages[1].to,target);
-  assert.match(f.messages[1].text, {failed:/נכשל/,interrupted:/הופסק/,uncertain:/לא ניתן לאמת/}[outcome]);
+  assert.match(f.messages[1].text, {failed:/נכשל/,interrupted:/^הניקוי שביקשת הופסק לפני שהושלם\.$/u,uncertain:/לא ניתן לאמת/}[outcome]);
   assert.equal(f.restores,0);
   assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,original.correlation.owner);
   const archive = await f.lookup(('operation:'+original.correlation.owner.operationId) as `operation:${string}`);
