@@ -64,7 +64,7 @@ type Controls = { controlFault?: 'missing' | 'replacement' | 'expire'; lockedRou
 
 // Only the host I/O ports are fixtures. Register the ordinary entries, execute their
 // native callbacks, and reopen the pinned SDK store for each durable-state assertion.
-async function setup(t: TestContext, { warnings, allowRelease = true, configure, startService = true, useShippedEntry = false, pair = false, stopTrial = false, profile = false, home = false, denyNotify = false, expectedPeer = target }: { warnings?:'read'|'notify'; expectedPeer?: string; pair?: boolean; stopTrial?: boolean; profile?: boolean; home?: boolean; denyNotify?: boolean; allowRelease?: boolean; configure?: (config: Config) => void; startService?: boolean; useShippedEntry?: boolean } = {}) {
+async function setup(t: TestContext, { warnings, allowRelease = true, configure, startService = true, useShippedEntry = false, pair = false, stopTrial = false, profile = false, initialWetness = pair ? 25 : 14, home = false, denyNotify = false, expectedPeer = target }: { warnings?:'read'|'notify'; expectedPeer?: string; pair?: boolean; stopTrial?: boolean; profile?: boolean; initialWetness?: number; home?: boolean; denyNotify?: boolean; allowRelease?: boolean; configure?: (config: Config) => void; startService?: boolean; useShippedEntry?: boolean } = {}) {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const dir = mkdtempSync(join(isolated, 'domain-'));
   const registered = { hooks: [], typedHooks: [] as {hookName: string; pluginId: string; handler():void}[], plugins: [] };
@@ -90,7 +90,7 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
   const roster = { accountId, trustedRequesterIds: subjects, recipients: subjects.map((id, i) => ({
     id, type: 'person', channel: 'whatsapp', to: id === subject ? target : '+1202555020' + i })) };
   const writePolicy = (value: unknown) => writeFileSync(join(dir, 'policy.v2.json'), JSON.stringify(value));
-  let route = 'standard', updated = iso(), wetness = pair ? 25 : 14, wetAt = iso();
+  let route = 'standard', updated = iso(), wetness = initialWetness, wetAt = iso();
   const geometry = 'a'.repeat(64);
   if (stopTrial && home) {
     Object.assign(f.registry.capabilities.find(cap => cap.name === 'clean_home')!, {
@@ -212,7 +212,7 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
       if (restores === 1) {
         assert.equal(path,'/api/services/number/set_value');
         assert.deepEqual(input,{entity_id:'number.jesica_wetness_level',value:pair?25:14});
-        wetness = pair?25:14; wetAt = iso();
+        wetness = initialWetness; wetAt = iso();
       } else {
         assert.equal(path,'/api/services/select/select_option');
         assert.deepEqual(input,{entity_id:'select.jesica_cleaning_route',option:'standard'});
@@ -333,7 +333,9 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
       return { text: 'untrusted model candidate' };
     }, Object.freeze({ ctx: message, abortSignal: lifetime.signal }));
     const approved = turn.beforeNativeDeliver(prepared, { kind: 'final' });
-    assert.deepEqual(approved, { text: control === 'stop' ? 'ג׳סיקה עצרה את הניקוי. חזרה לעמדה לא אומתה.' : control === 'dock' ? 'הניקוי הופסק וג׳סיקה חזרה לעמדת הטעינה.' : control === 'pause' ? 'ג׳סיקה השהתה את הניקוי.' : home ? 'ניקוי הבית התחיל.' : profile ? 'הניקוי התחיל. ההגדרות לבקשה זו בלבד. שחזור הגדרות טרם אומת.' : pair ? 'הניקוי בחדרים שביקשת התחיל.' : startText }); assert.equal(turn.beforeNativeDeliver(prepared, { kind: 'final' }), null);
+    const profileStart = pair && initialWetness === 20 ? 'הניקוי התחיל.' :
+      'הניקוי התחיל. ההגדרות לבקשה זו בלבד. שחזור הגדרות טרם אומת.';
+    assert.deepEqual(approved, { text: control === 'stop' ? 'ג׳סיקה עצרה את הניקוי. חזרה לעמדה לא אומתה.' : control === 'dock' ? 'הניקוי הופסק וג׳סיקה חזרה לעמדת הטעינה.' : control === 'pause' ? 'ג׳סיקה השהתה את הניקוי.' : home ? 'ניקוי הבית התחיל.' : profile ? profileStart : pair ? 'הניקוי בחדרים שביקשת התחיל.' : startText }); assert.equal(turn.beforeNativeDeliver(prepared, { kind: 'final' }), null);
     const sent = await sendDurableMessageBatch({ cfg, channel: 'whatsapp', accountId, to: peer, payloads: [approved], durability: 'required' });
     assert(sent.status === 'sent', 'offline delivery failed'); assert.equal(sent.receipt.primaryPlatformMessageId, messages().at(-1).messageId);
     selected = sessions.at(-1)!;
@@ -405,6 +407,13 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
     select(value: Session) { selected = value; },
     revokeNotify() { writePolicy({ ...policy, rules: policy.rules.filter(rule => rule.actionClass !== 'notify') }); } };
 }
+
+test('start mentions restoration only when temporary settings changed', async t => {
+  for (const initialWetness of [20, 25]) await t.test('starting wetness ' + initialWetness, async t => {
+    const f = await setup(t, { pair: true, profile: true, initialWetness });
+    await f.start('wetness-' + initialWetness);
+  });
+});
 
 test('shared ingress routes Brush once, retains the owned launch through recovery and settles separately', async t => {
   const f=await setup(t,{warnings:'notify',pair:true,profile:true});

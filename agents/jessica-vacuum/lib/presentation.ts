@@ -100,8 +100,9 @@ export function renderJessicaStartText(value: import('./results.js').Result): st
     const data = value.data;
     if (data && 'rooms' in data && 'outcome' in data && data.outcome === 'started') {
       if (data.requestedProfile) {
-        const persistence = data.requestedProfile.lifetime === 'persistent' ? 'ההגדרות נשמרו.' : 'ההגדרות לבקשה זו בלבד. שחזור הגדרות טרם אומת.';
-        return 'הניקוי התחיל. ' + persistence + (data.requestedProfile.repeats || data.requestedProfile.ordered ?
+        const persistence = data.requestedProfile.lifetime === 'persistent' ? ' ההגדרות נשמרו.' :
+          data.profileChanges?.some(change => change.status === 'verified') ? ' ההגדרות לבקשה זו בלבד. שחזור הגדרות טרם אומת.' : '';
+        return 'הניקוי התחיל.' + persistence + (data.requestedProfile.repeats || data.requestedProfile.ordered ?
           ' הביצוע בפועל של הסדר או מספר החזרות טרם אומת.' : '');
       }
       if (data.rooms.length === 0 && data.observation?.homeTask) return 'ניקוי הבית התחיל.';

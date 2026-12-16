@@ -16,6 +16,7 @@ import { createNoRunDomainResult, NATIVE_READ_OUTCOME_VERSION, RESPONSE_CONTRACT
 import { controlReadResponse, controlActionResponse, controlNotificationResponse } from '../../../integrations/openclaw/benson-routing/core/response-control.js';
 import { renderJessicaStatusText, renderJessicaStartText, renderJessicaCompletionText } from './presentation.js';
 import { validateResult, type Observation, type Result } from './results.js';
+import { changedFields } from './verification.js';
 import { IdentitySchema, parseExecuteRequest, type Preferences, type RoomProfile, type ExecuteRequest } from './schemas.js';
 import type { InvocationAuthority } from './ports.js';
 import { loadPolicy, authorize } from './policy.js';
@@ -209,12 +210,18 @@ export async function executeJessicaRoomTask(raw: unknown, deps: {
     effects: { status: effectStatus, refs: effectStatus === 'none' ? [] : [data?.operationId ?? admission.requestId], details },
     reconciliation, notification: null,
     error: facts.error ? { code: facts.error.code, message: facts.error.message, retryable: false } : null });
+  // Both render passes need the verified changes. Keep the executor witness untouched.
+  const profile = correlation?.plan.profile;
+  const changes = facts.status === 'success' && profile?.preferences.lifetime === 'temporary'
+    ? changedFields(profile) : [];
+  const display = changes.length && data ? { ...facts, data: { ...data,
+    profileChanges: changes.map(({ key, segment, value }) => ({ key, segment, value, status: 'verified' as const })) } } : facts;
   const response = controlActionResponse(expected, { controller, admission,
-    renderOutcome: () => ({ schemaVersion: 2, message: renderJessicaStartText(facts) }) });
+    renderOutcome: () => ({ schemaVersion: 2, message: renderJessicaStartText(display) }) });
   const result = createNoRunDomainResult(response, { controller, admission, language: 'he', normalizeFacts: () => ({
     status: facts.status, domain: facts.domain, domainSchemaVersion: facts.schemaVersion, operation: facts.operation,
     verified: facts.verified, verificationScope: facts.status === 'success' ? control ? [outcome] : rooms.length ? ['room_cleaning_start'] : ['home_cleaning_start'] : [],
-    data: facts.data, warnings: facts.warnings, error: facts.error, effects: details,
+    data: display.data, warnings: facts.warnings, error: facts.error, effects: details,
     uncertainty: possible || reconciliation.required ? [{ code: reason }] : [], pendingContext: null }) });
   const retainedWitness = witness;
   deps.retainResult?.(() => {
