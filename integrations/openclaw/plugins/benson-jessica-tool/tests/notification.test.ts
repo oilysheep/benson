@@ -1,7 +1,7 @@
 import type { OpenClawPluginApi, OpenClawPluginService } from 'openclaw/plugin-sdk/plugin-entry';
 import type { StateRecords, OperationCorrelation } from '../../../../../agents/jessica-vacuum/lib/operation-state.js';
 import type { Policy } from '../../../../../agents/jessica-vacuum/lib/schemas.js';
-import { plain } from '../../../benson-routing/core/value.js';
+import { decode, plain } from '../../../benson-routing/core/value.js';
 import assert from 'node:assert/strict';
 import test, { after, type TestContext } from 'node:test';
 import { EventEmitter } from 'node:events';
@@ -27,7 +27,7 @@ const { createRoutingEntry } = await import('../../../benson-routing/src/index.j
 const { default: shippedEntry, createJessicaToolEntry } = await import('../src/index.js');
 const { fixture } = await import('./fixtures/domain-state.js');
 const { JESSICA_STATE_OPTIONS, planStoppedJessicaRelease } = await import('../../../../../agents/jessica-vacuum/lib/operation-state.js');
-const { createJessicaCompositeSource, COMPLETION_HISTORY_ENTITY } = await import('../../../../../agents/jessica-vacuum/lib/ha-read.js');
+const { createJessicaCompositeSource, COMPLETION_HISTORY_ENTITY, JessicaCompletionReadinessSchema } = await import('../../../../../agents/jessica-vacuum/lib/ha-read.js');
 const { loadRegistry } = await import('../../../../../agents/jessica-vacuum/lib/registry.js');
 
 // A text-only provider at the public channel boundary. The pinned SDK owns
@@ -41,7 +41,7 @@ writeFileSync(join(provider, 'openclaw.plugin.json'), JSON.stringify({ id: 'what
 copyFileSync(new URL('./fixtures/notification-provider.js', import.meta.url), join(provider, 'index.js'));
 
 const target = '+12025550101', accountId = 'offline-account', subject = 'oren';
-const request = 'נקה את שירותי האורחים', startText = 'הניקוי בחדר שביקשת התחיל.';
+const request = 'נקה את שירותי האורחים', startText = 'התחלתי לנקות את שירותי האורחים.';
 const endText = 'לפי נתוני הניקוי, ג׳סיקה סיימה לנקות את שירותי האורחים.';
 const sessionKey = 'agent:main:whatsapp:direct:offline', entity = 'vacuum.jesica_jesica';
 const iso = () => new Date().toISOString();
@@ -58,13 +58,21 @@ type Grant = { authorityRef: string; authorityRevision: string; expiresAt: numbe
 type Config = { completionAuthority?: { subject: string; sourceRef: string; notify: Grant; reconcile?: Grant; family?: { subject: string; notify: Grant; reconcile: Grant }[] } };
 type Session = { correlation: Extract<OperationCorrelation,{version:'2'}>; segment: number; dispatchedAt: string; published?: boolean; startAt?: string };
 type Fields = Record<string, unknown>;
-type Controls = { controlFault?: 'missing' | 'replacement' | 'expire'; lockedRoute?: boolean; resetRoute?: boolean; editBetweenWrites?: boolean; loseRestoreAck?: boolean; editDuringRestore?: boolean; ready: boolean | 'stale' | 'revoke-during-read'; proof: boolean; duringRead?: () => void; historyOffset?: number } &
+type Controls = { controlFault?: 'missing' | 'replacement' | 'expire'; lockedRoute?: boolean; resetRoute?: boolean; editBetweenWrites?: boolean; loseRestoreAck?: boolean; editDuringRestore?: boolean; ready: boolean | 'stale' | 'revoke-during-read'; proof: boolean; duringRead?: () => void; duringDock?: () => void; historyOffset?: number } &
   Partial<Record<'omitTaskEvents' | 'resetProgress' | 'remapRoom' | 'extraRow' | 'rewriteRow' | 'republish' | 'omitDock' | 'dockFirst', boolean>> &
   Partial<Record<'progressFields' | 'returningFields' | 'dockFields' | 'terminalFields' | 'rowFields',Fields>>;
 
+function dockState(at: string, controls: Pick<Controls,'ready'|'dockFields'>) {
+  return { entity_id: entity, state: controls.ready === false ? 'cleaning' : 'docked', last_updated: at, attributes: { selected_map_id: 1, has_error: false,
+    error: 'No error', docked: true, task_status_device_observation: { value: 0, source_read_at: at }, active_segments: null,
+    cleaning_paused: 0, schedule: [], started: false, paused: false, running: false, returning: false,
+    washing: !controls.ready, washing_paused: false, drying: false, returning_to_wash: false, returning_to_wash_paused: false,
+    returning_paused: false, scheduled_clean: false, ...controls.dockFields } };
+}
+
 // Only the host I/O ports are fixtures. Register the ordinary entries, execute their
 // native callbacks, and reopen the pinned SDK store for each durable-state assertion.
-async function setup(t: TestContext, { warnings, allowRelease = true, configure, startService = true, useShippedEntry = false, pair = false, stopTrial = false, profile = false, initialWetness = pair ? 25 : 14, home = false, denyNotify = false, expectedPeer = target }: { warnings?:'read'|'notify'; expectedPeer?: string; pair?: boolean; stopTrial?: boolean; profile?: boolean; initialWetness?: number; home?: boolean; denyNotify?: boolean; allowRelease?: boolean; configure?: (config: Config) => void; startService?: boolean; useShippedEntry?: boolean } = {}) {
+async function setup(t: TestContext, { warnings, allowRelease = true, configure, startService = true, useShippedEntry = false, pair = false, stopTrial = false, profile = false, initialWetness = pair ? 25 : 14, home = false, denyNotify = false, expectedPeer = target }: { warnings?:'read'|'notify'; expectedPeer?: string; pair?: boolean; stopTrial?: boolean; profile?: boolean | 'suction'; initialWetness?: number; home?: boolean; denyNotify?: boolean; allowRelease?: boolean; configure?: (config: Config) => void; startService?: boolean; useShippedEntry?: boolean } = {}) {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const dir = mkdtempSync(join(isolated, 'domain-'));
   const registered = { hooks: [], typedHooks: [] as {hookName: string; pluginId: string; handler():void}[], plugins: [] };
@@ -90,7 +98,7 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
   const roster = { accountId, trustedRequesterIds: subjects, recipients: subjects.map((id, i) => ({
     id, type: 'person', channel: 'whatsapp', to: id === subject ? target : '+1202555020' + i })) };
   const writePolicy = (value: unknown) => writeFileSync(join(dir, 'policy.v2.json'), JSON.stringify(value));
-  let route = 'standard', updated = iso(), wetness = initialWetness, wetAt = iso();
+  let suction = 'quiet', route = 'standard', updated = iso(), wetness = initialWetness, wetAt = iso();
   const geometry = 'a'.repeat(64);
   if (stopTrial && home) {
     Object.assign(f.registry.capabilities.find(cap => cap.name === 'clean_home')!, {
@@ -109,7 +117,7 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
   }
   if (profile) {
     f.registry.underTest = { id:'profile-test', subject, rooms:pair ? ['guest_bathroom','hallway'] : ['guest_bathroom'], capability:'clean_profiles',
-      preferences:pair ? {lifetime:'temporary',mode:'sweeping_and_mopping',suction:'strong',wetness:20,route:'standard'} : {lifetime:'temporary', route:'quick',wetness:20}, maxDispatches:5, expiresAt:new Date(Date.now()+900_000).toISOString() };
+      preferences:profile === 'suction' ? {lifetime:'temporary',suction:'standard'} : pair ? {lifetime:'temporary',mode:'sweeping_and_mopping',suction:'strong',wetness:20,route:'standard'} : {lifetime:'temporary', route:'quick',wetness:20}, maxDispatches:5, expiresAt:new Date(Date.now()+900_000).toISOString() };
     writeFileSync(join(dir,'registry.v1.json'),JSON.stringify(f.registry));
   }
   writePolicy(policy);
@@ -190,13 +198,7 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
     }
     return { entity_id: historyEntity, state: new Date(Math.max(...historyRows.keys()) * 1000).toISOString(), last_updated: published, attributes: attrs };
   }
-  function idleState(at: string) {
-    return { entity_id: entity, state: controls.ready === false ? 'cleaning' : 'docked', last_updated: at, attributes: { selected_map_id: 1, has_error: false,
-      error: 'No error', docked: true, task_status_device_observation: { value: 0, source_read_at: at }, active_segments: null,
-      cleaning_paused: 0, schedule: [], started: false, paused: false, running: false, returning: false,
-      washing: !controls.ready, washing_paused: false, drying: false, returning_to_wash: false, returning_to_wash_paused: false,
-      returning_paused: false, scheduled_clean: false, ...controls.dockFields } };
-  }
+  const idleState = (at: string) => dockState(at, controls);
   let restores = 0, interrupted = false;
   const calls = { sockets: 0, credentials: 0 };
   const completionIO: IO = { async loadSocket() { calls.sockets++; return Socket as unknown as Awaited<ReturnType<NonNullable<IO['loadSocket']>>>; }, async readCredential() { calls.credentials++; return 'synthetic-only'; },
@@ -209,7 +211,12 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
       restores++;
       assert.equal(messages().length,interrupted ? 4 : warnings==='notify'?3:2);
       t.mock.timers.tick(10);
-      if (restores === 1) {
+      if (profile === 'suction') {
+        assert.equal(path,'/api/services/select/select_option');
+        assert.deepEqual(input,{entity_id:'select.jesica_suction_level',option:'quiet'});
+        assert.equal(suction,'standard');
+        suction = 'quiet'; updated = iso();
+      } else if (restores === 1) {
         assert.equal(path,'/api/services/number/set_value');
         assert.deepEqual(input,{entity_id:'number.jesica_wetness_level',value:pair?25:14});
         wetness = initialWetness; wetAt = iso();
@@ -237,6 +244,10 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
         if (controls.editDuringRestore) frame(3,'call_service',{domain:'number',service:'set_value',service_data:{entity_id,value:12}});
         return {entity_id,state:String(wetness),attributes:{min:1,max:32,step:1},last_updated:wetAt};
       }
+      if (profile === 'suction') {
+        if (entity_id === 'select.jesica_cleaning_mode') return {entity_id,state:'sweeping',attributes:{options:['sweeping']},last_updated:updated};
+        if (entity_id === 'select.jesica_suction_level') return {entity_id,state:suction,attributes:{options:['quiet','standard']},last_updated:updated};
+      }
       if (pair && entity_id === 'select.jesica_cleaning_mode') return {entity_id,state:'sweeping_and_mopping',attributes:{options:['sweeping_and_mopping']},last_updated:updated};
       if (pair && entity_id === 'select.jesica_suction_level') return {entity_id,state:'strong',attributes:{options:['strong']},last_updated:updated};
       if (entity_id === 'select.jesica_cleaning_mode') return {entity_id,state:'mopping',attributes:{options:['mopping']},last_updated:iso()};
@@ -248,7 +259,7 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
     if (controls.duringRead) { const interrupt = controls.duringRead; delete controls.duringRead; interrupt(); }
     t.mock.timers.tick(10);
     const state = idleState(controls.ready === 'stale' ? terminalAt : iso());
-    if (profile) Object.assign(state.attributes,{battery:95,...pair?{cleaning_mode:'Sweeping and mopping',suction_level:'Strong'}:{},wetness_level:wetness,current_segment:null,selected_map:device.map!.mapName,
+    if (profile) Object.assign(state.attributes,{battery:95,...profile==='suction'?{cleaning_mode:'Sweeping',suction_level:suction}:pair?{cleaning_mode:'Sweeping and mopping',suction_level:'Strong'}:{},wetness_level:wetness,current_segment:null,selected_map:device.map!.mapName,
       rooms:{[device.map!.mapName]:device.map!.rooms},shortcuts:Object.fromEntries(device.map!.shortcuts.map(s=>[String(s.id),{id:s.id,map_id:s.mapId,tasks:s.tasks}]))});
     return state;
   } } };
@@ -259,7 +270,7 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
         visibleSegmentIds:f.registry.rooms.filter(r=>r.enabled).map(r=>r.segmentId),hiddenSegmentIds:[3,9,15,17],
         noGoCount:1,noMopCount:0,virtualWallCount:5}} : {}),
       ...(profile && !scope.control ? {profile:{version:'1' as const,preferences:scope.preferences!,
-      fields:[{key:'route' as const,segment:null,value:pair?'standard':'quick',previous:route,updatedAt:updated},
+      fields:profile === 'suction' ? [{key:'suction' as const,segment:null,value:'standard',previous:suction,updatedAt:updated}] : [{key:'route' as const,segment:null,value:pair?'standard':'quick',previous:route,updatedAt:updated},
         ...pair ? (['mode','suction'] as const).map(key=>{ const value=key==='mode'?'sweeping_and_mopping':'strong'; return {key,segment:null,value,previous:value,updatedAt:updated}; }) : [],
         {key:'wetness' as const,segment:null,value:20,previous:wetness,updatedAt:wetAt}]}} : {}), map: { ...device.map!, observedAt: iso() } }; },
     async dispatch(step, guard) {
@@ -267,7 +278,10 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
       await guard.assertMutationCurrent(); guard.assertCurrent();
       if (step.kind === 'setting' && profile) {
         t.mock.timers.tick(10);
-        if (step.name === 'profile' && step.value.key === 'wetness') { wetness = 20; wetAt = iso(); }
+        if (step.name === 'profile' && step.value.key === 'suction') {
+          assert.equal(step.value.value,'standard'); assert.equal(suction,'quiet');
+          suction = 'standard'; updated = iso();
+        } else if (step.name === 'profile' && step.value.key === 'wetness') { wetness = 20; wetAt = iso(); }
         else { route = 'quick'; updated = iso(); }
         return { accepted: true };
       }
@@ -281,6 +295,7 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
           service_data:{entity_id:entity}},iso(),{user_id:'offline-user',parent_id:null});
         t.mock.timers.tick(10);
         if (controls.controlFault === 'replacement') serviceFrame('start', { entity_id:entity });
+        if (scope.control === 'dock') controls.duringDock?.();
         const paused = scope.control === 'pause', stopped = scope.control === 'stop';
         device.status = { observedAt:iso(),sourceUpdatedAt:iso(),state:paused ? 'paused' : stopped ? 'idle' : 'docked',activeSegments:paused ? segments : [],currentSegment:null };
         device.taskDevice = {value:paused ? 8 : 0,sourceReadAt:iso()};
@@ -318,7 +333,7 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
       device.taskDevice = {value:device.status.state === 'paused' ? 8 : 3,sourceReadAt:iso()};
       device.chargingStatus = {value:'not_charging',observedAt:iso(),sourceUpdatedAt:iso()};
     }
-    const command = control === 'stop' ? 'עצור את הניקוי' : control === 'dock' ? 'סיימי את הניקוי וחזרי לעמדה' : control === 'pause' ? 'השהי את הניקוי' : home ? 'נקי את כל הבית' : profile && pair ? 'נקי את שירותי האורחים ואת המסדרון עם שאיבה ושטיפה, עוצמת שאיבה חזקה, רטיבות 20, מסלול רגיל' : profile ? request + ' עם מסלול מהיר, רטיבות 20' : pair ? 'נקי את הסלון ואת המסדרון' : request;
+    const command = control === 'stop' ? 'עצור את הניקוי' : control === 'dock' ? 'סיימי את הניקוי וחזרי לעמדה' : control === 'pause' ? 'השהי את הניקוי' : home ? 'נקי את כל הבית' : profile === 'suction' ? 'נקי את שירותי האורחים עם עוצמת שאיבה רגילה' : profile && pair ? 'נקי את שירותי האורחים ואת המסדרון עם שאיבה ושטיפה, עוצמת שאיבה חזקה, רטיבות 20, מסלול רגיל' : profile ? request + ' עם מסלול מהיר, רטיבות 20' : pair ? 'נקי את הסלון ואת המסדרון' : request;
     const message = { Provider: 'whatsapp', Surface: 'whatsapp', AccountId: accountId, SenderId: peer,
       From: peer, To: 'offline-bot', MessageSid: id, SessionKey: sessionKey, RawBody: command };
     const ids = { agentId: 'main', sessionKey, sessionId: 'offline-session', runId: 'run-' + id, toolCallId: 'call-' + id };
@@ -333,9 +348,13 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
       return { text: 'untrusted model candidate' };
     }, Object.freeze({ ctx: message, abortSignal: lifetime.signal }));
     const approved = turn.beforeNativeDeliver(prepared, { kind: 'final' });
-    const profileStart = pair && initialWetness === 20 ? 'הניקוי התחיל.' :
-      'הניקוי התחיל. ההגדרות לבקשה זו בלבד. שחזור הגדרות טרם אומת.';
-    assert.deepEqual(approved, { text: control === 'stop' ? 'ג׳סיקה עצרה את הניקוי. חזרה לעמדה לא אומתה.' : control === 'dock' ? 'הניקוי הופסק וג׳סיקה חזרה לעמדת הטעינה.' : control === 'pause' ? 'ג׳סיקה השהתה את הניקוי.' : home ? 'ניקוי הבית התחיל.' : profile ? profileStart : pair ? 'הניקוי בחדרים שביקשת התחיל.' : startText }); assert.equal(turn.beforeNativeDeliver(prepared, { kind: 'final' }), null);
+    const profileStart = profile === 'suction'
+      ? 'התחלתי לנקות את שירותי האורחים בעוצמת שאיבה רגילה. בסיום אחזיר את עוצמת השאיבה להגדרה הקודמת.'
+      : pair
+      ? 'התחלתי לנקות את שירותי האורחים ואת המסדרון בשאיבה ושטיפה, בעוצמת שאיבה חזקה, ברמת רטיבות 20 ובמסלול רגיל.' +
+        (initialWetness === 20 ? '' : ' בסיום אחזיר את רמת הרטיבות להגדרה הקודמת.')
+      : 'התחלתי לנקות את שירותי האורחים ברמת רטיבות 20 ובמסלול מהיר. בסיום אחזיר את ההגדרות ששיניתי למצבן הקודם.';
+    assert.deepEqual(approved, { text: control === 'stop' ? 'ג׳סיקה עצרה את הניקוי. חזרה לעמדה לא אומתה.' : control === 'dock' ? 'ג׳סיקה חזרה לעמדת הטעינה.' : control === 'pause' ? 'ג׳סיקה השהתה את הניקוי.' : home ? 'התחלתי לנקות את כל הבית.' : profile ? profileStart : pair ? 'התחלתי לנקות את הסלון ואת המסדרון.' : startText }); assert.equal(turn.beforeNativeDeliver(prepared, { kind: 'final' }), null);
     const sent = await sendDurableMessageBatch({ cfg, channel: 'whatsapp', accountId, to: peer, payloads: [approved], durability: 'required' });
     assert(sent.status === 'sent', 'offline delivery failed'); assert.equal(sent.receipt.primaryPlatformMessageId, messages().at(-1).messageId);
     selected = sessions.at(-1)!;
@@ -344,12 +363,15 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
     selected.startAt = index.result.data.observation.observedAt;
     return selected;
   }
-  function terminal() {
-    const progress = (extra?: Fields) => stateFrame({ entity_id: entity, state: 'cleaning', last_updated: iso(), attributes: { has_error: false, selected_map_id: 1,
-      active_segments: segments, cleaned_area: 1, cleaning_time: 1, task_status_device_observation: { value: home ? 1 : 3, source_read_at: iso() }, ...extra } });
+  const progress = (extra?: Fields) => stateFrame({ entity_id: entity, state: 'cleaning', last_updated: iso(), attributes: { has_error: false, selected_map_id: 1,
+    active_segments: segments, cleaned_area: 1, cleaning_time: 1, task_status_device_observation: { value: home ? 1 : 3, source_read_at: iso() }, ...extra } });
+  function progressMinute() {
     if (controls.progressFields?.task_status_device_observation) progress(controls.progressFields);
     t.mock.timers.tick(60_000);
     progress(controls.progressFields);
+  }
+  function terminal() {
+    progressMinute();
     if (controls.resetProgress) { t.mock.timers.tick(1); progress({ cleaned_area: 0, cleaning_time: 0 }); t.mock.timers.tick(1); progress(); }
     if (controls.remapRoom) {
       const rooms = device.map!.rooms.map(room => room.id === selected.segment ? { ...room, name: 'Changed room' } : room);
@@ -387,7 +409,12 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
     if (!controls.dockFirst && !controls.omitDock) { terminalAt = iso(); stateFrame(idleState(terminalAt)); }
     return nextResult.promise;
   }
-  return { start, terminal, event, stateFrame, get restores() { return restores; }, retouch() { wetAt = iso(); }, sessions, taskFrame, serviceFrame, get messages() { return messages(); }, lookup, controls, publish, calls, serviceFailures,
+  function repeatDock() {
+    const dock = idleState(terminalAt);
+    t.mock.timers.tick(296);
+    stateFrame({ ...dock, last_updated: iso() });
+  }
+  return { start, progressMinute, terminal, event, stateFrame, repeatDock, get restores() { return restores; }, retouch() { wetAt = iso(); }, sessions, taskFrame, serviceFrame, get messages() { return messages(); }, lookup, controls, publish, calls, serviceFailures,
     withdrawInPlace() { delete pluginConfig.completionAuthority!.reconcile; },
     faultEvent(active:boolean,repeated=false) {
       noticeAt = iso();
@@ -580,12 +607,19 @@ for (const home of [false,true]) test('owned interruption verified stop retains 
   assert.equal(held.version,'9');
   assert.deepEqual(held.resource.owner,clean.correlation.owner);
   assert.equal(f.messages.length,2);
+  if (!home) f.controls.terminalFields = { status: 'PAUSED' };
   f.terminal(); f.controls.ready = false;
   const stopped = factData(await f.event());
   assert.equal(stopped.completion,'interrupted');
   assert.equal(stopped.release,'awaiting_readiness');
+  if (!home) {
+    // A stop has no witnessed return-to-base. PAUSED cannot clear its barrier.
+    f.controls.ready = true;
+    assert.equal(factData(await f.event()).release,'awaiting_readiness');
+    assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,clean.correlation.owner);
+  }
   assert.equal(f.messages.length,3);
-  assert.match(f.messages[2].text,/הופסק/);
+  assert.equal(f.messages[2].text, 'הניקוי הופסק לבקשתך.');
 });
 
 for (const fault of ['restart','expire','missing','replacement'] as const)
@@ -609,23 +643,79 @@ for (const fault of ['restart','expire','missing','replacement'] as const)
 for (const profile of [false,true]) test('owned interruption suppresses completion, restores only temporary settings and releases after readiness ' + profile, async t => {
   const f = await setup(t,{profile});
   const clean = await f.start('original');
+  f.progressMinute();
   await f.start('second',target,'pause');
   assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,clean.correlation.owner);
+  if (profile) {
+    // Generations 19–21 ended with PAUSED and no subsequent CHARGING/BACK_HOME task event.
+    f.controls.duringDock = () => f.taskFrame('PAUSED', true, clean.segment);
+    f.controls.omitTaskEvents = true;
+    f.controls.rowFields = { completed: false, cleaning_time:'1 min' };
+  }
   await f.start('third',target,'dock');
   assert.equal(f.restores,0);
   assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,clean.correlation.owner);
-  f.terminal(); f.controls.ready = false;
+  t.mock.timers.tick(120_000); f.controls.ready = false;
   const waiting = factData(await f.event());
   assert.equal(waiting.completion,'interrupted');
   assert.equal(waiting.release,'awaiting_readiness');
   assert.equal(f.restores,0);
   f.controls.ready = true;
+  if (profile) {
+    // A fresh dock event cannot make an old device task sample current.
+    f.controls.duringRead = () => {
+      f.controls.dockFields = { task_status_device_observation: { value: 0, source_read_at: clean.dispatchedAt } };
+    };
+    assert.equal(factData(await f.event()).release,'awaiting_readiness');
+    delete f.controls.dockFields;
+    assert.equal(f.restores,0);
+    assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,clean.correlation.owner);
+    f.controls.duringRead = f.repeatDock;
+  }
   const ended = factData(await f.event());
   assert.equal(ended.completion,'interrupted');
   assert.equal(ended.release,'released');
   assert.equal(f.restores,profile ? 2 : 0);
-  assert.equal(f.messages.length,4); assert.match(f.messages[3].text,/הופסק/);
+  assert.equal(f.messages.length,4); assert.equal(f.messages[3].text, 'הניקוי הופסק לבקשתך.');
   assert.equal((await f.lookup('device:jessica-vacuum')).resource.owner,null);
+});
+
+for (const interrupted of [false,true]) test('temporary suction returns to Quiet after ' + (interrupted ? 'owned dock' : 'natural completion'), async t => {
+  const f = await setup(t,{profile:'suction'});
+  const clean = await f.start('clean');
+  f.controls.omitTaskEvents = true;
+  if (interrupted) {
+    f.progressMinute();
+    await f.start('pause',target,'pause');
+    assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,clean.correlation.owner);
+    // Generation 23 task events arrived between return_to_base and physical dock verification.
+    f.controls.duringDock = () => {
+      f.taskFrame('PAUSED',true,clean.segment);
+      for (const completed of [false,true]) {
+        t.mock.timers.tick(completed ? 1468 : 2740);
+        f.taskFrame('BACK_HOME',completed,clean.segment,{active_segments:undefined,active_cruise_points:{}});
+      }
+    };
+    await f.start('dock',target,'dock');
+    f.controls.rowFields = {completed:false,cleaning_time:'1 min'};
+  } else {
+    // Generation 22 returned naturally without a control command.
+    f.terminal();
+    f.taskFrame('CHARGING',true,clean.segment);
+    f.controls.rowFields = {completed:true,cleaning_time:'2 min'};
+  }
+  assert.equal(f.restores,0);
+  assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,clean.correlation.owner);
+  t.mock.timers.tick(1000);
+  const outcome = factData(await f.event());
+  assert.equal(outcome.completion,interrupted ? 'interrupted' : 'inferred');
+  assert.equal(outcome.release,'released');
+  assert.equal(f.restores,1);
+  assert.equal(f.messages.length,interrupted ? 4 : 2);
+  assert.equal(f.messages.at(-1).text,interrupted ? 'הניקוי הופסק לבקשתך.' : 'לפי היסטוריית המכשיר, מחזור הניקוי שביקשת הסתיים.');
+  assert.equal((await f.lookup('device:jessica-vacuum')).resource.owner,null);
+  const archive = await f.lookup(`operation:${clean.correlation.owner.operationId}`);
+  assert(archive.version === '6' && archive.ownedCompletion.notification.proof.version === (interrupted ? '5' : '4'));
 });
 
 for (const outcome of ['failed','interrupted','uncertain'] as const) test('terminal outcome before restoration: ' + outcome, async t => {
@@ -662,7 +752,7 @@ for (const outcome of ['failed','interrupted','uncertain'] as const) test('termi
   assert.notEqual(result.outcome.status,'success');
   assert.equal(f.messages.length,2);
   assert.equal(f.messages[1].to,target);
-  assert.match(f.messages[1].text, {failed:/נכשל/,interrupted:/הופסק/,uncertain:/לא ניתן לאמת/}[outcome]);
+  assert.match(f.messages[1].text, {failed:/נכשל/,interrupted:/^הניקוי שביקשת הופסק לפני שהושלם\.$/u,uncertain:/לא ניתן לאמת/}[outcome]);
   assert.equal(f.restores,0);
   assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,original.correlation.owner);
   const archive = await f.lookup(('operation:'+original.correlation.owner.operationId) as `operation:${string}`);
@@ -1005,6 +1095,42 @@ test('counter resets, return transitions and cleared terminal scope allow the ma
   assert.equal(factData(result).release, 'released');
 });
 
+test('repeated dock publications preserve a readiness witness until a real transition', async () => {
+  const registry = loadRegistry(JSON.parse(readFileSync('agents/jessica-vacuum/config/registry.v1.json', 'utf8')));
+  const at = '2026-12-16T11:09:34Z', sample = '2026-12-16T11:09:38.496515Z';
+  let now = Date.parse(at);
+  const history = { entity_id: COMPLETION_HISTORY_ENTITY, state: at, last_updated: at,
+    attributes: { '12-16 11:09': { timestamp: now / 1000 } } };
+  const dock = dockState(sample, {ready:true});
+  const source = createJessicaCompositeSource(registry, subject, () => now, async id =>
+    id === COMPLETION_HISTORY_ENTITY ? history : id === entity ? dock : {entity_id:id, state:'charging', last_updated:at});
+  await source.onSubscribed(new AbortController().signal, () => {});
+  function publish(updated: string, fields: Fields = {}) {
+    now = Date.parse(updated);
+    const state = { ...dock, last_updated: updated, attributes: { ...dock.attributes, ...fields } };
+    assert(source.prepareRequest({type:'event',event:{event_type:'state_changed',time_fired:updated,
+      data:{entity_id:entity,new_state:state}}}));
+  }
+  publish('2026-12-16T11:09:38.619214Z');
+  const witness = await source.readReadiness();
+  assert(witness);
+  const observation = decode(JessicaCompletionReadinessSchema, witness.observation, "invalid_test_readiness");
+  const fence = source.restorationFence('original',false);
+  publish('2026-12-16T11:09:38.915433Z');
+  publish('2026-12-16T11:09:39Z');
+  witness.assertCurrent(observation);
+  fence();
+  publish('2026-12-16T11:09:39.500Z', {battery:95});
+  witness.assertCurrent(observation);
+  assert.throws(fence, /jessica_restoration_source_changed/);
+  const beforeWash = source.restorationFence('original',false);
+  // The task sample and dock label stay the same. A busy station invalidates even after it returns to idle.
+  publish('2026-12-16T11:09:40Z', {battery:95, washing:true});
+  publish('2026-12-16T11:09:41Z');
+  assert.throws(() => witness.assertCurrent(observation), /jessica_readiness_changed/);
+  assert.throws(beforeWash, /jessica_restoration_source_changed/);
+});
+
 test('a subscription gap permanently retires the original completion source', async () => {
   const registry = loadRegistry(JSON.parse(readFileSync('agents/jessica-vacuum/config/registry.v1.json', 'utf8')));
   const at = '2026-01-01T00:00:00Z', now = Date.parse(at);
@@ -1017,7 +1143,7 @@ test('a subscription gap permanently retires the original completion source', as
   await assert.rejects(source.onSubscribed(new AbortController().signal, () => {}), /source_already_bound/);
 });
 
-for (const fault of ['two-new-rows', 'changed-room', 'running-other-room-without-task-sample', 'history-room', 'foreign blocked room', 'current-room-pause', 'foreign-return',
+for (const fault of ['two-new-rows', 'changed-room', 'running-other-room-without-task-sample', 'history-room', 'foreign blocked room', 'current-room-pause', 'foreign-return', 'occupied cruise points',
   'rewritten-history', 'duration-exceeds-window', 'late-history-start', 'republished-impossible-duration', 'room-map-change',
   'malformed-reported-duration', 'same-room-replacement', 'replacement-after-terminal', 'restart-before-terminal']) {
   test('composite retains custody on ' + fault, { timeout: 20_000 }, async t => {
@@ -1052,6 +1178,8 @@ for (const fault of ['two-new-rows', 'changed-room', 'running-other-room-without
     if (fault === 'duration-exceeds-window') f.controls.rowFields = { cleaning_time: '40 min' };
     if (fault === 'malformed-reported-duration') f.controls.rowFields = { cleaning_time: '-40 min' };
     f.terminal();
+    if (fault === 'occupied cruise points')
+      f.taskFrame('BACK_HOME',false,run.segment,{active_segments:undefined,active_cruise_points:{1:{x:1,y:2}}});
     if (fault === 'foreign-return') f.taskFrame('BACK_HOME', false, 12);
     const outcome = await f.event();
     assert.equal(outcome.outcome.disposition, 'unresolved');

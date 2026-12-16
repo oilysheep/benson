@@ -2,9 +2,9 @@ import { freeze, plain, boundedCopy, decode } from '../../../integrations/opencl
 import type { Presentation } from '../../../integrations/openclaw/benson-routing/core/response-control.js';
 import type { AnyDomainResult } from '../../../integrations/openclaw/benson-routing/core/contracts.js';
 import { validateDomainResultEnvelope, readDomainFactsData } from '../../../integrations/openclaw/benson-routing/core/domain-result.js';
-import { validateResult, ResultSchema } from './results.js';
+import { validateResult, ResultSchema, type ActionData } from './results.js';
 import type { Registry } from './registry.js';
-import type { ExecutePlan } from './schemas.js';
+import type { ExecutePlan, Preferences } from './schemas.js';
 import { formatUserDatetime } from '../../../shared/benson-datetime.js';
 /** Shared status wording derives only from validated domain facts, never model prose. */
 export function renderJessicaStatusText(raw: unknown, now: Date): string {
@@ -32,8 +32,15 @@ export function renderJessicaDomainResult(raw: AnyDomainResult, options: { langu
     try {
       // The retained action witness owns Plan-dependent semantic validation.
       // Presentation decodes its validated facts without inventing a second Plan.
+      let action = readDomainFactsData(value.facts.data).value;
+      let roomLabels: unknown;
+      if (value.operation === 'clean' && value.outcome.status === 'success' && plain(action)) {
+        const { roomLabels: labels, ...result } = action;
+        roomLabels = labels;
+        action = result;
+      }
       const facts = decode(ResultSchema, { schemaVersion: value.domainSchemaVersion, domain: value.domain, operation: value.operation,
-        status: value.outcome.status, verified: value.facts.verified, data: readDomainFactsData(value.facts.data).value,
+        status: value.outcome.status, verified: value.facts.verified, data: action,
         warnings: value.warnings, error: value.failures.domain, pendingContext: null }, 'start_presentation_invalid');
       if (facts.status === 'success') {
         const data = facts.data;
@@ -50,7 +57,7 @@ export function renderJessicaDomainResult(raw: AnyDomainResult, options: { langu
         value.effects.status !== (facts.error.sideEffects === 'possible' ? 'possible' : facts.error.sideEffects === 'observed' ? 'known' : 'none') ||
         !value.failures.handling || value.failures.handling.code !== facts.error.code ||
         value.failures.handling.message !== facts.error.message || value.failures.handling.retryable !== false) return unsupported('unsupported_start_failure');
-      return rendered(renderJessicaStartText(facts));
+      return rendered(renderJessicaStartText(facts, roomLabels));
     } catch { return unsupported('unsupported_start_facts'); }
   }
   if (value.domain === 'jessica-vacuum' && value.executionMode === 'agentic' && value.outcome.status === 'unknown' &&
@@ -83,8 +90,55 @@ export function renderJessicaDomainResult(raw: AnyDomainResult, options: { langu
 const unsupported = (reason = 'semantic_rendering_required'): Presentation => freeze({ kind: 'unsupported', reason });
 const rendered = (text: string, pending: unknown = null): Presentation => freeze({ kind: 'rendered', text, pendingContext: structuredClone(boundedCopy(pending)) });
 const text = (value: unknown): value is string => typeof value === 'string' && !!value.trim();
+function hebrewList(parts: string[]) {
+  return parts.length < 2 ? parts.join('') : parts.slice(0,-1).join(', ') + ' ו' + parts.at(-1);
+}
+function cleaningOptions(p: Partial<Preferences>) {
+  const parts: string[] = [];
+  if (p.mode) parts.push({ sweeping:'בשאיבה בלבד', mopping:'בשטיפה בלבד',
+    sweeping_and_mopping:'בשאיבה ושטיפה', mopping_after_sweeping:'בשאיבה ואחריה שטיפה' }[p.mode]);
+  if (p.suction) parts.push('בעוצמת שאיבה ' + { quiet:'שקטה', standard:'רגילה', strong:'חזקה', turbo:'מקסימלית' }[p.suction]);
+  if (p.wetness) parts.push('ברמת רטיבות ' + p.wetness);
+  if (p.route) parts.push(p.route === 'standard' ? 'במסלול רגיל' : 'במסלול מהיר');
+  if (p.repeats) parts.push(['בסבב אחד','בשני סבבים','בשלושה סבבים'][p.repeats-1]!);
+  const wash = p.wash;
+  if (wash) parts.push('עם שטיפת מטליות ' + (wash.by === 'room' ? 'אחרי כל חדר' :
+    wash.by === 'area' ? (wash.area ? `כל ${wash.area} מ״ר` : 'לפי שטח') :
+      (wash.minutes ? `כל ${wash.minutes} דקות` : 'לפי זמן')));
+  return parts.length ? ' ' + hebrewList(parts) : '';
+}
+/** Carry only the approved display names and their bindings across Response preparation. */
+export function startRoomLabels(rooms: readonly Registry['rooms'][number][]) {
+  return rooms.map(room => ({ slug: room.slug, segmentId: room.segmentId, label: roomName(room) }));
+}
+function cleaningStart(data: ActionData, labels: unknown) {
+  const p = data.requestedProfile;
+  if (!Array.isArray(labels) || labels.length !== data.rooms.length) throw new Error('jessica_start_room_invalid');
+  const targets = data.rooms.map((slug, index) => {
+    const room = labels[index];
+    if (!plain(room) || room.slug !== slug || typeof room.segmentId !== 'number' ||
+        !data.observation?.activeSegments?.includes(room.segmentId) || !validRoomLabel(room.label))
+      throw new Error('jessica_start_room_invalid');
+    const options = p?.profiles?.find(item => item.room === slug)?.settings;
+    return 'את ' + room.label + (p?.profiles ? cleaningOptions({ ...p, ...options }) : '');
+  });
+  const target = !targets.length ? 'את כל הבית' : p?.ordered ? targets.join(' ואז ') : hebrewList(targets);
+  // Order and pass counts are plans, not observations of later progress.
+  const planned = p?.ordered || p?.repeats || p?.profiles?.some(item => item.settings.repeats);
+  const start = (planned ? 'התחלתי לנקות. לפי התכנון אנקה ' : 'התחלתי לנקות ') + target + (p && !p.profiles ? cleaningOptions(p) : '') + '.';
+  if (!p) return start;
+  if (p.lifetime === 'persistent') return start + ' שמרתי את ההגדרות.';
+  const names = { mode:'מצב הניקוי', suction:'עוצמת השאיבה', wetness:'רמת הרטיבות', route:'מסלול הניקוי',
+    repeats:'מספר הסבבים', sequence:'סדר החדרים', frequency:'תדירות שטיפת המטליות',
+    area:'תדירות שטיפת המטליות', time:'תדירות שטיפת המטליות' };
+  const changed = data.profileChanges?.filter(c => c.status === 'verified') ?? [];
+  if (!changed.length) return start;
+  const fields = [...new Set(changed.map(c => names[c.key]))];
+  return start + (fields.length === 1 && changed.every(c => c.segment === null)
+    ? ` בסיום אחזיר את ${fields[0]} להגדרה הקודמת.` : ' בסיום אחזיר את ההגדרות ששיניתי למצבן הקודם.');
+}
 /** The deterministic action entry supplies domain-validated start facts only. */
-export function renderJessicaStartText(value: import('./results.js').Result): string {
+export function renderJessicaStartText(value: import('./results.js').Result, roomLabels: unknown = []): string {
   if (value.operation !== 'clean') {
     if (value.status !== 'success') {
       if (value.error?.sideEffects !== 'none') return 'לא הצלחתי לאמת את הפעולה. ייתכן שהיא בוצעה. לא אנסה שוב אוטומטית.';
@@ -93,24 +147,15 @@ export function renderJessicaStartText(value: import('./results.js').Result): st
     }
     if (value.operation === 'pause') return 'ג׳סיקה השהתה את הניקוי.';
     if (value.operation === 'stop') return 'ג׳סיקה עצרה את הניקוי. חזרה לעמדה לא אומתה.';
-    if (value.operation === 'dock') return 'הניקוי הופסק וג׳סיקה חזרה לעמדת הטעינה.';
+    if (value.operation === 'dock') return 'ג׳סיקה חזרה לעמדת הטעינה.';
     throw new Error('jessica_control_presentation_unsupported');
   }
   if (value.status === 'success') {
     const data = value.data;
-    if (data && 'rooms' in data && 'outcome' in data && data.outcome === 'started') {
-      if (data.requestedProfile) {
-        const persistence = data.requestedProfile.lifetime === 'persistent' ? ' ההגדרות נשמרו.' :
-          data.profileChanges?.some(change => change.status === 'verified') ? ' ההגדרות לבקשה זו בלבד. שחזור הגדרות טרם אומת.' : '';
-        return 'הניקוי התחיל.' + persistence + (data.requestedProfile.repeats || data.requestedProfile.ordered ?
-          ' הביצוע בפועל של הסדר או מספר החזרות טרם אומת.' : '');
-      }
-      if (data.rooms.length === 0 && data.observation?.homeTask) return 'ניקוי הבית התחיל.';
-      if (data.rooms.length > 1) return 'הניקוי בחדרים שביקשת התחיל.';
-    }
-    const presentation = renderJessicaPresentation(value, 'he');
-    if (presentation.kind !== 'rendered') throw new Error('jessica_start_presentation_unsupported');
-    return presentation.text;
+    if (!value.verified || !data || !('appliedSettings' in data) || data.outcome !== 'started' ||
+        data.dispatch !== 'accepted' || (!data.rooms.length && !data.observation?.homeTask))
+      throw new Error('jessica_start_presentation_unsupported');
+    return cleaningStart(data, roomLabels);
   }
   if (value.data && 'profileChanges' in value.data && value.data.profileChanges?.length) {
     const labels = { mode:'מצב ניקוי', suction:'עוצמת שאיבה', wetness:'רטיבות', route:'מסלול', repeats:'חזרות',
@@ -123,16 +168,21 @@ export function renderJessicaStartText(value: import('./results.js').Result): st
     ? 'לא אומתה תחילת ניקוי. לא אבצע ניסיון נוסף אוטומטית.'
     : 'לא הצלחתי לאמת את תחילת הניקוי. ייתכן שהפעולה בוצעה; לא אבצע אותה שוב אוטומטית.';
 }
-/** Format the reviewed map label for the exact room in the verified completion. */
-export function renderJessicaCompletionText(registry: Registry, target: ExecutePlan['rooms'][number],
-  level: 'authenticated' | 'simulated' | 'inferred'): string {
-  const room = registry.rooms.find(item => item.enabled && item.slug === target.slug && item.segmentId === target.segmentId);
-  if (!room || room.label.trim() !== room.label || !/^[א-ת][א-ת ׳״-]*$/u.test(room.label))
+function validRoomLabel(label: unknown): label is string {
+  return typeof label === 'string' && label.trim() === label && /^[א-ת][א-ת ׳״-]*$/u.test(label);
+}
+function roomName(room: Registry['rooms'][number] | undefined) {
+  if (!room || !validRoomLabel(room.label))
     throw new Error('jessica_completion_room_label_invalid');
   // In a Hebrew construct phrase the article belongs on the last word. Use
   // that spelling only if the registry lists it for this very label.
   const definite = room.label.replace(/[^ ]+$/u, 'ה$&');
-  const name = room.aliases.includes(definite) ? definite : room.label;
+  return room.aliases.includes(definite) ? definite : room.label;
+}
+/** Format the reviewed map label for the exact room in the verified completion. */
+export function renderJessicaCompletionText(registry: Registry, target: ExecutePlan['rooms'][number],
+  level: 'authenticated' | 'simulated' | 'inferred'): string {
+  const name = roomName(registry.rooms.find(item => item.enabled && item.slug === target.slug && item.segmentId === target.segmentId));
   const message = `ג׳סיקה סיימה לנקות את ${name}.`;
   if (level === 'inferred') return `לפי נתוני הניקוי, ${message}`;
   return level === 'simulated' ? `הדמיה בלבד. ${message}` : message;

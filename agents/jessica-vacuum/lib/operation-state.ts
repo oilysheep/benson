@@ -465,6 +465,7 @@ export function createOperationState(store: AtomicKeyedState<StateRecords>, { ve
     const latest = await read();
     if (!isDeepStrictEqual(latest,current)) return null;
     return { correlation: structuredClone(binding), start: index.result, control,
+      controlByRequester: !!control && current.correlation.owner.requesterId === binding.owner.requesterId,
       claimed: (latest.version === '4' || latest.version === '5') && latest.completion !== null };
   }
   async function claimCompletion(binding: OperationCorrelation, raw: CompletionClaim): Promise<'claimed' | 'duplicate' | 'changed'> {
