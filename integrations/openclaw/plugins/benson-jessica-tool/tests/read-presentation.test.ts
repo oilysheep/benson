@@ -31,6 +31,25 @@ test('Jessica status task composes portable domain read, complete facts, cached-
   assert.equal(reads, 1); assert.ok(result.content?.state === 'usable'); assert.match(result.content.text, /Home Assistant/u); assert.match(result.content.text, /97%/u);
   assert.equal(Object.hasOwn(result, 'runId'), false);
 });
+test('Jessica status distinguishes a charging robot with a completed task from room cleaning', async () => {
+  const f = fixture(), at = f.clock().toISOString();
+  for (const [segments, task, charging, conflict] of [
+    [null,'completed','charging',true], [[8],'completed','charging',false],
+    [null,'segment_cleaning','charging',false], [null,'completed','unavailable',false],
+  ] as const) {
+    const reader = createJessicaReader({ registryConfig: f.registry, policyConfig: f.policy, clock: f.clock, source: {
+      async readState() { return { state: { entity_id: 'vacuum.jesica_jesica', state: 'cleaning', last_updated: at,
+        attributes: { battery: 92, active_segments: segments, current_segment: 8 } }, observedAt: at }; },
+      async readSensors() { return new Map([['sensor.jesica_task_status',task],['sensor.jesica_charging_status',charging]]
+        .map(([id,state]) => [id!, { entity_id:id!, state:state!, attributes:{}, last_updated:at }])); },
+    } });
+    const result = await executeJessicaStatusTask('status-call', { operation: 'status' }, { identity: f.identity, authority: f.authority, read: reader, clock: f.clock });
+    assert.ok(result.content?.state === 'usable');
+    assert.equal(result.content.text.includes('אין דיווח על חדר פעיל'), conflict);
+    assert.equal(result.content.text.includes('cleaning'), !conflict);
+    assert.match(result.content.text, /92%/u);
+  }
+});
 test('read awaits cannot disclose after retirement; forged status intent and asynchronous currentness fail closed', async () => {
   const f = fixture(), at = f.clock().toISOString(); let reads = 0;
   const reader = createJessicaReader({ registryConfig: f.registry, policyConfig: f.policy, clock: f.clock, source: {

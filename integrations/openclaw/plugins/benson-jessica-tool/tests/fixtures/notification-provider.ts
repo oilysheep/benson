@@ -7,11 +7,11 @@ export default { id: 'whatsapp', register(api: OpenClawPluginApi) {
     docsPath: '/offline', blurb: 'Isolated text sink' }, capabilities: { chatTypes: ['direct'] },
     config: { listAccountIds: () => ['offline-account'], resolveAccount: () => ({ enabled: true, accountId: 'offline-account' }) },
     outbound: { deliveryMode: 'direct', async sendText({ cfg, to, text, accountId }) {
-      if (to !== '+12025550101' || accountId !== 'offline-account') throw Error('unexpected offline route');
+      if (to !== cfg.plugins?.entries?.whatsapp?.config?.expectedPeer || accountId !== 'offline-account') throw Error('unexpected offline route');
       const dir = cfg.plugins?.entries?.whatsapp?.config?.dir;
       if (typeof dir !== 'string') throw Error('missing offline sink');
       const messageId = randomUUID();
-      appendFileSync(join(dir, 'messages'), JSON.stringify({ text, messageId }) + '\n');
+      appendFileSync(join(dir, 'messages'), JSON.stringify({ to, text, messageId }) + '\n');
       if (existsSync(join(dir, 'lose-ack'))) throw Error('synthetic acknowledgement lost');
       return { channel: 'whatsapp', messageId };
     } }

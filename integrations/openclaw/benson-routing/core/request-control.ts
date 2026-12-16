@@ -1,5 +1,5 @@
 import { type Static } from 'typebox';
-import { GrantSchema, InvocationSchema, NativeReadInputSchema, NativeDispatchReadInputSchema, NativeDispatchRunInputSchema, NativeDispatchSchema, NativeActionSchema, NativeActionInputSchema, SourceInputSchema,
+import { DomainSchema, type DomainResult, GrantSchema, InvocationSchema, NativeReadInputSchema, NativeDispatchReadInputSchema, NativeDispatchRunInputSchema, NativeDispatchSchema, NativeActionSchema, NativeActionInputSchema, SourceInputSchema,
   NativeRequestAdmissionSchema, type Admission, type SourceAdmission, type SourceInput,
   type NativeReadAdmission, type NativeDispatchReadAdmission, type NativeDispatchRunAdmission, type NativeActionAdmission, type NoRunOutcome, type TaskEnvelope } from './contracts.js';
 import { isDeepStrictEqual } from 'node:util';
@@ -7,6 +7,52 @@ import { assertion, decode, exact, fail, freeze, identifier, read, synchronous }
 import { createTaskEnvelope } from './task-envelope.js';
 import { validateNoRunOutcome } from './no-run.js';
 export { SOURCE_ADMISSION_VERSION, NATIVE_READ_ADMISSION_VERSION, NATIVE_DISPATCH_READ_ADMISSION_VERSION } from './contracts.js';
+
+/** Trusted startup contributions. Only the domain projection interprets HA attributes. */
+export type EventDefinition = {
+  id: string; description: string; domain: SourceInput['domain']; scope: 'read' | 'notify';
+  eventTypes: readonly string[]; entityIds: readonly string[];
+  prepareRequest(frame: unknown): string | null;
+  execute(input: SourceInput, assertCurrent: () => void): DomainResult | Promise<DomainResult>;
+  composite?: true;
+};
+
+export function initializeEventRoutes(definitions: readonly EventDefinition[], onFailure?: (id:string)=>void) {
+  const routes = new Map<string, EventDefinition[]>(), ids = new Set<string>();
+  const valid = (value: unknown) => identifier(value) && value.trim() === value && value.length > 0;
+  for (const def of definitions) {
+    read(DomainSchema, def.domain, 'ha_route_binding_invalid');
+    if (!valid(def.id) || ids.has(def.id) || !valid(def.description) || !['read','notify'].includes(def.scope) ||
+        typeof def.prepareRequest !== 'function' || typeof def.execute !== 'function' ||
+        (def.composite !== undefined && def.composite !== true)) fail('ha_route_binding_invalid');
+    ids.add(def.id);
+    for (const values of [def.eventTypes, def.entityIds])
+      if (!Array.isArray(values) || !values.length || !values.every(valid) || new Set(values).size !== values.length)
+        fail('ha_route_binding_invalid');
+    const bound = Object.freeze({ ...def, entityIds:Object.freeze([...def.entityIds]), eventTypes:Object.freeze([...def.eventTypes]) });
+    for (const type of bound.eventTypes) for (const entity of bound.entityIds) {
+      const key = type + '\0' + entity;
+      const matches = routes.get(key) ?? [];
+      matches.push(bound);
+      routes.set(key, matches);
+    }
+  }
+  return (type: string, entity: string, frame: unknown, source: SourceInput['source']) => {
+    const matches: { entry: EventDefinition; input: SourceInput }[] = [];
+    for (const entry of routes.get(type + '\0' + entity) ?? []) {
+      let request: string | null;
+      try { request = synchronous(entry.prepareRequest(frame), 'ha_event_projection_must_be_synchronous'); }
+      catch (error) {
+        if (!onFailure) throw error;
+        onFailure(entry.id);
+        continue;
+      }
+      if (request !== null) matches.push({ entry, input: { schemaVersion:1, kind:'benson.source-input',
+        domain:entry.domain, scope:entry.scope, source, request } });
+    }
+    return matches;
+  };
+}
 
 export const MAX_CLASSIFIER_REQUEST_BYTES = 8192;
 export const ROUTING_PREVIOUS_MESSAGES = 5;

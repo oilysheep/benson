@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { DomainError, deny } from './errors.js';
 import { assertFreshMap, type Registry } from './registry.js';
 import type { ExecutePlan, Settings } from './schemas.js';
@@ -9,8 +10,8 @@ export const CLEAN_START_WINDOW_MS = 240_000;
 
 type FreshObservation = Observation & { sourceUpdatedAt: string };
 export type Verdict = { kind: 'pending' | 'mismatch'; observation?: FreshObservation } |
-  { kind: 'verified'; observation: FreshObservation; outcome: 'started' | 'paused' | 'docked' | null;
-    settings: Settings; settingSources: DeviceSnapshot['settingSources'] };
+  { kind: 'verified'; observation: FreshObservation; outcome: 'started' | 'paused' | 'docked' | 'stopped' | null;
+    taskStatus: NonNullable<DeviceSnapshot['taskStatus']> | null; settings: Settings; settingSources: DeviceSnapshot['settingSources'] };
 const time = (value: string | null | undefined): value is string => typeof value === 'string' && Number.isFinite(Date.parse(value));
 const freshRead = (value: string | undefined, now: Date, age = 90_000): value is string => time(value) &&
   Date.parse(value) <= now.getTime() && now.getTime() - Date.parse(value) <= age;
@@ -36,7 +37,7 @@ function homeGeometryMatches(plan: ExecutePlan, evidence: DeviceSnapshot, now: D
   return !!g && g.sha256 === plan.homeGeometrySha256 && g.mapId === registry.mapBinding.mapId &&
     freshRead(g.deviceMapListReadAt, now) && time(g.savedMapLoadedAt) && Date.parse(g.savedMapLoadedAt) <= now.getTime() &&
     sameIds(g.visibleSegmentIds, registry.rooms.filter(room => room.enabled).map(room => room.segmentId)) &&
-    g.hiddenSegmentIds.length === 4 && registry.rooms.filter(room => !room.enabled).every(room => g.hiddenSegmentIds.includes(room.segmentId)) &&
+    sameIds(g.hiddenSegmentIds, [3,9,15,17]) && registry.rooms.filter(room => !room.enabled).every(room => g.hiddenSegmentIds.includes(room.segmentId)) &&
     g.noGoCount === 1 && g.noMopCount === 0 && g.virtualWallCount === 5;
 }
 export function requireHomeBefore(plan: ExecutePlan, evidence: DeviceSnapshot, now: Date, registry: Registry): void {
@@ -58,17 +59,26 @@ export function preconditions(plan: ExecutePlan, evidence: DeviceSnapshot, now: 
       if (!['idle', 'docked'].includes(before.state) || plan.targetKind !== 'home' && !idle || plan.roomTaskSignal && evidence.taskStatus?.state !== 'completed') deny('CONFLICT_ACTIVE_TASK', 'precondition', 'Vacuum already has an active task');
       break;
     }
-    case 'resume': case 'stop': deny('VERIFICATION_UNAVAILABLE', 'precondition', 'Reliable task correlation or stop verification is unavailable');
-    case 'pause': case 'dock': {
-      const task = evidence.taskStatus;
+    case 'resume': deny('VERIFICATION_UNAVAILABLE', 'precondition', 'Reliable task correlation or stop verification is unavailable');
+    case 'stop': case 'pause': case 'dock': {
+      const task = evidence.taskStatus, home = !!plan.homeGeometrySha256;
+      if (plan.operation === 'stop' && !plan.controlOf) deny('VERIFICATION_UNAVAILABLE','precondition','Owned cleaning required');
+      if (plan.controlOf) {
+        const d = evidence.taskDevice, expected = home ? (plan.fromPause ? 6 : 1) : (plan.fromPause ? 8 : 3);
+        if (!d || d.value !== expected || !freshRead(d.sourceReadAt, now) || Date.parse(d.sourceReadAt) > Date.parse(before.sourceUpdatedAt) ||
+            (home ? !homeGeometryMatches(plan,evidence,now,registry) || !!before.activeSegments?.length :
+              !before.activeSegments || !sameIds(before.activeSegments, plan.rooms.map(r=>r.segmentId))))
+          deny('STATE_UNVERIFIED','precondition','No matching current device task');
+      }
       for (const name of ['area', 'time'] as const) {
         const signal = name === 'area' ? evidence.currentArea : evidence.currentTime;
         if (signal && task && freshSignal(signal, now) && signal.value > 0 && Date.parse(signal.sourceUpdatedAt) > Date.parse(task.sourceUpdatedAt)) {
           progress = { name, ...signal }; break;
         }
       }
-      if (before.state !== 'cleaning' || !before.activeSegments || !sameIds(before.activeSegments, plan.rooms.map(room => room.segmentId)) ||
-        task?.state !== 'room_cleaning' || !freshSignal(task, now, 600_000) || !progress) deny('STATE_UNVERIFIED', 'precondition', 'Fresh active room cleaning is not proved');
+      if (before.state !== (plan.fromPause ? 'paused' : 'cleaning') || !home && (!before.activeSegments || !sameIds(before.activeSegments, plan.rooms.map(room => room.segmentId))) ||
+        !task || !home && task.state !== (plan.fromPause ? 'room_cleaning_paused' : 'room_cleaning') ||
+        (!plan.controlOf && !freshSignal(task, now, 600_000)) || !plan.fromPause && !progress) deny('STATE_UNVERIFIED', 'precondition', 'Fresh active room cleaning is not proved');
       if (plan.operation === 'dock' && (!freshSignal(evidence.chargingStatus, now, 600_000) || evidence.chargingStatus?.value !== 'not_charging')) deny('STATE_UNVERIFIED', 'precondition', 'Robot is not independently proved away from the charger');
       break;
     }
@@ -86,37 +96,72 @@ export function preconditions(plan: ExecutePlan, evidence: DeviceSnapshot, now: 
     taskStatus: plan.roomTaskSignal ? evidence.taskStatus ?? null : null, progress,
     chargingStatus: plan.operation === 'dock' ? evidence.chargingStatus ?? null : null,
     settings: evidence.settings ?? {}, settingSources: evidence.settingSources ?? null,
-    ...(plan.targetKind === 'home' ? { taskDevice: evidence.taskDevice ?? null, homeGeometry: evidence.homeGeometry ?? null } : {}) };
+    ...(plan.targetKind === 'home' || plan.controlOf ? { taskDevice: evidence.taskDevice ?? null, homeGeometry: evidence.homeGeometry ?? null } : {}) };
+}
+export function changedFields(profile: NonNullable<ExecutePlan['profile']>) {
+  return profile.fields.filter(f => !isDeepStrictEqual(f.value, f.previous));
+}
+// Compare the complete set of requested values across each write, including
+// no-ops. Re-reads expose the current state in "previous".
+export function profileMatches(profile: ExecutePlan['profile'], live: DeviceSnapshot['profile'], applied: number, restored?: ReadonlySet<number>) {
+  if (!profile) return !live;
+  if (!live || !isDeepStrictEqual(live.preferences, profile.preferences) ||
+      !isDeepStrictEqual(live.repeats, profile.repeats) || live.fields.length !== profile.fields.length) return false;
+  let changed = 0;
+  return profile.fields.every((field, index) => {
+    const actual = live.fields[index];
+    const done = !isDeepStrictEqual(field.previous, field.value) && changed++ < applied && !restored?.has(index);
+    return actual && actual.key === field.key && actual.segment === field.segment &&
+      isDeepStrictEqual(actual.value, field.value) && isDeepStrictEqual(actual.previous, done ? field.value : field.previous);
+  });
 }
 export function stepsFor(active: Active): DeviceStep[] {
   const { plan } = active;
   const steps: DeviceStep[] = [];
+  if (plan.profile) for (const { key, segment, value } of changedFields(plan.profile))
+    steps.push({ kind: 'setting', name: 'profile', value: { key, segment, value } });
   if (plan.settings?.suction !== undefined && !active.suctionAlreadySet) steps.push({ kind: 'setting', name: 'suction', value: plan.settings.suction });
   if (plan.settings?.mode !== undefined) steps.push({ kind: 'setting', name: 'mode', value: plan.settings.mode });
   if (plan.settings?.wetness !== undefined) steps.push({ kind: 'setting', name: 'wetness', value: plan.settings.wetness });
-  steps.push({ kind: 'command', operation: plan.operation, targetKind: plan.targetKind, segments: plan.rooms.map(room => room.segmentId), workflowId: null });
+  steps.push({ kind: 'command', operation: plan.operation, targetKind: plan.targetKind, segments: plan.rooms.map(room => room.segmentId), workflowId: null,
+    ...(plan.profile?.repeats ? { repeats: plan.profile.repeats } : {}) });
   return steps;
 }
 export function baselineMatches(active: Active, evidence: DeviceSnapshot): boolean {
   const before = active.before, status = evidence.status;
   const progress = before.progress?.name === 'area' ? evidence.currentArea : evidence.currentTime;
-  return status.state === before.state && status.sourceUpdatedAt === before.sourceUpdatedAt && !evidence.error &&
+  return profileMatches(active.plan.profile, evidence.profile, active.stepIndex) && status.state === before.state && status.sourceUpdatedAt === before.sourceUpdatedAt && !evidence.error &&
     (evidence.taskId ?? null) === before.taskId && JSON.stringify(status.activeSegments) === JSON.stringify(before.activeSegments) && status.currentSegment === before.currentSegment &&
     (['suction', 'mode', 'wetness'] as const).every(name => active.plan.settings?.[name] === undefined ||
       evidence.settings?.[name] === before.settings[name] && evidence.settingSources?.[name]?.sourceUpdatedAt === before.settingSources?.[name]?.sourceUpdatedAt) &&
     (!active.plan.roomTaskSignal || evidence.taskStatus?.state === before.taskStatus?.state && evidence.taskStatus?.sourceUpdatedAt === before.taskStatus?.sourceUpdatedAt) &&
-    (!['pause', 'dock'].includes(active.plan.operation) || progress?.value === before.progress?.value && progress?.sourceUpdatedAt === before.progress?.sourceUpdatedAt) &&
+    (active.plan.fromPause || !['pause', 'dock','stop'].includes(active.plan.operation) || progress?.value === before.progress?.value && progress?.sourceUpdatedAt === before.progress?.sourceUpdatedAt) &&
     (active.plan.operation !== 'dock' || evidence.chargingStatus?.value === before.chargingStatus?.value && evidence.chargingStatus?.sourceUpdatedAt === before.chargingStatus?.sourceUpdatedAt);
 }
 export function verifyStep(active: Active, step: DeviceStep, evidence: DeviceSnapshot, now: Date, registry: Registry): Verdict {
   let after: FreshObservation;
   try { after = observation(evidence, now); } catch (error) { if (error instanceof DomainError) return { kind: 'pending' }; throw error; }
   const pending: Verdict = { kind: 'pending', observation: after };
-  const verified = (outcome: 'started' | 'paused' | 'docked' | null, observed = after): Verdict => ({ kind: 'verified', observation: observed,
-    outcome, settings: evidence.settings ?? {}, settingSources: evidence.settingSources ?? null });
+  const verified = (outcome: Extract<Verdict, { kind: 'verified' }>['outcome'], observed = after): Verdict => ({ kind: 'verified', observation: observed,
+    outcome, taskStatus: evidence.taskStatus ?? null, settings: evidence.settings ?? {}, settingSources: evidence.settingSources ?? null });
   const dispatchedAt = active.dispatchStartedAt;
   if (!time(dispatchedAt)) return pending;
+  if (active.plan.profile || active.plan.operation === 'clean' && active.plan.rooms.length > 1) {
+    try { assertFreshMap(registry, evidence.map, now); } catch { return { kind: 'mismatch', observation: after }; }
+  }
+  if (active.plan.profile) {
+    if (evidence.error || !evidence.profile || !profileMatches(active.plan.profile, evidence.profile, active.stepIndex + (step.kind === 'setting' ? 1 : 0))) return pending;
+    after.profileUpdatedAt = evidence.profile.fields.map(field => field.updatedAt);
+  }
   if (step.kind === 'setting') {
+    if (step.name === 'profile') {
+      const prior = active.plan.profile && changedFields(active.plan.profile)[active.stepIndex];
+      const live = evidence.profile?.fields.find(f => f.key === step.value.key && f.segment === step.value.segment);
+      if (!prior || !live || !['idle','docked'].includes(after.state) || evidence.taskStatus?.state !== 'completed' ||
+          after.activeSegments?.length || !time(live.updatedAt) || Date.parse(live.updatedAt) <= Date.parse(prior.updatedAt) ||
+          Date.parse(live.updatedAt) < Date.parse(dispatchedAt) || Date.parse(live.updatedAt) > now.getTime()) return pending;
+      return verified(null);
+    }
     const b = active.before.settingSources?.[step.name], a = evidence.settingSources?.[step.name];
     if (!b || !a || !time(b.sourceUpdatedAt) || !time(a.sourceUpdatedAt) || !freshRead(a.observedAt, now, 60_000) ||
       Date.parse(a.sourceUpdatedAt) <= Date.parse(b.sourceUpdatedAt) || Date.parse(a.sourceUpdatedAt) < Date.parse(dispatchedAt) ||
@@ -124,6 +169,21 @@ export function verifyStep(active: Active, step: DeviceStep, evidence: DeviceSna
     return evidence.settings?.[step.name] === step.value ? verified(null) : { kind: 'mismatch', observation: after };
   }
   if (!time(active.before.sourceUpdatedAt) || Date.parse(after.sourceUpdatedAt) <= Date.parse(active.before.sourceUpdatedAt)) return pending;
+  if (active.plan.controlOf) {
+    const d = evidence.taskDevice, home = !!active.plan.homeGeometrySha256;
+    try { assertFreshMap(registry, evidence.map, now); } catch { return { kind:'mismatch', observation:after }; }
+    if (home && !homeGeometryMatches(active.plan, evidence, now, registry) || evidence.error ||
+        after.activeSegments?.length && !sameIds(after.activeSegments, step.segments)) return { kind:'mismatch', observation:after };
+    if (!d || !active.before.taskDevice || !freshRead(d.sourceReadAt,now) ||
+        Date.parse(d.sourceReadAt) <= Math.max(Date.parse(dispatchedAt),Date.parse(active.before.taskDevice.sourceReadAt)) ||
+        Date.parse(d.sourceReadAt) > Date.parse(after.sourceUpdatedAt)) return pending;
+    after.deviceTask = d;
+    if (step.operation === 'pause') {
+      if (d.value !== (home ? 6 : 8) || after.state !== 'paused') return pending;
+      if (home) return verified('paused');
+    } else if (d.value !== 0 || after.activeSegments?.length || evidence.taskStatus?.state !== 'completed') return pending;
+    else if (step.operation === 'stop') return ['idle','stopped'].includes(after.state) ? verified('stopped') : pending;
+  }
   switch (step.operation) {
     case 'clean': {
       if (after.state !== 'cleaning') return pending;

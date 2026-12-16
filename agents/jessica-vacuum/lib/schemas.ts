@@ -15,6 +15,26 @@ export const SettingsSchema = object({ suction: Type.Optional(SuctionSchema), mo
   wetness: Type.Optional(Type.Integer({ minimum: 1, maximum: 32, multipleOf: 1 })) });
 export type Settings = Static<typeof SettingsSchema>;
 const RoomReference = Type.String({ minLength: 1, maxLength: 80 });
+const RepeatSchema = Type.Integer({ minimum: 1, maximum: 3 });
+const RoomProfileSchema = object({ ...SettingsSchema.properties, repeats: Type.Optional(RepeatSchema) });
+export type RoomProfile = Static<typeof RoomProfileSchema>;
+export const PreferencesSchema = object({
+  ...RoomProfileSchema.properties, lifetime: Type.Enum(['temporary', 'persistent']),
+  ordered: Type.Optional(Type.Literal(true)), route: Type.Optional(Type.Enum(['quick', 'standard'])),
+  wash: Type.Optional(Type.Union([object({ by: Type.Literal('room') }),
+    object({ by: Type.Literal('area'), area: Type.Optional(Positive) }), object({ by: Type.Literal('time'), minutes: Type.Optional(Positive) })])),
+  profiles: Type.Optional(Type.Array(object({ room: RoomReference, settings: RoomProfileSchema }), { minItems: 1 })),
+});
+export type Preferences = Static<typeof PreferencesSchema>;
+// Only semantic device fields cross the operation boundary. No service names or HA entity IDs.
+export const ProfileValue = Type.Union([Nonempty, SafeInteger, Type.Array(Positive, { minItems: 1, uniqueItems: true })]);
+export const FieldSchema = object({ key: Type.Enum(['mode','suction','wetness','route','repeats','sequence','frequency','area','time']),
+  segment: nullable(Positive), value: ProfileValue });
+export type Field = Static<typeof FieldSchema>;
+export const ProfileSchema = object({ version: Type.Literal('1'), preferences: PreferencesSchema,
+  fields: Type.Array(object({ ...FieldSchema.properties, previous: ProfileValue, updatedAt: Nonempty })),
+  repeats: Type.Optional(Type.Array(RepeatSchema, { minItems: 1 })) });
+export type Profile = Static<typeof ProfileSchema>;
 export const READ_REQUEST_SCHEMA = Type.Union([
   object({ operation: Type.Enum(['status', 'rooms', 'capabilities', 'maintenance', 'statistics']) }),
   object({ operation: Type.Literal('room_settings'), room: RoomReference }),
@@ -24,7 +44,7 @@ export const EXECUTE_REQUEST_SCHEMA = Type.Union([
   object({ operation: Type.Literal('clean'), target: Type.Union([
     object({ kind: Type.Literal('home') }), object({ kind: Type.Literal('rooms'),
       rooms: Type.Array(RoomReference, { minItems: 1, uniqueItems: true }) }),
-  ]), settings: Type.Optional(SettingsSchema) }),
+  ]), settings: Type.Optional(SettingsSchema), preferences: Type.Optional(PreferencesSchema) }),
   object({ operation: Type.Enum(['pause', 'resume', 'stop', 'dock']) }),
 ]);
 export type ReadRequest = Static<typeof READ_REQUEST_SCHEMA>;
@@ -68,6 +88,7 @@ export const ReviewedSettingSchema = object({ ...ReviewedRoomSchema.properties,
   settings: object({ suction: SuctionSchema }) });
 export const CapabilitySchema = object({ name: Nonempty, support: Type.Enum(['disabled', 'reported', 'verified']),
   observedAt: nullable(Nonempty), provenance: Nonempty,
+  reviewedGeometrySha256: Type.Optional(Type.String({ pattern: '^[a-f0-9]{64}$' })),
   verifiedRooms: Type.Optional(Type.Array(ReviewedRoomSchema, { minItems: 1 })),
   verifiedRoomSets: Type.Optional(Type.Array(ReviewedSetSchema, { minItems: 1 })),
   verifiedSettings: Type.Optional(Type.Array(ReviewedSettingSchema, { minItems: 1, maxItems: 1 })) });
@@ -80,10 +101,17 @@ export type Room = Static<typeof RoomSchema>;
 const CanaryCommon = { id: Type.String({ pattern: '^[a-z0-9-]{1,80}$' }), expiresAt: Nonempty };
 const Subject = Type.String({ pattern: '^[a-z][a-z0-9:_-]{0,79}$' });
 const CanarySchema = Type.Union([
-  object({ ...CanaryCommon, capability: Type.Enum(['clean_single_room', 'pause', 'dock']), maxDispatches: Type.Literal(1), room: Nonempty, subject: Subject }),
-  object({ ...CanaryCommon, capability: Type.Enum(['clean_multi_room', 'pause']), maxDispatches: Type.Literal(1),
+  object({ ...CanaryCommon, capability: Type.Literal('clean_profiles'), subject: Subject,
+    rooms: Type.Array(Nonempty, { minItems: 1, uniqueItems: true }), preferences: PreferencesSchema,
+    maxDispatches: Positive }),
+  object({ ...CanaryCommon, capability: Type.Enum(['clean_single_room','pause','dock','stop']), maxDispatches: Type.Literal(1), room: Nonempty, subject: Subject }),
+  object({ ...CanaryCommon, capability: Type.Literal('clean_multi_room'), maxDispatches: Type.Literal(1),
     rooms: Type.Array(Nonempty, { minItems: 2, maxItems: 2, uniqueItems: true }), subject: Subject }),
-  object({ ...CanaryCommon, capability: Type.Literal('clean_home'), maxDispatches: Type.Literal(1),
+  object({ ...CanaryCommon, capability: Type.Literal('pause'), maxDispatches: Type.Literal(1),
+    rooms: Type.Array(Nonempty, { minItems: 2, maxItems: 2, uniqueItems: true }), subject: Subject }),
+  object({ ...CanaryCommon, capability: Type.Enum(['pause','dock','stop']), maxDispatches: Type.Literal(1), owned: Type.Literal(true),
+    rooms: Type.Array(Nonempty, { minItems: 2, uniqueItems: true }), subject: Subject }),
+  object({ ...CanaryCommon, capability: Type.Enum(['clean_home','pause','dock','stop']), maxDispatches: Type.Literal(1),
     subject: Type.Literal('oren'), reviewedGeometrySha256: Type.String({ pattern: '^[a-f0-9]{64}$' }) }),
   object({ ...CanaryCommon, capability: Type.Literal('clean_settings'), maxDispatches: Type.Literal(2),
     room: Nonempty, settings: object({ suction: SuctionSchema }) }),
@@ -103,9 +131,10 @@ export const MapSchema = Type.Object({ mapId: Positive, mapName: Nonempty,
   observedAt: Type.Optional(Nonempty) });
 export type MapEvidence = Static<typeof MapSchema>;
 export const PlanSchema = object({ operation: Type.Enum(EXECUTE_OPERATIONS), targetKind: nullable(Type.Enum(['home', 'rooms'])),
-  rooms: Type.Array(object({ slug: Nonempty, segmentId: Positive })), workflowId: Type.Null(), settings: nullable(SettingsSchema),
+  profile: Type.Optional(ProfileSchema), rooms: Type.Array(object({ slug: Nonempty, segmentId: Positive })), workflowId: Type.Null(), settings: nullable(SettingsSchema),
   mapFingerprint: nullable(Nonempty), mapGeneration: nullable(Nonempty), registryVersion: Type.Literal('1'),
   policyVersion: Type.Enum(['1', '2']), requesterSubject: Nonempty, underTestId: nullable(Nonempty), roomTaskSignal: Type.Boolean(),
-  homeGeometrySha256: Type.Optional(Type.String({ pattern: '^[a-f0-9]{64}$' })) });
+  controlOf: Type.Optional(Nonempty), fromPause: Type.Optional(Type.Literal(true)),
+  reviewedHome: Type.Optional(Type.Literal(true)), homeGeometrySha256: Type.Optional(Type.String({ pattern: '^[a-f0-9]{64}$' })) });
 export type ExecutePlan = Static<typeof PlanSchema>;
 freeze(READ_REQUEST_SCHEMA); freeze(EXECUTE_REQUEST_SCHEMA);

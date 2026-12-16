@@ -9,6 +9,35 @@ import { createDomainCore } from '../../../../../agents/jessica-vacuum/lib/domai
 import { loadRegistry } from '../../../../../agents/jessica-vacuum/lib/registry.js';
 import { preconditions, verifyStep } from '../../../../../agents/jessica-vacuum/lib/verification.js';
 import type { Active } from '../../../../../agents/jessica-vacuum/lib/operation-state.js';
+test('owned command needs exact task codes and fresh device evidence across room and home scopes', () => {
+  const f = fixture(), registry = loadRegistry(f.registry), geometry = 'a'.repeat(64);
+  for (const count of [0,1,2,3]) for (const operation of ['stop','dock','pause'] as const) {
+    const rooms = registry.rooms.filter(r=>r.enabled).slice(0,count).map(({slug,segmentId})=>({slug,segmentId}));
+    const segments = rooms.map(room=>room.segmentId);
+    const plan = {...f.intent.plan,operation,controlOf:'cleaning',targetKind:null,rooms,roomTaskSignal:true,
+      ...(!count ? {homeGeometrySha256:geometry} : {})};
+    const now = f.clock().toISOString(), old = new Date(f.clock().getTime()-1000).toISOString();
+    const snapshot = {...f.evidence, map:{...f.evidence.map!,observedAt:now},
+      status:{observedAt:now,sourceUpdatedAt:now,state:'cleaning',activeSegments:segments,currentSegment:null},
+      taskDevice:{value:count ? 3 : 1,sourceReadAt:now},taskStatus:{state:count ? 'room_cleaning' : 'auto_cleaning',sourceUpdatedAt:old,observedAt:now},
+      chargingStatus:{value:'not_charging' as const,observedAt:now,sourceUpdatedAt:old},currentTime:{value:1,observedAt:now,sourceUpdatedAt:now},
+      ...(!count ? {homeGeometry:{mapId:1,sha256:geometry,visibleSegmentIds:registry.rooms.filter(r=>r.enabled).map(r=>r.segmentId),
+        hiddenSegmentIds:[3,9,15,17],noGoCount:1,noMopCount:0,virtualWallCount:5,deviceMapListReadAt:now,savedMapLoadedAt:now}} : {})};
+    const before = preconditions(plan,snapshot,f.clock(),registry);
+    assert.throws(()=>preconditions(plan,{...snapshot,taskDevice:{value:2,sourceReadAt:now}},f.clock(),registry));
+    const active: Active = {...f.intent,plan,before,resourceGeneration:1,revision:2,phase:'verifying',dispatch:'accepted',dispatchStartedAt:now};
+    const step = {kind:'command' as const,operation,targetKind:null,segments,workflowId:null};
+    f.tick(); const at = f.clock().toISOString(), paused = operation === 'pause';
+    const post = {...snapshot,status:{...snapshot.status,observedAt:at,sourceUpdatedAt:at,
+      state:paused ? 'paused' : operation === 'stop' ? 'idle' : 'docked',activeSegments:paused ? segments : []},
+      chargingStatus:{value:'charging' as const,observedAt:at,sourceUpdatedAt:at},
+      taskStatus:{state:paused ? 'room_cleaning_paused' : 'completed',sourceUpdatedAt:at,observedAt:at},
+      taskDevice:{value:paused ? count ? 8 : 6 : 0,sourceReadAt:at}};
+    assert.equal(verifyStep(active,step,{...post,taskDevice:{...post.taskDevice,sourceReadAt:now}},f.clock(),registry).kind,'pending');
+    assert.equal(verifyStep(active,step,post,f.clock(),registry).kind,'verified');
+  }
+});
+
 test('pause/dock require positive fresh progress, exact segments and a new physical task/charging transition', async () => {
   for (const operation of ['pause', 'dock'] as const) {
     const f = fixture(), registry = loadRegistry(f.registry), room = registry.rooms.find(item => item.slug === 'guest_bathroom'); assert.ok(room);

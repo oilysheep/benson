@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { type Static } from 'typebox';
 import { decode, freeze } from '../../../integrations/openclaw/benson-routing/core/value.js';
-import { RegistrySchema, MapSchema, type Capability, type MapEvidence } from './schemas.js';
+import { RegistrySchema, MapSchema, type Capability, type Room, type MapEvidence } from './schemas.js';
 import { deny } from './errors.js';
 
 type RegistryInput = Static<typeof RegistrySchema>;
@@ -38,11 +38,13 @@ export function fingerprintMap(raw: unknown): string {
 }
 /** Shared evidence refinements for registry admission and result verification. */
 export function validCapability(cap: Capability): boolean {
+  if (cap.reviewedGeometrySha256 && (cap.name !== 'clean_home' || cap.support !== 'verified' || !cap.observedAt)) return false;
+  if (['clean_profiles', 'clean_reviewed_rooms'].includes(cap.name) && cap.support === 'verified' && !cap.observedAt) return false;
   if (cap.observedAt !== null && !instant(cap.observedAt)) return false;
-  if (cap.verifiedRooms && (!['clean_single_room', 'pause', 'dock'].includes(cap.name) ||
+  if (cap.verifiedRooms && (!['clean_single_room', 'pause', 'dock', 'stop'].includes(cap.name) ||
       cap.support !== (cap.name === 'clean_single_room' ? 'reported' : 'verified') ||
       cap.verifiedRooms.some(item => !instant(item.observedAt)))) return false;
-  if (cap.verifiedRoomSets && (!['clean_multi_room', 'pause'].includes(cap.name) ||
+  if (cap.verifiedRoomSets && (!['clean_multi_room', 'pause', 'dock', 'stop'].includes(cap.name) ||
       cap.support !== (cap.name === 'clean_multi_room' ? 'reported' : 'verified') ||
       cap.verifiedRoomSets.some(item => !instant(item.observedAt)))) return false;
   return !cap.verifiedSettings || (cap.name === 'clean_settings' && cap.support === 'reported' &&
@@ -88,16 +90,19 @@ export function loadRegistry(raw: unknown): Registry {
   const cleanRooms = new Set(capability('clean_single_room')?.verifiedRooms?.map(item => item.room) ?? []);
   const cleanSets = capability('clean_multi_room')?.verifiedRoomSets ?? [];
   if (cleanSets.some(set => set.rooms.some(slug => !cleanRooms.has(slug))) ||
-      capability('pause')?.verifiedRoomSets?.some(set => !cleanSets.some(clean => sameSet(set.rooms, clean.rooms)))) reject('Verified multi-room scope exceeds accepted cleaning scope');
-  for (const cap of input.capabilities.filter(item => ['pause', 'dock'].includes(item.name) && item.support === 'verified')) {
-    if (!cap.verifiedRooms?.length || cap.verifiedRooms.some(item => !cleanRooms.has(item.room))) reject('Verified control scope exceeds accepted cleaning scope');
+      ['pause', 'stop', 'dock'].some(name => capability(name)?.verifiedRoomSets?.some(set => !cleanSets.some(clean => sameSet(set.rooms, clean.rooms))))) reject('Verified multi-room scope exceeds accepted cleaning scope');
+  for (const cap of input.capabilities.filter(item => ['pause', 'dock','stop'].includes(item.name) && item.support === 'verified')) {
+    if (cap.name !== 'stop' && !cap.verifiedRooms?.length || cap.verifiedRooms?.some(item => !cleanRooms.has(item.room))) reject('Verified control scope exceeds accepted cleaning scope');
   }
   const scope = input.underTest;
   if (scope) {
     const cap = capability(scope.capability);
-    let valid = instant(scope.expiresAt) && (['pause', 'dock'].includes(scope.capability) ?
+    let valid = instant(scope.expiresAt) && (['pause', 'dock','stop'].includes(scope.capability) ?
       cap?.support === 'reported' || cap?.support === 'verified' : cap?.support === 'reported');
-    if (scope.capability === 'clean_home') { /* Closed schema binds Oren and reviewed geometry. */ }
+    if ('reviewedGeometrySha256' in scope) {
+      if (scope.capability !== 'clean_home') valid &&= capability('clean_home')?.reviewedGeometrySha256 === scope.reviewedGeometrySha256;
+    }
+    else if (scope.capability === 'clean_profiles') valid &&= scope.rooms.every(slug => enabled(slug) && cleanRooms.has(slug));
     else if (scope.capability === 'clean_settings') valid &&= enabled(scope.room) && cleanRooms.has(scope.room) &&
       !input.workflows.some(workflow => workflow.room === scope.room);
     else if ('rooms' in scope) valid &&= scope.rooms.every(enabled) && scope.rooms.every(slug => cleanRooms.has(slug)) &&
@@ -142,6 +147,10 @@ export function resolveRooms(registry: Registry, references: readonly string[]) 
   const rooms = references.map(reference => resolveRoom(registry, reference));
   if (new Set(rooms.map(room => room.slug)).size !== rooms.length) deny('DUPLICATE_ROOM', 'resolution', 'Several references resolve to the same room');
   return rooms;
+}
+export function reviewedRooms(registry: Registry, rooms: readonly Room[]) {
+  const verified = registry.capabilities.find(item => item.name === 'clean_single_room')?.verifiedRooms;
+  return rooms.every(room => room.enabled && verified?.some(item => item.room === room.slug));
 }
 export function requireCapability(registry: Registry, name: string, write = false): Capability {
   const cap = registry.capabilities.find(item => item.name === name);

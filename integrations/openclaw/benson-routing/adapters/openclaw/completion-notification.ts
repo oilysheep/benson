@@ -2,7 +2,9 @@ import { isDeepStrictEqual } from 'node:util';
 import { getGlobalHookRunner } from 'openclaw/plugin-sdk/plugin-runtime';
 import type { sendDurableMessageBatch } from 'openclaw/plugin-sdk/channel-outbound';
 import { assertion, fail, freeze } from '../../core/value.js';
-import type { NotificationGrant, OperationCorrelation, OperationState, CompletionClaim } from '../../../../../agents/jessica-vacuum/lib/operation-state.js';
+import type { CompletionReceipt, NotificationGrant, OperationCorrelation, OperationState, CompletionClaim } from '../../../../../agents/jessica-vacuum/lib/operation-state.js';
+
+import type { DomainNotification } from '../../core/contracts.js';
 
 type DurableSend = typeof sendDurableMessageBatch;
 function checkOutboundHooks() {
@@ -16,9 +18,19 @@ function checkOutboundHooks() {
 export function createCompletionNotificationDelivery(deps: {
   cfg: Parameters<DurableSend>[0]['cfg']; signal: AbortSignal;
 }) {
+  const deliver = createNotificationDelivery(deps);
   return async (state: OperationState, binding: OperationCorrelation, claim: CompletionClaim,
     raw: NotificationGrant, assertAuthorized: () => void) => {
-    const grant = freeze(structuredClone(raw)), notification = grant.notification;
+    const grant = freeze(structuredClone(raw));
+    return deliver(grant.notification, assertAuthorized,
+      guard => state.commitNotification(binding, claim, grant, guard),
+      (receipt,guard) => state.archiveDelivery(grant, receipt, guard));
+  };
+}
+
+export function createNotificationDelivery(deps: {cfg: Parameters<DurableSend>[0]['cfg']; signal:AbortSignal}) {
+  return async (notification: DomainNotification, assertAuthorized: () => void,
+    commit: (guard:()=>void)=>Promise<boolean>, archive: (receipt:CompletionReceipt, guard:()=>void)=>Promise<void>) => {
     const { channel, accountId, target: to } = notification.route;
     const current = () => {
       deps.signal.throwIfAborted();
@@ -28,7 +40,7 @@ export function createCompletionNotificationDelivery(deps: {
     if (channel !== 'whatsapp' || !/^\+[1-9]\d{7,14}$/.test(to)) fail('notification_private_route_required');
     const { sendDurableMessageBatch } = await import('openclaw/plugin-sdk/channel-outbound');
     current();
-    if (!await state.commitNotification(binding, claim, grant, current)) return false;
+    if (!await commit(current)) return false;
     current();
     let intentId: string | undefined;
     const result = await sendDurableMessageBatch({ cfg: deps.cfg, channel, accountId, to, payloads: [{ text: notification.content }],
@@ -47,7 +59,7 @@ export function createCompletionNotificationDelivery(deps: {
         !result.receipt.primaryPlatformMessageId || result.receipt.primaryPlatformMessageId !== result.receipt.platformMessageIds[0] ||
         result.results[0]?.messageId !== result.receipt.primaryPlatformMessageId || result.results[0].channel !== channel)
       fail('notification_native_delivery_unconfirmed');
-    await state.archiveDelivery(grant, { identity: notification.identity, intentId, messageId: result.receipt.primaryPlatformMessageId,
+    await archive({ identity: notification.identity, intentId, messageId: result.receipt.primaryPlatformMessageId,
       sentAt: result.receipt.sentAt }, () => deps.signal.throwIfAborted());
     return true;
   };

@@ -11,16 +11,23 @@ export function renderJessicaStatusText(raw: unknown, now: Date): string {
   const facts = validateResult(raw, null, now);
   if (facts.operation !== 'status') throw new Error('jessica_status_presentation_operation');
   const data = facts.data && 'kind' in facts.data && facts.data.kind === 'status' ? facts.data : null;
-  return data && facts.status === 'success' ?
-    `מצב Jessica: ${data.state}; סוללה: ${data.batteryLevel === null ? 'לא ידוע' : `${data.batteryLevel}%`}. לפי נתוני Home Assistant שנקראו ${formatUserDatetime(data.observedAt, 'Asia/Jerusalem', { now })}.` :
-    'לא ניתן לאמת כעת את מצב Jessica. לא בוצעה פעולה במכשיר.';
+  if (!data || facts.status !== 'success') return 'לא ניתן לאמת כעת את מצב Jessica. לא בוצעה פעולה במכשיר.';
+  const health = facts.data && 'health' in facts.data ? facts.data.health : [];
+  const reports = (name: string, value: string) => health.some(item =>
+    item.name === name && 'availability' in item && item.availability === 'available' && item.value === value);
+  // Dreame also maps dock washing to HA's cleaning state.
+  const state = data.state === 'cleaning' && !data.activeSegments?.length &&
+    reports('chargingStatus', 'charging') && reports('taskStatus', 'completed')
+    ? 'בטעינה. המשימה מסומנת כהושלמה ואין דיווח על חדר פעיל. ייתכן שמתבצעת שטיפת מטליות בעמדה'
+    : data.state;
+  return `מצב Jessica: ${state}; סוללה: ${data.batteryLevel === null ? 'לא ידוע' : `${data.batteryLevel}%`}. לפי נתוני Home Assistant שנקראו ${formatUserDatetime(data.observedAt, 'Asia/Jerusalem', { now })}.`;
 }
 /** Live custody establishes provenance; domain facts establish response claims. */
 export function renderJessicaDomainResult(raw: AnyDomainResult, options: { language: 'en' | 'he'; now?: string }): Presentation {
   const value = validateDomainResultEnvelope(raw);
   // Native Response preparation re-renders the action entry's start facts;
   // neither Main wording nor docked/completed observations prove completion.
-  if (value.domain === 'jessica-vacuum' && value.executionMode === 'deterministic' && value.operation === 'clean' &&
+  if (value.domain === 'jessica-vacuum' && value.executionMode === 'deterministic' && ['clean','pause','stop','dock','resume'].includes(value.operation ?? '') &&
     options.language === 'he' && value.pendingContext === null && !value.warnings.length && !value.evidence.gaps.length) {
     try {
       // The retained action witness owns Plan-dependent semantic validation.
@@ -30,9 +37,13 @@ export function renderJessicaDomainResult(raw: AnyDomainResult, options: { langu
         warnings: value.warnings, error: value.failures.domain, pendingContext: null }, 'start_presentation_invalid');
       if (facts.status === 'success') {
         const data = facts.data;
-        if (!data || !('appliedSettings' in data) || data.outcome !== 'started' || data.rooms.length !== 1 ||
+        if (!data || !('appliedSettings' in data) || !facts.verified || data.dispatch !== 'accepted' ||
+          (facts.operation === 'clean' ? data.outcome !== 'started' || (!data.rooms.length && !data.observation?.homeTask) :
+            facts.operation === 'pause' ? data.outcome !== 'paused' || data.observation?.state !== 'paused' :
+            facts.operation === 'dock' ? data.outcome !== 'docked' || data.observation?.state !== 'docked' || !data.observation.chargingStatus :
+            facts.operation !== 'stop' || data.outcome !== 'stopped' || !['idle','stopped'].includes(data.observation?.state ?? '')) ||
           Object.keys(data.appliedSettings).length || value.facts.verificationScope.length !== 1 ||
-          value.facts.verificationScope[0] !== 'room_cleaning_start' || value.effects.status !== 'known' ||
+          value.facts.verificationScope[0] !== (facts.operation !== 'clean' ? data.outcome : data.rooms.length ? 'room_cleaning_start' : 'home_cleaning_start') || value.effects.status !== 'known' ||
           value.effects.refs.length !== 1 || value.effects.refs[0] !== data.operationId ||
           value.effects.reconciliation.required || value.uncertainty.length || value.failures.handling !== null) return unsupported('unsupported_start_facts');
       } else if (facts.status !== 'failure' || facts.verified !== false || !facts.error || value.facts.verificationScope.length ||
@@ -74,10 +85,39 @@ const rendered = (text: string, pending: unknown = null): Presentation => freeze
 const text = (value: unknown): value is string => typeof value === 'string' && !!value.trim();
 /** The deterministic action entry supplies domain-validated start facts only. */
 export function renderJessicaStartText(value: import('./results.js').Result): string {
+  if (value.operation !== 'clean') {
+    if (value.status !== 'success') {
+      if (value.error?.sideEffects !== 'none') return 'לא הצלחתי לאמת את הפעולה. ייתכן שהיא בוצעה. לא אנסה שוב אוטומטית.';
+      if (value.operation === 'resume') return 'לא ניתן לוודא שג׳סיקה תמשיך את אותה משימה. לא שלחתי פקודת התחלה.';
+      return 'לא ניתן לאמת שהפעולה זמינה לניקוי הנוכחי. לא שלחתי פקודה.';
+    }
+    if (value.operation === 'pause') return 'ג׳סיקה השהתה את הניקוי.';
+    if (value.operation === 'stop') return 'ג׳סיקה עצרה את הניקוי. חזרה לעמדה לא אומתה.';
+    if (value.operation === 'dock') return 'הניקוי הופסק וג׳סיקה חזרה לעמדת הטעינה.';
+    throw new Error('jessica_control_presentation_unsupported');
+  }
   if (value.status === 'success') {
+    const data = value.data;
+    if (data && 'rooms' in data && 'outcome' in data && data.outcome === 'started') {
+      if (data.requestedProfile) {
+        const persistence = data.requestedProfile.lifetime === 'persistent' ? ' ההגדרות נשמרו.' :
+          data.profileChanges?.some(change => change.status === 'verified') ? ' ההגדרות לבקשה זו בלבד. שחזור הגדרות טרם אומת.' : '';
+        return 'הניקוי התחיל.' + persistence + (data.requestedProfile.repeats || data.requestedProfile.ordered ?
+          ' הביצוע בפועל של הסדר או מספר החזרות טרם אומת.' : '');
+      }
+      if (data.rooms.length === 0 && data.observation?.homeTask) return 'ניקוי הבית התחיל.';
+      if (data.rooms.length > 1) return 'הניקוי בחדרים שביקשת התחיל.';
+    }
     const presentation = renderJessicaPresentation(value, 'he');
     if (presentation.kind !== 'rendered') throw new Error('jessica_start_presentation_unsupported');
     return presentation.text;
+  }
+  if (value.data && 'profileChanges' in value.data && value.data.profileChanges?.length) {
+    const labels = { mode:'מצב ניקוי', suction:'עוצמת שאיבה', wetness:'רטיבות', route:'מסלול', repeats:'חזרות',
+      sequence:'סדר חדרים', frequency:'תדירות שטיפת מטליות', area:'שטח לשטיפה', time:'זמן לשטיפה' };
+    const changes = value.data.profileChanges.map(f => labels[f.key] +
+      (f.segment === null ? '' : ' בחדר ' + f.segment) + ' (' + (f.status === 'verified' ? 'שינוי אומת' : 'שינוי אפשרי') + ')');
+    return 'תחילת הניקוי לא אומתה. יש לבדוק את ההגדרות הבאות לפני ניסיון נוסף — ' + changes.join(', ') + '. המצב הנוכחי לא אומת.';
   }
   return value.error?.sideEffects === 'none'
     ? 'לא אומתה תחילת ניקוי. לא אבצע ניסיון נוסף אוטומטית.'

@@ -60,7 +60,7 @@ function fixture(options: { endpoint?: string; grant?: Partial<Host['grant']>; l
   const entry = createJessicaWarningEventEntry({ registry, now: () => state.time,
     readAuthority(input) { state.inputs.push(input); return host.readAuthority(input); } });
   const service = createHaEventService({ sourceRef: 'synthetic-ha', connect: host.connect, diagnose,
-    entries: [{ domain: 'jessica-vacuum', entityIds: entry.entityIds, prepareRequest: entry.prepareRequest, execute: entry.execute }],
+    entries: [{ domain: 'jessica-vacuum', ...entry, prepareRequest: entry.prepareRequest, execute: entry.execute }],
     observe(result) { state.results.push(validateDomainResultEnvelope(result) as DomainResult); } });
   const context: Parameters<OpenClawPluginService['start']>[0] = { config: {}, stateDir: '/unused-synthetic-state',
     logger: { info() {}, warn() {}, error() {}, debug() {} },

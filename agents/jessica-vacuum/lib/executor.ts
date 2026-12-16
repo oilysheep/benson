@@ -7,9 +7,9 @@ import { authorize, loadPolicy } from './policy.js';
 import { assertFreshMap, loadRegistry } from './registry.js';
 import { validateResult, type Result, type Observation } from './results.js';
 import { parseExecuteRequest, EXECUTE_OPERATIONS, type ExecuteRequest } from './schemas.js';
-import { createOperationState, OperationOriginSchema, operationInputId, type OperationOrigin, type Active, type StateRecords, type OperationState } from './operation-state.js';
+import { createOperationState, OperationOriginSchema, operationInputId, type OperationOrigin, type Intent, type Active, type StateRecords, type OperationState } from './operation-state.js';
 import type { AtomicKeyedState, JessicaDevice, InvocationAuthority, DeviceStep } from './ports.js';
-import { CLEAN_START_WINDOW_MS, observation, preconditions, requireHomeBefore, stepsFor, baselineMatches, verifyStep, type Verdict } from './verification.js';
+import { CLEAN_START_WINDOW_MS, changedFields, observation, preconditions, requireHomeBefore, stepsFor, baselineMatches, verifyStep, type Verdict } from './verification.js';
 import { assertion, plain, decode } from '../../../integrations/openclaw/benson-routing/core/value.js';
 
 type Operation = ExecuteRequest['operation'];
@@ -24,6 +24,7 @@ interface Dependencies {
   registryConfig: unknown; policyConfig: unknown; store: AtomicKeyedState<StateRecords>; driver: JessicaDevice;
   clock?: () => Date; wait?: (ms: number) => Promise<void>;
   pollCounts?: Partial<Record<Operation | 'setting', number>>;
+  assertControlCurrent?: (active: Active, phase: 'prepare'|'verified') => void;
   assertStartCurrent?: (requesterId: string, marked?: Active) => void;
   hooks?: Partial<Record<'afterIntent' | 'afterDispatchMarker' | 'afterPost' | 'afterAcceptedState', (value: Active) => void>>;
 }
@@ -37,26 +38,36 @@ function rawOperation(raw: unknown): Operation | null {
   return plain(raw) ? EXECUTE_OPERATIONS.find(operation => operation === raw.operation) ?? null : null;
 }
 function failure(operation: Operation | null, code: string, stage: ErrorInfo['stage'], message: string, now: Date,
-  { active = null, sideEffects = Object.keys(active?.appliedSettings ?? {}).length ? 'observed' : 'none', retryMode = 'none' }:
+  { active = null, sideEffects = (active?.plan.profile && active.stepIndex > 0 || Object.keys(active?.appliedSettings ?? {}).length) ? 'observed' : 'none', retryMode = 'none' }:
   { active?: Active | null; sideEffects?: ErrorInfo['sideEffects']; retryMode?: ErrorInfo['retryMode'] } = {}): Result {
+  const profileChanges = active?.plan.profile && sideEffects !== 'none' ?
+    changedFields(active.plan.profile).slice(0, active.stepIndex + Number(active.phase !== 'prepared'))
+      .map(({key,segment,value}, i) => ({key,segment,value,
+        status: i < active.stepIndex || code === 'PARTIAL_SETTING_APPLIED' ? 'verified' : 'uncertain'})) : [];
   return validateResult({ schemaVersion: '1', status: 'failure', domain: 'jessica-vacuum', operation, verified: false,
     data: active ? { operationId: active.operationId, rooms: active.plan.rooms.map(room => room.slug),
       outcome: sideEffects === 'none' ? 'not_sent' : 'unknown', dispatch: sideEffects === 'none' ? 'not_attempted' : 'unknown',
+      ...(profileChanges.length ? { profileChanges } : {}),
       observation: active.lastObservation, appliedSettings: active.appliedSettings } : null,
     warnings: [], error: { code, stage, message, retryMode, retryable: retryMode !== 'none', sideEffects }, pendingContext: null }, null, now);
 }
 function success(active: Active, outcome: string | null, observed: Observation, now: Date): Result {
   return validateResult({ schemaVersion: '1', status: 'success', domain: 'jessica-vacuum', operation: active.plan.operation, verified: true,
     data: { operationId: active.operationId, rooms: active.plan.rooms.map(room => room.slug), outcome, dispatch: 'accepted', observation: observed,
+      ...(active.plan.profile ? { requestedProfile: active.plan.profile.preferences } : {}),
       appliedSettings: { ...active.appliedSettings, ...(active.suctionAlreadySet && active.plan.settings?.suction ? { suction: active.plan.settings.suction } : {}) } },
     warnings: [], error: null, pendingContext: null }, active.plan, now);
 }
 export function createJessicaExecutor({ registryConfig, policyConfig, store, driver, clock = () => new Date(),
-  wait = ms => new Promise(resolve => setTimeout(resolve, ms)), pollCounts = {}, hooks = {}, assertStartCurrent }: Dependencies) {
+  wait = ms => new Promise(resolve => setTimeout(resolve, ms)), pollCounts = {}, hooks = {}, assertStartCurrent, assertControlCurrent }: Dependencies) {
   const core = createDomainCore(registryConfig, policyConfig), registry = loadRegistry(registryConfig), policy = loadPolicy(policyConfig);
   const state = createOperationState(store);
   const checkStart = (requester: string, marked?: Active) =>
     assertion(assertStartCurrent?.(requester, marked), 'jessica_start_authority_async');
+  function checkControl(active: Active, phase: 'prepare'|'verified') {
+    if (!assertControlCurrent) throw new Error('Jessica continuous control evidence unavailable');
+    assertion(assertControlCurrent(active,phase), 'jessica_control_authority_async');
+  }
   const unavailable = (op: Operation | null, active: Active | null = null) => failure(op, 'RESOURCE_STATE_UNAVAILABLE', 'verification',
     'Jessica ownership cannot be verified; retain known effects and reconcile read-only', clock(),
     { active, sideEffects: Object.keys(active?.appliedSettings ?? {}).length ? 'observed' : 'possible', retryMode: 'reconcile' });
@@ -110,60 +121,96 @@ export function createJessicaExecutor({ registryConfig, policyConfig, store, dri
     if (!Number.isSafeInteger(count) || count < 0 || count > 120) throw new Error('Invalid bounded observation budget');
     for (let i = 0; i < count; i++) {
       assertInvocationCurrent(authority); authority.signal.throwIfAborted();
-      try { const verdict = verifyStep(active, step, await read(authority), clock(), registry); if (verdict.kind !== 'pending') return verdict; }
+      try {
+        const verdict = verifyStep(active, step, await read(authority), clock(), registry);
+        if (active.plan.controlOf && verdict.kind === 'verified') checkControl(active,'verified');
+        if (verdict.kind !== 'pending') return verdict;
+      }
       catch { authority.signal.throwIfAborted(); assertInvocationCurrent(authority); }
       if (i + 1 < count) await wait(2_000);
     }
     return { kind: 'pending' };
   }
   function observed(active: Active, step: DeviceStep, verdict: Extract<Verdict, { kind: 'verified' }>): Active {
-    return { ...active, lastObservation: verdict.observation, appliedSettings: step.kind === 'setting' ? { ...active.appliedSettings, [step.name]: step.value } : active.appliedSettings };
+    return { ...active, lastObservation: verdict.observation, appliedSettings: step.kind === 'setting' && step.name !== 'profile' ? { ...active.appliedSettings, [step.name]: step.value } : active.appliedSettings };
   }
-  async function advance(state: OperationState, initial: Active, context: ExecutionContext, remember: (value: Active) => void): Promise<Result> {
+  async function advance(state: OperationState, initial: Active, context: ExecutionContext, remember: (value: Active) => void,
+    control?: { intent: Intent; parentTrial: string | null }): Promise<Result> {
     let active = initial;
     const steps = stepsFor(active);
     while (active.stepIndex < steps.length) {
       const step = steps[active.stepIndex];
       if (!step) throw new Error('Jessica command step is unavailable');
+      const preflightFailure = (code: string, message: string) => control ?
+        failure(active.plan.operation, code, 'precondition', message, clock()) :
+        state.finish(active, failure(active.plan.operation, code, 'precondition', message, clock(), { active }));
       let evidence;
       try {
         evidence = await read(context.authority); observation(evidence, clock());
         if (active.plan.mapFingerprint) assertFreshMap(registry, evidence.map, clock());
         if (active.plan.targetKind === 'home') requireHomeBefore(active.plan, evidence, clock(), registry);
       } catch (error) {
+        if (control) throw error;
         if (error instanceof DomainError && ['MAP_CHANGED', 'MAP_STALE', 'ROOM_MAP_MISMATCH', 'WORKFLOW_CHANGED'].includes(error.code)) return state.finish(active,
           failure(active.plan.operation, error.code, error.stage, error.message, clock(), { active }));
         return await recover(state, active.requestKey, active.requestHash, active.plan.operation, active) ??
           failure(active.plan.operation, 'READ_UNAVAILABLE', 'precondition', 'Fresh pre-dispatch state is unavailable', clock(), { active, retryMode: 'read_only' });
       }
-      if (!baselineMatches(active, evidence)) return state.finish(active,
-        failure(active.plan.operation, 'PRECONDITION_CHANGED', 'precondition', 'Vacuum changed before dispatch', clock(), { active }));
+      if (!baselineMatches(active, evidence)) return preflightFailure('PRECONDITION_CHANGED','Vacuum changed before dispatch');
+      if (control) checkControl(active,'prepare');
       if (active.plan.underTestId) {
-        if (registry.underTest?.id !== active.plan.underTestId || clock().getTime() >= Date.parse(registry.underTest.expiresAt)) return state.finish(active,
-          failure(active.plan.operation, 'CANARY_SCOPE_EXPIRED', 'precondition', 'Under-test scope expired before dispatch', clock(), { active }));
-        if (!await state.claimUnderTest(active.plan.underTestId, active.requestKey, active.operationId, clock())) return state.finish(active,
-          failure(active.plan.operation, 'CANARY_ALREADY_USED', 'precondition', 'Under-test dispatch has already been claimed', clock(), { active }));
+        if (registry.underTest?.id !== active.plan.underTestId || clock().getTime() >= Date.parse(registry.underTest.expiresAt)) return preflightFailure('CANARY_SCOPE_EXPIRED','Under-test scope expired before dispatch');
+        if (!await state.claimUnderTest(active.plan.underTestId, active.requestKey, active.operationId, clock())) return preflightFailure('CANARY_ALREADY_USED','Under-test dispatch has already been claimed');
       }
       assertInvocationCurrent(context.authority); context.authority.signal.throwIfAborted();
       checkStart(active.requesterId);
-      const claimed = await state.claimMutation(active, clock());
-      if (!claimed.changed || !claimed.active) return pending(state, active);
-      active = claimed.active; remember(active); hooks.afterDispatchMarker?.(structuredClone(active));
+      if (!control) {
+        const claimed = await state.claimMutation(active, clock());
+        if (!claimed.changed || !claimed.active) return pending(state, active);
+        active = claimed.active; remember(active);
+        if (step.kind === 'command') hooks.afterDispatchMarker?.(structuredClone(active));
+      }
       // The adapter repeats this after credentials and immediately before POST.
-      const snapshot = active;
+      let snapshot = active;
       const assertCurrent = () => {
         assertInvocationCurrent(context.authority);
-        checkStart(snapshot.requesterId, snapshot);
+        if (snapshot.plan.underTestId && (registry.underTest?.id !== snapshot.plan.underTestId ||
+            clock().getTime() >= Date.parse(registry.underTest.expiresAt))) throw new Error('Jessica canary expired');
+        if (control?.parentTrial && (control.parentTrial !== registry.underTest?.id ||
+            clock().getTime() >= Date.parse(registry.underTest.expiresAt))) throw new Error('Jessica cleaning authority expired');
+        if (control && snapshot.phase === 'prepared') checkControl(snapshot,'prepare');
+        checkStart(snapshot.requesterId, step.kind === 'command' && snapshot.phase === 'dispatching' ? snapshot : undefined);
       };
       const guard = { ...context.authority, signal: context.authority.signal, assertCurrent,
         assertMutationCurrent: async () => {
           context.authority.signal.throwIfAborted(); assertInvocationCurrent(context.authority);
-          if (!await state.mutationCurrent(snapshot)) throw new DomainError('RESOURCE_OWNER_STALE', 'dispatch', 'Jessica mutation authority is stale');
+          if (snapshot.plan.controlOf || snapshot.plan.profile || snapshot.plan.targetKind === 'home' || snapshot.plan.rooms.length > 1 && snapshot.plan.operation === 'clean') {
+            const fresh = await read(context.authority);
+            assertFreshMap(registry, fresh.map, clock());
+            if (snapshot.plan.targetKind === 'home') requireHomeBefore(snapshot.plan, fresh, clock(), registry);
+            if (snapshot.plan.controlOf) preconditions(snapshot.plan, fresh, clock(), registry);
+            if (!baselineMatches(snapshot, fresh)) throw new Error('Jessica setting or launch scope changed');
+          }
+          // Only the final transport fence may supplant normal completion. Until
+          // this CAS a rejected control leaves the original cleaning untouched.
+          if (control) {
+            if (snapshot.phase !== 'prepared') throw new Error('Repeated control dispatch');
+            const reserved = await state.reserve(control.intent, context.origin, { at: clock().toISOString(), assertCurrent });
+            if (reserved.kind !== 'reserved') throw new Error('Jessica control lost ownership');
+            active = snapshot = reserved.active; remember(active);
+            hooks.afterDispatchMarker?.(structuredClone(active));
+          } else if (!await state.mutationCurrent(snapshot)) throw new DomainError('RESOURCE_OWNER_STALE', 'dispatch', 'Jessica mutation authority is stale');
           assertCurrent();
         } };
       let accepted = false;
-      try { await guard.assertMutationCurrent(); accepted = (await driver.dispatch(step, guard)).accepted === true; }
-      catch { /* Once marked, transport failure or cancellation cannot prove no effect. */ }
+      try {
+        if (!control) await guard.assertMutationCurrent();
+        accepted = (await driver.dispatch(step, guard)).accepted === true;
+      } catch (error) {
+        if (control && snapshot.phase === 'prepared') throw error;
+        // After the durable dispatch marker an unknown effect retains custody.
+      }
+      if (control && snapshot.phase === 'prepared') throw new Error('Missing control dispatch marker');
       hooks.afterPost?.(structuredClone(active));
       const moved = await state.settleMutation(active, accepted);
       if (!moved.changed || !moved.active) return pending(state, active);
@@ -183,7 +230,8 @@ export function createJessicaExecutor({ registryConfig, policyConfig, store, dri
           before: { observedAt: verdict.observation.observedAt, sourceUpdatedAt: verdict.observation.sourceUpdatedAt,
             state: verdict.observation.state, activeSegments: verdict.observation.activeSegments, currentSegment: verdict.observation.currentSegment,
             taskId: evidence.taskId ?? null, taskScope: evidence.taskScope ?? null,
-            taskStatus: active.plan.roomTaskSignal ? evidence.taskStatus ?? null : null,
+            taskStatus: active.plan.roomTaskSignal ? verdict.taskStatus : null,
+            ...(active.plan.targetKind === 'home' ? { taskDevice: evidence.taskDevice ?? null, homeGeometry: evidence.homeGeometry ?? null } : {}),
             settings: verdict.settings, settingSources: verdict.settingSources ?? null }, appliedSettings: known.appliedSettings }));
         if (!updated.changed || !updated.active) return pending(state, known);
         active = updated.active; remember(active); continue;
@@ -194,7 +242,7 @@ export function createJessicaExecutor({ registryConfig, policyConfig, store, dri
         await state.transition(active, ['verifying'], value => ({ ...value, phase: 'uncertain', lastObservation: verdict.observation }));
         return pending(state, known, 'INTEGRITY_UNVERIFIED');
       }
-      return state.finish(active, result);
+      return await state.finish(active, result, active.plan.controlOf ? () => checkControl(active!, 'verified') : undefined);
     }
     throw new Error('Jessica execution plan has no command step');
   }
@@ -210,6 +258,10 @@ export function createJessicaExecutor({ registryConfig, policyConfig, store, dri
       observe: key => checked(() => store.observe(key)),
       lookup: key => checked(() => store.lookup(key)),
       compareAndSet: (key, observed, value) => checked(() => store.compareAndSet(key, observed, value)),
+      compareAndSetAuthorized: (key, observed, value, guard) => checked(() => {
+        if (!store.compareAndSetAuthorized) throw new Error('Jessica guarded write unavailable');
+        return store.compareAndSetAuthorized(key, observed, value, guard);
+      }),
       registerIfAbsent: (key, value) => checked(() => store.registerIfAbsent(key, value)),
     };
     return createOperationState(guarded);
@@ -242,23 +294,33 @@ export function createJessicaExecutor({ registryConfig, policyConfig, store, dri
           if (!updated.changed || !updated.active) return pending(state, last);
           return state.finish(updated.active, failure(op, 'PARTIAL_SETTING_APPLIED', 'verification', 'A setting changed; the cleaning command was not sent', clock(), { active: last, sideEffects: 'observed' }));
         }
+        if (active.plan.controlOf) checkControl(active,'verified');
         if (active.dispatch !== 'accepted') return pending(state, last, 'DISPATCH_UNCERTAIN');
         let result;
         try { result = success(active, verdict.outcome, verdict.observation, clock()); } catch { return pending(state, active, 'INTEGRITY_UNVERIFIED'); }
-        return state.finish(active, result);
+        return await state.finish(active, result, active.plan.controlOf ? () => checkControl(active!, 'verified') : undefined);
       }
       if (active?.requestKey === key && active.phase !== 'prepared') return pending(state, active);
       if (active && active.requestKey !== key) return await recover(state, key, hash, op) ?? failure(op, 'CONFLICT_UNRESOLVED', 'precondition', 'Another Jessica operation is unresolved', clock());
-      if (!active && (await state.resource()).owner) return await recover(state, key, hash, op) ?? failure(op, 'RESOURCE_BUSY', 'precondition', 'Jessica physical ownership has not been verifiably released; try later', clock());
-      const evidence = await read(context.authority), plan = core.prepareExecute(derived.request, context.identity, evidence, clock());
+      const control = !!derived.origin && op !== 'clean';
+      if (control && op === 'resume') return failure(op,'VERIFICATION_UNAVAILABLE','precondition','No conditional same-task resume',clock());
+      const owned = control ? await state.controlTarget() : undefined;
+      if (control && !owned) return failure(op,'NO_ACTIVE_TASK','precondition','No controllable cleaning',clock());
+      if (!active && !owned && (await state.resource()).owner) return await recover(state, key, hash, op) ?? failure(op, 'RESOURCE_BUSY', 'precondition', 'Jessica physical ownership has not been verifiably released; try later', clock());
+      const evidence = await read(context.authority), plan = core.prepareExecute(derived.request, context.identity, evidence, clock(), owned ?? undefined);
       const before = preconditions(plan, evidence, clock(), registry), planHash = digest(ordered(plan));
       if (active && active.planHash !== planHash) return failure(op, 'PRECONDITION_CHANGED', 'precondition', 'Prepared operation no longer matches current evidence', clock(), { active });
       if (!active) {
         checkStart(derived.requesterId);
-        const reservation = await state.reserve({ version: '1', requestKey: key, requestHash: hash, planHash,
+        const intent: Intent = { version: '1', requestKey: key, requestHash: hash, planHash,
           requesterId: derived.requesterId, requestEpoch: derived.requestEpoch, operationId: `j4-${digest([key, hash]).slice(0, 32)}`, plan,
           phase: 'prepared', stepIndex: 0, before, suctionAlreadySet: plan.settings?.suction !== undefined && before.settings.suction === plan.settings.suction,
-          appliedSettings: {}, lastObservation: null, createdAt: clock().toISOString() }, derived.origin);
+          appliedSettings: {}, lastObservation: null, createdAt: clock().toISOString() };
+        if (owned) {
+          const proposed = { ...intent, revision: 0, resourceGeneration: owned.binding.owner.generation };
+          return await advance(state, proposed, context, value => { last = value; }, { intent, parentTrial:owned.binding.plan.underTestId });
+        }
+        const reservation = await state.reserve(intent, derived.origin);
         switch (reservation.kind) {
           case 'completed': return reservation.completed.requestHash === hash ? reservation.completed.result :
             failure(op, 'EPOCH_CONFLICT', 'precondition', 'Request epoch belongs to a different operation', clock());

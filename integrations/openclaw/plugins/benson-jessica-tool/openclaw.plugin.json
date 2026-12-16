@@ -28,6 +28,18 @@
         "properties": {
           "sourceRef": { "$ref": "#/$defs/id" },
           "subject": { "$ref": "#/$defs/id" },
+          "family": {
+            "type": "array", "minItems": 1, "uniqueItems": true,
+            "items": {
+              "type": "object", "additionalProperties": false,
+              "required": ["subject", "notify", "reconcile"],
+              "properties": {
+                "subject": { "$ref": "#/$defs/id" },
+                "notify": { "$ref": "#/$defs/grant" },
+                "reconcile": { "$ref": "#/$defs/grant" }
+              }
+            }
+          },
           "notify": { "$ref": "#/$defs/grant" },
           "reconcile": { "$ref": "#/$defs/grant" }
         }
