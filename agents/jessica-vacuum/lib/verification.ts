@@ -72,7 +72,11 @@ export function preconditions(plan: ExecutePlan, evidence: DeviceSnapshot, now: 
       }
       for (const name of ['area', 'time'] as const) {
         const signal = name === 'area' ? evidence.currentArea : evidence.currentTime;
-        if (signal && task && freshSignal(signal, now) && signal.value > 0 && Date.parse(signal.sourceUpdatedAt) > Date.parse(task.sourceUpdatedAt)) {
+        // Dreame increments cleaning time in whole minutes. Allow one tick plus
+        // the usual 30 s only when the matching device task is itself fresh.
+        const maxAge = plan.operation === 'stop' && name === 'time' && freshRead(evidence.taskDevice?.sourceReadAt, now, 30_000)
+          ? 90_000 : 30_000;
+        if (signal && task && freshSignal(signal, now, maxAge) && signal.value > 0 && Date.parse(signal.sourceUpdatedAt) > Date.parse(task.sourceUpdatedAt)) {
           progress = { name, ...signal }; break;
         }
       }

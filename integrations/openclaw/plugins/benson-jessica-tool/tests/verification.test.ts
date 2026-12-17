@@ -38,6 +38,27 @@ test('owned command needs exact task codes and fresh device evidence across room
   }
 });
 
+test('owned stop between minute updates requires recent task evidence and bounded progress', () => {
+  // Generation 25 Recorder timestamps at the rejected stop.
+  const at = '2026-12-16T14:25:40.634Z', now = new Date(at);
+  const f = fixture('.', () => now), registry = loadRegistry(f.registry);
+  const rooms = [{slug:'living_room',segmentId:8},{slug:'hallway',segmentId:7}];
+  const plan = {...f.intent.plan, operation:'stop' as const, controlOf:'cleaning', targetKind:null, rooms, roomTaskSignal:true};
+  const snapshot = {...f.evidence,
+    status:{observedAt:at,sourceUpdatedAt:'2026-12-16T14:25:39.329Z',state:'cleaning',activeSegments:[8,7],currentSegment:8},
+    taskDevice:{value:3,sourceReadAt:'2026-12-16T14:25:39.209906Z'},
+    taskStatus:{state:'room_cleaning',sourceUpdatedAt:'2026-12-16T14:11:32.594Z',observedAt:at},
+    currentArea:{value:9,sourceUpdatedAt:'2026-12-16T14:19:53.710Z',observedAt:at},
+    currentTime:{value:13,sourceUpdatedAt:'2026-12-16T14:24:50.798Z',observedAt:at}};
+  assert.deepEqual(preconditions(plan, snapshot, now, registry).progress, {name:'time', ...snapshot.currentTime});
+  for (const change of [
+    {taskDevice:{value:3,sourceReadAt:'2026-12-16T14:25:10.633Z'}},
+    {currentTime:{...snapshot.currentTime,sourceUpdatedAt:'2026-12-16T14:24:10.633Z'}},
+    {taskStatus:{...snapshot.taskStatus,sourceUpdatedAt:snapshot.currentTime.sourceUpdatedAt}},
+    {status:{...snapshot.status,activeSegments:[7]}},
+  ]) assert.throws(() => preconditions(plan, {...snapshot,...change}, now, registry), {code:'STATE_UNVERIFIED'});
+});
+
 test('pause/dock require positive fresh progress, exact segments and a new physical task/charging transition', async () => {
   for (const operation of ['pause', 'dock'] as const) {
     const f = fixture(), registry = loadRegistry(f.registry), room = registry.rooms.find(item => item.slug === 'guest_bathroom'); assert.ok(room);

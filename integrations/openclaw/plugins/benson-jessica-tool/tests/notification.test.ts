@@ -58,7 +58,7 @@ type Grant = { authorityRef: string; authorityRevision: string; expiresAt: numbe
 type Config = { completionAuthority?: { subject: string; sourceRef: string; notify: Grant; reconcile?: Grant; family?: { subject: string; notify: Grant; reconcile: Grant }[] } };
 type Session = { correlation: Extract<OperationCorrelation,{version:'2'}>; segment: number; dispatchedAt: string; published?: boolean; startAt?: string };
 type Fields = Record<string, unknown>;
-type Controls = { controlFault?: 'missing' | 'replacement' | 'expire'; lockedRoute?: boolean; resetRoute?: boolean; editBetweenWrites?: boolean; loseRestoreAck?: boolean; editDuringRestore?: boolean; ready: boolean | 'stale' | 'revoke-during-read'; proof: boolean; duringRead?: () => void; duringDock?: () => void; historyOffset?: number } &
+type Controls = { controlFault?: 'missing' | 'replacement' | 'expire'; lockedRoute?: boolean; resetRoute?: boolean; editBetweenWrites?: boolean; loseRestoreAck?: boolean; editDuringRestore?: boolean; ready: boolean | 'stale' | 'revoke-during-read'; proof: boolean; duringRead?: () => void; duringDock?: () => void; duringStop?: () => void; historyOffset?: number } &
   Partial<Record<'omitTaskEvents' | 'resetProgress' | 'remapRoom' | 'extraRow' | 'rewriteRow' | 'republish' | 'omitDock' | 'dockFirst', boolean>> &
   Partial<Record<'progressFields' | 'returningFields' | 'dockFields' | 'terminalFields' | 'rowFields',Fields>>;
 
@@ -296,6 +296,7 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
         t.mock.timers.tick(10);
         if (controls.controlFault === 'replacement') serviceFrame('start', { entity_id:entity });
         if (scope.control === 'dock') controls.duringDock?.();
+        if (scope.control === 'stop') controls.duringStop?.();
         const paused = scope.control === 'pause', stopped = scope.control === 'stop';
         device.status = { observedAt:iso(),sourceUpdatedAt:iso(),state:paused ? 'paused' : stopped ? 'idle' : 'docked',activeSegments:paused ? segments : [],currentSegment:null };
         device.taskDevice = {value:paused ? 8 : 0,sourceReadAt:iso()};
@@ -415,6 +416,11 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
     stateFrame({ ...dock, last_updated: iso() });
   }
   return { start, progressMinute, terminal, event, stateFrame, repeatDock, get restores() { return restores; }, retouch() { wetAt = iso(); }, sessions, taskFrame, serviceFrame, get messages() { return messages(); }, lookup, controls, publish, calls, serviceFailures,
+    historyAvailability(available: boolean, at = iso()) {
+      if (available) { published = iso(); stateFrame(historyState()); }
+      else frame(1, 'state_changed', { entity_id:historyEntity,
+        new_state:{ entity_id:historyEntity, state:'unavailable', attributes:{}, last_updated:at } }, at);
+    },
     withdrawInPlace() { delete pluginConfig.completionAuthority!.reconcile; },
     faultEvent(active:boolean,repeated=false) {
       noticeAt = iso();
@@ -477,6 +483,49 @@ test('a read grant cannot send a fault or turn a paused cycle into a successful 
   assert.equal(f.messages.length,2);
   assert.match(f.messages[1].text,/לא ניתן לאמת/);
   assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,launch.correlation.owner);
+});
+
+test('history availability gap blocks starts until a newer baseline and preserves the subscription', async t => {
+  const f = await setup(t, { warnings:'notify' });
+  t.mock.timers.tick(1000);
+  f.historyAvailability(false);
+  f.historyAvailability(true); // same timestamp cannot restore authority
+  await assert.rejects(f.start('during-gap'), /unverified start: EXECUTION_UNAVAILABLE/);
+  assert.equal(f.sessions.length, 0);
+  t.mock.timers.tick(56409);
+  f.historyAvailability(true);
+  await f.start('after-gap');
+  f.terminal();
+  assert.equal(factData(await f.event()).release, 'released');
+  assert.equal(f.messages.length, 2);
+  assert.deepEqual(f.calls, { sockets:1, credentials:1 });
+  assert.deepEqual(f.serviceFailures, []);
+});
+
+test('external Brush after unavailable with G5 enabled reaches only the device recipient',async t=>{
+  const f = await setup(t,{warnings:'notify'});
+  const unavailable = () => f.stateFrame({entity_id:entity,state:'unavailable',last_updated:iso(),attributes:{}});
+  unavailable();
+  assert.deepEqual(f.serviceFailures,[]);
+  t.mock.timers.tick(1000);
+  const alert = await f.faultEvent(true,true);
+  const episode = await f.lookup('fault:jessica-vacuum');
+  assert.equal(alert.executionMode,'deterministic');
+  assert.equal(factData(alert).taskCorrelation,'unknown');
+  assert.match(alert.evidence.observations[0]!.ref ?? '',/^ha-[a-f0-9]{64}$/);
+  assert.deepEqual([...alert.effects.refs],[episode.identity]);
+  assert.equal(episode.receipt?.messageId,f.messages[0].messageId);
+  assert.equal(f.messages[0].to,target);
+  assert.equal(f.messages[0].text,'ג׳סיקה מדווחת על תקלה במברשת. יש לבדוק את המברשת.');
+  unavailable();
+  t.mock.timers.tick(1000);
+  await f.faultEvent(false);
+  t.mock.timers.tick(1000);
+  await f.faultEvent(true,true);
+  assert.equal(f.messages.length,2);
+  assert.notEqual((await f.lookup('fault:jessica-vacuum')).identity,episode.identity);
+  assert.equal(f.sessions.length,0);
+  assert.deepEqual(f.serviceFailures,[]);
 });
 
 test('external fault uses its own grant and survives a restart without replay',async t=>{
@@ -602,6 +651,18 @@ for (const edited of ['none','during','between']) test('Dreame unlocks the same 
 for (const home of [false,true]) test('owned interruption verified stop retains custody away from dock, home ' + home, async t => {
   const f = await setup(t, {pair:!home,home,stopTrial:true});
   const clean = await f.start('original');
+  if (!home) f.controls.duringStop = () => {
+    // Recorder order: scope clears while task 3 is still sampled, then task 0 and STANDBY.
+    const sample = (value:number) => f.stateFrame({entity_id:entity,state:'cleaning',last_updated:iso(),
+      attributes:{active_segments:value ? [] : null,task_status_device_observation:{value,source_read_at:iso()}}});
+    const cleared = {active_segments:undefined,active_cruise_points:{}};
+    sample(3);
+    t.mock.timers.tick(1);
+    f.taskFrame('SEGMENT_CLEANING',false,0,cleared);
+    sample(0);
+    f.taskFrame('STANDBY',true,0,cleared);
+    f.taskFrame('STANDBY',true,0,cleared);
+  };
   await f.start('stop',target,'stop');
   const held = await f.lookup('device:jessica-vacuum');
   assert.equal(held.version,'9');
@@ -620,6 +681,25 @@ for (const home of [false,true]) test('owned interruption verified stop retains 
   }
   assert.equal(f.messages.length,3);
   assert.equal(f.messages[2].text, 'הניקוי הופסק לבקשתך.');
+});
+
+for (const replacement of ['scoped start','activity after STANDBY'])
+test('stop loses its witness on ' + replacement,async t=>{
+  const f = await setup(t,{pair:true,stopTrial:true});
+  const clean = await f.start('original');
+  f.controls.duringStop = () => {
+    if (replacement === 'scoped start') return f.taskFrame('SEGMENT_CLEANING',false,0);
+    const cleared = {active_segments:undefined,active_cruise_points:{}};
+    f.taskFrame('STANDBY',true,0,cleared);
+    t.mock.timers.tick(1);
+    f.stateFrame({entity_id:entity,state:'cleaning',last_updated:iso(),
+      attributes:{active_segments:[],task_status_device_observation:{value:3,source_read_at:iso()}}});
+    f.taskFrame('SEGMENT_CLEANING',false,0,cleared);
+  };
+  await assert.rejects(f.start('stop',target,'stop'),/unverified start/);
+  const held = await f.lookup('device:jessica-vacuum');
+  assert.equal(held.resource.uncertain,true);
+  assert.deepEqual(held.resource.owner,clean.correlation.owner);
 });
 
 for (const fault of ['restart','expire','missing','replacement'] as const)
@@ -1144,7 +1224,7 @@ test('a subscription gap permanently retires the original completion source', as
 });
 
 for (const fault of ['two-new-rows', 'changed-room', 'running-other-room-without-task-sample', 'history-room', 'foreign blocked room', 'current-room-pause', 'foreign-return', 'occupied cruise points',
-  'rewritten-history', 'duration-exceeds-window', 'late-history-start', 'republished-impossible-duration', 'room-map-change',
+  'rewritten-history', 'history-gap', 'late-history-gap', 'duration-exceeds-window', 'late-history-start', 'republished-impossible-duration', 'room-map-change',
   'malformed-reported-duration', 'same-room-replacement', 'replacement-after-terminal', 'restart-before-terminal']) {
   test('composite retains custody on ' + fault, { timeout: 20_000 }, async t => {
     const f = await setup(t), run = await f.start('contradiction');
@@ -1160,6 +1240,13 @@ for (const fault of ['two-new-rows', 'changed-room', 'running-other-room-without
     if (fault === 'same-room-replacement') f.serviceFrame('vacuum_clean_segment', { entity_id: entity, segments: run.segment });
     if (fault === 'restart-before-terminal') await f.restart();
     if (fault === 'rewritten-history') f.controls.rewriteRow = true;
+    if (fault === 'history-gap' || fault === 'late-history-gap') {
+      const lostAt = iso();
+      if (fault === 'history-gap') f.historyAvailability(false, lostAt);
+      t.mock.timers.tick(56409);
+      f.historyAvailability(true);
+      if (fault === 'late-history-gap') f.historyAvailability(false, lostAt);
+    }
     if (fault === 'current-room-pause') f.controls.progressFields = { paused: true, cleaning_paused: 0 };
     if (fault === 'room-map-change') f.controls.remapRoom = true;
     if (fault === 'republished-impossible-duration') {
