@@ -415,6 +415,7 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
   readEntity: (id: string, authority: ReadAuthority) => Promise<unknown>) {
   const subjects = new Set(typeof subject === 'string' ? [subject] : subject);
   let history: CleaningHistory | undefined, authority: ReadAuthority | undefined, run: ObservedCleaning | undefined;
+  let historyUnavailableAt = 0;
   let idle: Static<typeof CompletionEventSchema> | undefined, readinessRevision = 0;
   let readyAttributes: Record<string, unknown> | undefined;
   const device = registry.mapBinding.deviceEntity;
@@ -425,6 +426,7 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
   }
   function updateHistory(raw: unknown, observedAt: string) {
     const next = projectCompletionHistory(raw, now());
+    if (next.updatedAt <= historyUnavailableAt) return;
     if (history && (next.updatedAt < history.updatedAt || (next.updatedAt === history.updatedAt && !isDeepStrictEqual(next.rows, history.rows)))) {
       if (run) run.invalid = true;
       return;
@@ -563,7 +565,7 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
       const baseline = projectCompletionHistory(await readEntity(COMPLETION_HISTORY_ENTITY, bound), now());
       signal.throwIfAborted(); assertCurrent();
       if (authority) fail('jessica_completion_source_already_bound');
-      if (!history || history.updatedAt < baseline.updatedAt) history = baseline;
+      if (baseline.updatedAt > historyUnavailableAt && (!history || history.updatedAt < baseline.updatedAt)) history = baseline;
       authority = bound; activityBarrier(now());
     },
     dispatch(active: Dispatch) {
@@ -710,6 +712,22 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
         } else run.unlocks.set(id, null);
         return null;
       } else if (event.event_type === 'state_changed' && d.entity_id === COMPLETION_HISTORY_ENTITY) {
+        // HA can republish the same history after an availability gap. Only
+        // a newer valid baseline can admit a new start. Never bridge a run.
+        const state = d.new_state;
+        if (plain(state) && state.entity_id === COMPLETION_HISTORY_ENTITY &&
+            (state.state === 'unavailable' || state.state === 'unknown') && plain(state.attributes) &&
+            timestamp(state.last_updated) && Date.parse(state.last_updated) <= fired) {
+          const at = Date.parse(state.last_updated);
+          // A delayed gap can intersect this run even after a newer baseline arrived.
+          if (run && at >= run.baseline.updatedAt) run.invalid = true;
+          if (at <= historyUnavailableAt || history && at < history.updatedAt) return null;
+          historyUnavailableAt = at;
+          history = undefined;
+          idle = undefined;
+          activityBarrier(fired);
+          return null;
+        }
         updateHistory(d.new_state, at);
         if (run?.candidate && history && now() - history.updatedAt <= WARNING_EVENT_MAX_AGE_MS) {
           return JSON.stringify({ schemaVersion: 1, kind: 'jessica.history-event', entity: COMPLETION_HISTORY_ENTITY,

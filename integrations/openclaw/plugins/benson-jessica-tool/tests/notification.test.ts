@@ -416,6 +416,11 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
     stateFrame({ ...dock, last_updated: iso() });
   }
   return { start, progressMinute, terminal, event, stateFrame, repeatDock, get restores() { return restores; }, retouch() { wetAt = iso(); }, sessions, taskFrame, serviceFrame, get messages() { return messages(); }, lookup, controls, publish, calls, serviceFailures,
+    historyAvailability(available: boolean, at = iso()) {
+      if (available) { published = iso(); stateFrame(historyState()); }
+      else frame(1, 'state_changed', { entity_id:historyEntity,
+        new_state:{ entity_id:historyEntity, state:'unavailable', attributes:{}, last_updated:at } }, at);
+    },
     withdrawInPlace() { delete pluginConfig.completionAuthority!.reconcile; },
     faultEvent(active:boolean,repeated=false) {
       noticeAt = iso();
@@ -478,6 +483,23 @@ test('a read grant cannot send a fault or turn a paused cycle into a successful 
   assert.equal(f.messages.length,2);
   assert.match(f.messages[1].text,/לא ניתן לאמת/);
   assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,launch.correlation.owner);
+});
+
+test('history availability gap blocks starts until a newer baseline and preserves the subscription', async t => {
+  const f = await setup(t, { warnings:'notify' });
+  t.mock.timers.tick(1000);
+  f.historyAvailability(false);
+  f.historyAvailability(true); // same timestamp cannot restore authority
+  await assert.rejects(f.start('during-gap'), /unverified start: EXECUTION_UNAVAILABLE/);
+  assert.equal(f.sessions.length, 0);
+  t.mock.timers.tick(56409);
+  f.historyAvailability(true);
+  await f.start('after-gap');
+  f.terminal();
+  assert.equal(factData(await f.event()).release, 'released');
+  assert.equal(f.messages.length, 2);
+  assert.deepEqual(f.calls, { sockets:1, credentials:1 });
+  assert.deepEqual(f.serviceFailures, []);
 });
 
 test('external Brush after unavailable with G5 enabled reaches only the device recipient',async t=>{
@@ -1202,7 +1224,7 @@ test('a subscription gap permanently retires the original completion source', as
 });
 
 for (const fault of ['two-new-rows', 'changed-room', 'running-other-room-without-task-sample', 'history-room', 'foreign blocked room', 'current-room-pause', 'foreign-return', 'occupied cruise points',
-  'rewritten-history', 'duration-exceeds-window', 'late-history-start', 'republished-impossible-duration', 'room-map-change',
+  'rewritten-history', 'history-gap', 'late-history-gap', 'duration-exceeds-window', 'late-history-start', 'republished-impossible-duration', 'room-map-change',
   'malformed-reported-duration', 'same-room-replacement', 'replacement-after-terminal', 'restart-before-terminal']) {
   test('composite retains custody on ' + fault, { timeout: 20_000 }, async t => {
     const f = await setup(t), run = await f.start('contradiction');
@@ -1218,6 +1240,13 @@ for (const fault of ['two-new-rows', 'changed-room', 'running-other-room-without
     if (fault === 'same-room-replacement') f.serviceFrame('vacuum_clean_segment', { entity_id: entity, segments: run.segment });
     if (fault === 'restart-before-terminal') await f.restart();
     if (fault === 'rewritten-history') f.controls.rewriteRow = true;
+    if (fault === 'history-gap' || fault === 'late-history-gap') {
+      const lostAt = iso();
+      if (fault === 'history-gap') f.historyAvailability(false, lostAt);
+      t.mock.timers.tick(56409);
+      f.historyAvailability(true);
+      if (fault === 'late-history-gap') f.historyAvailability(false, lostAt);
+    }
     if (fault === 'current-room-pause') f.controls.progressFields = { paused: true, cleaning_paused: 0 };
     if (fault === 'room-map-change') f.controls.remapRoom = true;
     if (fault === 'republished-impossible-duration') {
