@@ -244,6 +244,14 @@ export async function executeJessicaRoomTask(raw: unknown, deps: {
   return result;
 }
 
+// HA publishes availability transitions on the same entity. They establish
+// neither a fault nor a clear and must not retire the two event definitions.
+function selectWarning(frame: unknown) {
+  const request = prepareJessicaWarningEvent(frame);
+  const {state} = JSON.parse(request);
+  return state === 'unavailable' || state === 'unknown' ? null : request;
+}
+
 /** The event branch of the existing domain entry. No identity is synthesized
  * for a person, task or Run, and no operation-state/effect port is available. */
 export function createJessicaWarningEventEntry(deps: {
@@ -251,7 +259,7 @@ export function createJessicaWarningEventEntry(deps: {
 }) {
   return Object.freeze({ id:'jessica.device-warning', description:'Observe a device error or verified clear',
     eventTypes:['state_changed'], scope:'read' as const, entityIds: Object.freeze([deps.registry.mapBinding.deviceEntity]),
-    prepareRequest: prepareJessicaWarningEvent,
+    prepareRequest: selectWarning,
     execute(input: SourceInput, assertCurrent: () => void) {
       let expected: NoRunOutcome | undefined;
       const project = () => projectJessicaWarningEvent(JSON.parse(input.request), deps.registry, deps.now());
@@ -289,7 +297,8 @@ export function createJessicaFaultEventEntry(deps: {
   return Object.freeze({ id:'jessica.device-fault', description:'Notify once per active fault until a verified clear',
     eventTypes:['state_changed'], entityIds:[deps.registry.mapBinding.deviceEntity], scope:'notify' as const,
     prepareRequest(frame:unknown) {
-      const request = prepareJessicaWarningEvent(frame);
+      const request = selectWarning(frame);
+      if (request === null) return null;
       const facts = projectJessicaWarningEvent(JSON.parse(request),deps.registry,deps.now());
       const observed = Date.parse(facts.observedAt);
       if (observed <= last || !facts.active && facts.fault !== 'clear') return null;

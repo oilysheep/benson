@@ -338,7 +338,7 @@ interface ObservedCleaning {
   dispatch: Dispatch; dispatchedAt: string; segments: number[]; baseline: CleaningHistory;
   unlocks: Map<string, { locked: string; restored: string } | null>;
   candidate?: { key: number; row: Readonly<Record<string, unknown>>; publishedAt: number; observedAt: string };
-  control?: Dispatch; controlSeen?: boolean;
+  control?: Dispatch; controlSeen?: string; stopClearedAt?: number;
   ended?: boolean;
   faultPause?: { at: string; area: number; resumed: boolean; nativeResume: boolean };
   maintenanceAt?: string; settledAt?: string; faultAt?: string; interruption?: boolean; blocked?: boolean;
@@ -470,6 +470,16 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
           (a.selected_map != null && a.selected_map !== registry.mapBinding.mapName)) run.invalid = true;
       const currentSample = fresh && Date.parse(sourceAt) >= Date.parse(run.dispatchedAt);
       const currentTask = currentSample && task.value !== 0;
+      // Dreame clears segment targets before STOP reaches the device. Bind
+      // that transition to a new sample following the witnessed service call.
+      if (run.controlSeen && run.control?.plan.operation === 'stop' && run.segments.length &&
+          currentSample && Date.parse(sourceAt) > Date.parse(run.controlSeen)) {
+        if (task.value === 0) run.ended = true;
+        else if (task.value === 3 && state.state === 'cleaning' && Array.isArray(a.active_segments) && !a.active_segments.length) {
+          if (run.ended) run.invalid = true;
+          run.stopClearedAt = Date.parse(sourceAt);
+        } else if (run.stopClearedAt || run.ended) run.invalid = true;
+      }
       const running = state.state === 'cleaning' && a.running === true && timestamp(state.last_updated) &&
         Date.parse(run.dispatchedAt) <= Date.parse(state.last_updated) && Date.parse(state.last_updated) <= Date.parse(at);
       if (run.faultPause && run.ended && (currentTask || running)) run.invalid = true;
@@ -561,7 +571,7 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
       if (active.plan.controlOf) {
         assertControlCurrent(active,'prepare');
         if (!run || !timestamp(active.dispatchStartedAt)) fail('jessica_control_marker_missing');
-        run.control = active; run.controlSeen = false;
+        run.control = active; delete run.controlSeen;
         return;
       }
       if (run?.dispatch.operationId === active.operationId) { run.invalid = true; return; }
@@ -619,7 +629,7 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
           plain(raw.context) && typeof raw.context.user_id === 'string' && raw.context.user_id && raw.context.parent_id === null &&
           d.domain === 'vacuum' && d.service === (run.control.plan.operation === 'dock' ? 'return_to_base' : run.control.plan.operation) &&
           plain(body) && body.entity_id === device && Object.keys(body).length === 1) {
-        run.controlSeen = true; activeSeen = true; return;
+        run.controlSeen = raw.time_fired; activeSeen = true; return;
       }
       const repeats = run.dispatch.plan.profile?.repeats;
       const expectedRepeats = repeats?.length === 1 ? repeats[0] : repeats;
@@ -660,7 +670,7 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
           activityPending = false; activeSeen = false;
         } else if (d.completed !== true) { activityPending = true; activeSeen = false; }
         if (run && fired >= Date.parse(run.dispatchedAt)) {
-          if (returned) run.ended = true;
+          if (returned || run.controlSeen && run.control?.plan.operation === 'stop' && d.completed === true) run.ended = true;
           if (run.faultPause && run.ended && d.completed === false) run.invalid = true;
           const faultPaused = !run.ended && run.faultPause && !run.faultPause.resumed && !run.candidate &&
             fired >= Date.parse(run.faultPause.at);
@@ -671,8 +681,14 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
             if (run.faultPause?.resumed) delete run.faultPause;
           }
           if (d.completed === false && d.status === (run.segments.length ? 'SEGMENT_CLEANING' : 'CLEANING')) {
-            if (run.control) run.invalid = true;
-            else if (run.nativeStartAt && run.nativeStartAt !== at) {
+            if (run.control) {
+              // A scope-free echo during the observed clear is not a new
+              // launch. It cannot itself prove stop, readiness or release.
+              const clearing = run.stopClearedAt && run.nativeStartAt && !run.ended && !run.candidate &&
+                fired >= run.stopClearedAt && fired - run.stopClearedAt <= WARNING_EVENT_MAX_AGE_MS &&
+                emptyScope(d.active_segments) && plain(d.active_cruise_points) && !Object.keys(d.active_cruise_points).length;
+              if (!clearing) run.invalid = true;
+            } else if (run.nativeStartAt && run.nativeStartAt !== at) {
               if (run.faultPause && faultPaused && !run.faultPause.nativeResume) run.faultPause.nativeResume = true;
               else run.invalid = true;
             } else run.nativeStartAt = at;
