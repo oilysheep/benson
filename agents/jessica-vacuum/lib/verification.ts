@@ -131,10 +131,26 @@ export function stepsFor(active: Active): DeviceStep[] {
     ...(plan.profile?.repeats ? { repeats: plan.profile.repeats } : {}) });
   return steps;
 }
+// Sequence shares the vacuum clock. At launch only an observed Dreame lock
+// can replace a selector revision without a setting write.
+function profileRevisionsMatch(active: Active, evidence: DeviceSnapshot, step?: DeviceStep) {
+  return !active.plan.profile || active.plan.profile.fields.every((field, index) => {
+    if (field.key === 'sequence' || step?.kind === 'setting' && step.name === 'profile' &&
+        step.value.key === field.key && step.value.segment === field.segment) return true;
+    const revision = active.stepIndex ? active.before.profileUpdatedAt?.[index] : field.updatedAt;
+    const live = evidence.profile?.fields[index]?.updatedAt;
+    if (!time(revision) || !time(live)) return false;
+    if (step?.kind === 'command' && (field.key === 'route' || field.key === 'frequency') &&
+        evidence.lockedProfileSelectors?.includes(field.key))
+      return evidence.status.state === 'cleaning' && time(active.dispatchStartedAt) && Date.parse(live) >= Date.parse(active.dispatchStartedAt);
+    return live === revision;
+  });
+}
 export function baselineMatches(active: Active, evidence: DeviceSnapshot): boolean {
   const before = active.before, status = evidence.status;
   const progress = before.progress?.name === 'area' ? evidence.currentArea : evidence.currentTime;
-  return profileMatches(active.plan.profile, evidence.profile, active.stepIndex) && status.state === before.state && status.sourceUpdatedAt === before.sourceUpdatedAt && !evidence.error &&
+  return profileMatches(active.plan.profile, evidence.profile, active.stepIndex) && profileRevisionsMatch(active, evidence) &&
+    status.state === before.state && status.sourceUpdatedAt === before.sourceUpdatedAt && !evidence.error &&
     (evidence.taskId ?? null) === before.taskId && JSON.stringify(status.activeSegments) === JSON.stringify(before.activeSegments) && status.currentSegment === before.currentSegment &&
     (['suction', 'mode', 'wetness'] as const).every(name => active.plan.settings?.[name] === undefined ||
       evidence.settings?.[name] === before.settings[name] && evidence.settingSources?.[name]?.sourceUpdatedAt === before.settingSources?.[name]?.sourceUpdatedAt) &&
@@ -142,7 +158,8 @@ export function baselineMatches(active: Active, evidence: DeviceSnapshot): boole
     (active.plan.fromPause || !['pause', 'dock','stop'].includes(active.plan.operation) || progress?.value === before.progress?.value && progress?.sourceUpdatedAt === before.progress?.sourceUpdatedAt) &&
     (active.plan.operation !== 'dock' || evidence.chargingStatus?.value === before.chargingStatus?.value && evidence.chargingStatus?.sourceUpdatedAt === before.chargingStatus?.sourceUpdatedAt);
 }
-export function verifyStep(active: Active, step: DeviceStep, evidence: DeviceSnapshot, now: Date, registry: Registry): Verdict {
+export function verifyStep(active: Active, step: DeviceStep, evidence: DeviceSnapshot, now: Date, registry: Registry,
+  purpose: 'live' | 'restored-cycle' = 'live'): Verdict {
   let after: FreshObservation;
   try { after = observation(evidence, now); } catch (error) { if (error instanceof DomainError) return { kind: 'pending' }; throw error; }
   const pending: Verdict = { kind: 'pending', observation: after };
@@ -155,7 +172,12 @@ export function verifyStep(active: Active, step: DeviceStep, evidence: DeviceSna
   }
   if (active.plan.profile) {
     if (evidence.error || !evidence.profile || !profileMatches(active.plan.profile, evidence.profile, active.stepIndex + (step.kind === 'setting' ? 1 : 0))) return pending;
-    after.profileUpdatedAt = evidence.profile.fields.map(field => field.updatedAt);
+    // Only live verification can establish ownership for subsequent writes.
+    // A stopped cycle independently proves restoration and keeps its original failure.
+    if (purpose === 'live') {
+      if (!profileRevisionsMatch(active, evidence, step)) return { kind: 'mismatch', observation: after };
+      after.profileUpdatedAt = evidence.profile.fields.map(field => field.updatedAt);
+    }
   }
   if (step.kind === 'setting') {
     if (step.name === 'profile') {

@@ -293,7 +293,7 @@ export function planStoppedJessicaRelease(rows: ReadonlyArray<{key: string; valu
         !isDeepStrictEqual(data.profileChanges, changes.map(({key,segment,value}) => ({key,segment,value,status:'verified'}))))
       throw new Error('Jessica timeout archive mismatch');
     const launch = decode(DeviceSnapshotSchema, start.snapshot, 'jessica_start_invalid');
-    const verdict = verifyStep(active, stepsFor(active)[active.stepIndex]!, launch, new Date(start.observedAt), registry);
+    const verdict = verifyStep(active, stepsFor(active)[active.stepIndex]!, launch, new Date(start.observedAt), registry, 'restored-cycle');
     const end = stoppedRoomEnd(recovery.history, recovery.priorHead, active.dispatchStartedAt, registry.mapBinding.mapId,
       plan.rooms.map(room => room.segmentId), now);
     const current = decode(DeviceSnapshotSchema, recovery.restored, 'jessica_restored_snapshot_invalid');

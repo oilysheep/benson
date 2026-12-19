@@ -1,15 +1,18 @@
 import { renderJessicaStartText } from '../../../../../agents/jessica-vacuum/lib/presentation.js';
 import { createDomainCore } from '../../../../../agents/jessica-vacuum/lib/domain-core.js';
+import { createJessicaReader } from '../../../../../agents/jessica-vacuum/lib/read-service.js';
 import { loadRegistry } from '../../../../../agents/jessica-vacuum/lib/registry.js';
 import { resolveJessicaRoomAction } from '../../../../../agents/jessica-vacuum/lib/task.js';
 import { createJessicaExecutor } from '../../../../../agents/jessica-vacuum/lib/executor.js';
+import { createOperationState } from '../../../../../agents/jessica-vacuum/lib/operation-state.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHaTransport, readHaCredential } from '../../../../../agents/jessica-vacuum/lib/adapters/ha-transport.js';
 import { createHaDevice, restoreProfile } from '../../../../../agents/jessica-vacuum/lib/adapters/ha-device.js';
-import { projectMap, projectSensorCollection, projectStatus, selectSensors } from '../../../../../agents/jessica-vacuum/lib/ha-read.js';
+import { HaEntitySchema, projectMap, projectSensorCollection, projectStatus, selectSensors } from '../../../../../agents/jessica-vacuum/lib/ha-read.js';
+import { decode } from '../../../benson-routing/core/value.js';
 import type { MutationGuard } from '../../../../../agents/jessica-vacuum/lib/ports.js';
-import { fixture } from './fixtures/domain-state.js';
+import { fixture, profileFixture } from './fixtures/domain-state.js';
 test('shared credential acquisition carries cancellation without reading a real secret', async () => {
   const aborted = AbortSignal.abort();
   assert.throws(() => readHaCredential(aborted), { name: 'AbortError' });
@@ -184,7 +187,7 @@ test('ordinary cleaning admission requires the promoted subset and all room bind
   const prepare = (slugs:string[]) => createDomainCore(registry,f.policy).prepareExecute(request(slugs),f.identity,f.evidence,f.clock());
   assert.throws(()=>prepare(approved.map(r=>r.slug)),{code:'CAPABILITY_UNSUPPORTED'});
   Object.assign(registry.capabilities.find(c=>c.name==='clean_reviewed_rooms')!,{support:'verified',observedAt:f.clock().toISOString()});
-  for (const count of [3,approved.length]) {
+  for (const count of [2,3,approved.length]) {
     const rooms = approved.slice(0,count);
     assert.deepEqual(prepare(rooms.map(r=>r.slug)).rooms.map(r=>r.segmentId),rooms.map(r=>r.segmentId));
   }
@@ -192,21 +195,22 @@ test('ordinary cleaning admission requires the promoted subset and all room bind
     assert.throws(()=>prepare(['kitchen',room.slug]),{code:'ROOM_DISABLED'});
 });
 
-test('cleaning profile reports a verified partial change when the next baseline conflicts', async () => {
+for (const edit of ['different value', 'same value with new revision'])
+test('cleaning profile reports a verified partial change before another write: ' + edit, async () => {
   const f = fixture();
   Object.assign(f.registry.capabilities.find(c=>c.name==='clean_profiles')!,{support:'verified',observedAt:f.clock().toISOString()});
   const preferences = {lifetime:'temporary' as const,route:'quick' as const,wetness:20};
   const at = f.clock().toISOString();
-  let writes = 0, readsSinceWrite = 0;
+  let writes = 0, readsSinceWrite = 0, appliedAt = '';
   const executor = createJessicaExecutor({registryConfig:f.registry,policyConfig:f.policy,store:f.store,clock:f.clock,driver:{
     async read() {
-      if (writes) readsSinceWrite++;
+      if (writes && ++readsSinceWrite === 2 && edit === 'same value with new revision') f.tick();
       return {...f.evidence,profile:{version:'1',preferences,fields:[
         {key:'route',segment:null,value:'quick',previous:writes ? 'quick':'standard',updatedAt:f.clock().toISOString()},
-        {key:'wetness',segment:null,value:20,previous:readsSinceWrite > 1 ? 12 : 14,updatedAt:at}]}};
+        {key:'wetness',segment:null,value:20,previous:readsSinceWrite > 1 && edit === 'different value' ? 12 : 14,updatedAt:at}]}};
     },
     async dispatch(step,guard) {
-      await guard.assertMutationCurrent(); writes++; f.tick(); return {accepted:true};
+      await guard.assertMutationCurrent(); writes++; f.tick(); appliedAt = f.clock().toISOString(); return {accepted:true};
     }
   }});
   const result = await executor.execute({...f.request,preferences},{identity:f.identity,authority:f.authority,requestEpoch:'partial'});
@@ -216,60 +220,112 @@ test('cleaning profile reports a verified partial change when the next baseline 
   assert(result.data && 'profileChanges' in result.data);
   assert.deepEqual(result.data.profileChanges,[{key:'route',segment:null,value:'quick',status:'verified'}]);
   assert.match(renderJessicaStartText(result), /מסלול \(שינוי אומת\)/u);
+  const restarted = createOperationState(f.store), stored = await restarted.operation(result.data.operationId);
+  assert.equal((await restarted.resource()).owner?.operationId, result.data.operationId);
+  assert(stored?.kind === 'terminal' && stored.value.data && 'observation' in stored.value.data);
+  assert.deepEqual(stored.value.data.observation?.profileUpdatedAt, [appliedAt, at]);
+  const later = await executor.execute(f.request,{identity:f.identity,authority:f.authority,requestEpoch:'later'});
+  assert.equal(later.error?.code,'RESOURCE_BUSY');
+  assert.equal(writes,1);
+});
+
+for (const selector of ['number.jesica_wetness_level','select.jesica_cleaning_route'])
+test('a same-value edit at launch cannot become a restoration revision: ' + selector, async () => {
+  const { f, registry, transport, starts, effects, timestamps } = profileFixture();
+  const { request } = resolveJessicaRoomAction(registry, 'Clean kitchen with quick route, wetness 15');
+  const preferences = request.preferences!;
+  f.registry.underTest = { id:'profile-test', subject:'oren', capability:'clean_profiles', rooms:['kitchen'],
+    preferences, maxDispatches:5, expiresAt:new Date(f.clock().getTime()+60_000).toISOString() };
+  const open = () => createJessicaExecutor({ registryConfig:f.registry, policyConfig:f.policy, store:f.store, clock:f.clock,
+    driver:createHaDevice(transport, {segments:[12],slugs:['kitchen'],preferences}, f.clock),
+    hooks:{ afterPost() { if (starts.length) timestamps.set(selector, f.clock().toISOString()); } },
+    wait:async () => {}, pollCounts:{setting:1,clean:1} });
+  const context = {identity:f.identity, authority:f.authority, requestEpoch:'launch'};
+  const initial = await open().execute(request,context);
+  assert.equal(initial.error?.code,'TARGET_MISMATCH');
+  const restarted = open();
+  assert.equal((await restarted.reconcile(request,context)).error?.code,'TARGET_MISMATCH');
+  const active = await restarted.state.active();
+  assert(active && active.phase === 'uncertain');
+  assert.equal((await restarted.state.resource()).owner?.operationId,active.operationId);
+  assert.equal(starts.length,1);
+  assert.equal(effects.length,3);
+});
+
+test('room and capability inventory, maintenance and lifetime metrics preserve their evidence limits', async () => {
+  const { f, transport, effects } = profileFixture(), at = f.clock().toISOString();
+  const reader = createJessicaReader({ registryConfig:f.registry, policyConfig:f.policy, clock:f.clock, source:{
+    async readState() {
+      const state = decode(HaEntitySchema, await transport.get('/api/states/vacuum.jesica_jesica'), 'fixture_vacuum');
+      return {state, observedAt:at};
+    },
+    async readSensors() { return selectSensors([
+      {entity_id:'sensor.jesica_filter_left', state:'unavailable', attributes:{}, last_updated:at},
+      {entity_id:'sensor.jesica_total_cleaned_area', state:'340', attributes:{}, last_updated:at},
+    ]); },
+  }});
+  for (const operation of ['rooms','capabilities','maintenance','statistics']) {
+    const { data, verified } = await reader({operation}, f.identity, f.authority);
+    assert(verified && data && 'kind' in data && data.kind === operation);
+    if (data.kind === 'rooms') assert.equal(data.rooms.filter(r => r.enabled).length,13);
+    if (data.kind === 'capabilities') assert('liveAvailability' in data && data.liveAvailability === 'not_checked');
+    if (data.kind === 'maintenance') assert.equal(data.items.find(i => i.name === 'filterPercent')?.value,null);
+    if (data.kind === 'statistics') assert.deepEqual(data.metrics.filter(m => m.value !== null).map(m => [m.name,m.value,m.unit]),
+      [['totalCleanedArea',340,'m²']]);
+  }
+  assert.deepEqual(effects,[]);
+});
+
+for (const [command, room, segment, settings, changes] of [
+  ['שלח את ג׳סיקה לנקות את המטבח במסלול מהיר, שטיפה בלבד, רטיבות 15', 'kitchen', 12,
+    { route: 'quick', mode: 'mopping', wetness: 15 }, 3],
+  ['שלח את גסיקה לשאוב את הסלון שאיבה בינונית', 'living_room', 8,
+    { mode: 'sweeping', suction: 'standard' }, 1],
+  ['שלח את גסיקה לשאוב את הסלון שאיבה קלה', 'living_room', 8, { mode: 'sweeping', suction: 'quiet' }, 2],
+  ['שלח את גסיקה לשאוב את הסלון שאיבה חזקה', 'living_room', 8, { mode: 'sweeping', suction: 'strong' }, 2],
+  ['Vacuum the living room twice with strong suction.', 'living_room', 8,
+    { mode:'sweeping', suction:'strong', repeats:2 }, 2],
+  ['שלח את גסיקה לשאוב את הסלון שאיבה טורבו', 'living_room', 8, { mode: 'sweeping', suction: 'turbo' }, 2],
+  ['Clean kitchen with vacuum and mop, standard route, once', 'kitchen', 12,
+    { mode: 'sweeping_and_mopping', route: 'standard', repeats: 1 }, 0],
+  ['Clean kitchen with mop after vacuum, wetness 1, three times', 'kitchen', 12,
+    { mode: 'mopping_after_sweeping', wetness: 1, repeats: 3 }, 2],
+] as const) test('exact temporary grant applies, starts and restores ' + room + ' ' +
+  ('suction' in settings ? settings.suction : settings.mode) + ('repeats' in settings ? ' x' + settings.repeats : ''), async () => {
+  const { f, registry, transport, selectors, attrs, original, effects, starts } = profileFixture();
+  const { request, rooms } = resolveJessicaRoomAction(registry, command);
+  const preferences = { lifetime: 'temporary' as const, ...settings };
+  assert.deepEqual(request.preferences, preferences);
+  assert.deepEqual(rooms.map(r => r.slug), [room]);
+  f.registry.underTest = { id:'profile-test', subject:'oren', capability:'clean_profiles', rooms:[room],
+    preferences, maxDispatches: 2 * changes + 1, expiresAt:new Date(f.clock().getTime()+60_000).toISOString() };
+  const driver = createHaDevice(transport, { segments:[segment], slugs:[room], preferences }, f.clock);
+  let plan: typeof f.intent.plan | undefined;
+  const executor = createJessicaExecutor({ registryConfig:f.registry, policyConfig:f.policy, store:f.store, driver,
+    hooks: { afterIntent: active => { plan = active.plan; } }, clock:f.clock, wait:async () => {}, pollCounts:{ setting:1, clean:1 } });
+  const context = { identity:f.identity, authority:f.authority, requestEpoch:'profile' };
+  const result = await executor.execute(request, context);
+  assert.equal(result.status, 'success', JSON.stringify(result.error));
+  assert.deepEqual(await executor.execute(request, context), result);
+  assert.deepEqual(starts, [{entity_id:'vacuum.jesica_jesica',segments:segment,
+    ...('repeats' in settings ? {repeats:settings.repeats} : {})}]);
+  assert.equal(effects.length, changes + 1);
+  assert.equal(selectors['select.jesica_cleaning_mode']![0], settings.mode);
+  if ('wetness' in settings) assert.equal(attrs.wetness_level, settings.wetness);
+  if ('route' in settings) assert.equal(selectors['select.jesica_cleaning_route']![0], settings.route);
+  if ('suction' in settings) assert.equal(attrs.suction_level.toLowerCase(), settings.suction);
+  assert(plan && result.data && 'observation' in result.data && result.data.observation?.profileUpdatedAt);
+  const revisions = result.data.observation.profileUpdatedAt;
+  attrs.active_segments = [];
+  await restoreProfile(transport, loadRegistry(f.registry), plan, () => revisions,
+    {...f.authority, capture: () => () => {}, async assertMutationCurrent() {}}, f.clock);
+  assert.equal(effects.length, 2 * changes + 1);
+  assert.deepEqual(attrs, original);
+  assert.equal(selectors['select.jesica_cleaning_route']![0], 'standard');
 });
 
 for (const locks of [false, true]) test('cleaning profile reads live options and verifies each change, Dreame locks=' + locks, async () => {
-  const f = fixture(), map = f.evidence.map!, registry = loadRegistry(f.registry);
-  const entity = 'vacuum.jesica_jesica';
-  const attrs = { battery: 97, active_segments: [] as number[], current_segment: 8, has_error: false,
-    selected_map_id: map.mapId, selected_map: map.mapName, rooms: { [map.mapName]: map.rooms },
-    shortcuts: Object.fromEntries(map.shortcuts.map(item => [String(item.id), { id:item.id,map_id:item.mapId,tasks:item.tasks }])),
-    cleaning_mode: 'Sweeping and mopping', wetness_level: 25, suction_level: 'Standard',
-    cleaning_sequence: map.rooms.map(r => r.id).sort((a,b) => a-b) };
-  const original = structuredClone(attrs);
-  const activeOptions = { customized_cleaning:false, cleangenius:'Off', cleangenius_cleaning:false,
-    cleaning_route:'Quick', self_clean_frequency:'By area' };
-  const selectors: Record<string, [string, object]> = {
-    'select.jesica_cleangenius': ['off',{options:['off','routine_cleaning','deep_cleaning']}],
-    'switch.jesica_customized_cleaning': ['off', {}], 'switch.jesica_self_clean': ['on', {}],
-    'select.jesica_cleaning_mode': ['sweeping_and_mopping', {options:['sweeping','mopping','sweeping_and_mopping','mopping_after_sweeping']}],
-    'select.jesica_self_clean_frequency': ['by_area', {options:['by_area','by_time','by_room']}],
-    'number.jesica_self_clean_area': ['20', { min:10, max:35, step:1 }],
-    'select.jesica_cleaning_route': ['standard', {options:['standard','quick']}],
-    'select.jesica_suction_level': ['standard', {options:['quiet','standard','strong','turbo']}],
-    'number.jesica_wetness_level': ['25', { min:1, max:32, step:1 }],
-  };
-  const effects: string[] = [];
-  const timestamps = new Map<string,string>(), initial = f.clock().toISOString();
-  const transport = {
-    async get(path: string) {
-      const entity_id = path.slice('/api/states/'.length), last_updated = f.clock().toISOString();
-      const cleaning = !!attrs.active_segments.length;
-      if (entity_id === entity) return { entity_id, last_updated, attributes: { ...structuredClone(attrs),
-        ...(cleaning ? activeOptions : {}) }, state: cleaning ? 'cleaning' : 'docked' };
-      if (entity_id === 'sensor.jesica_task_status') return { entity_id, last_updated, state: cleaning ? 'room_cleaning' : 'completed' };
-      const [state, attributes] = selectors[entity_id]!;
-      if (locks && cleaning && ['switch.jesica_customized_cleaning','select.jesica_cleangenius','select.jesica_cleaning_route',
-        'select.jesica_self_clean_frequency'].includes(entity_id)) return {entity_id,state:'unavailable',attributes,last_updated};
-      return { entity_id, last_updated:timestamps.get(entity_id) ?? initial, state, attributes };
-    },
-    async post(path: string, input: unknown, guard: MutationGuard) {
-      await guard.assertMutationCurrent(); guard.assertCurrent();
-      const body = input as {entity_id:string;option:string;value:number;cleaning_sequence:number[];segments:number[];repeats:number[]};
-      effects.push(path); f.tick();
-      if (path.endsWith('vacuum_clean_segment')) {
-        assert.deepEqual(body.repeats, [2,2]); assert.deepEqual(body.segments, [8,7]);
-        attrs.active_segments = body.segments;
-      } else if (path.endsWith('vacuum_set_cleaning_sequence')) attrs.cleaning_sequence = body.cleaning_sequence;
-      else {
-        timestamps.set(body.entity_id, f.clock().toISOString());
-        selectors[body.entity_id]![0] = String(body.option ?? body.value);
-        if (body.entity_id.endsWith('wetness_level')) attrs.wetness_level = body.value;
-        if (body.entity_id.endsWith('suction_level')) attrs.suction_level = body.option[0]!.toUpperCase() + body.option.slice(1);
-      }
-      return { accepted: true };
-    },
-  };
+  const { f, registry, transport, selectors, activeOptions, attrs, original, effects, starts } = profileFixture(locks);
   const { request, rooms } = resolveJessicaRoomAction(registry,
     'Clean the living room then hallway with strong suction, wetness 32, quick route, wash every 15 m², twice');
   const scope = { segments: rooms.map(r => r.segmentId), slugs: rooms.map(r => r.slug), preferences: request.preferences! };
@@ -295,6 +351,7 @@ for (const locks of [false, true]) test('cleaning profile reads live options and
   assert.equal(result.status,'success',JSON.stringify(result.error));
   assert.deepEqual(await executor.execute(request, context),result);
   assert.equal(effects.length,6);
+  assert.deepEqual(starts, [{entity_id:'vacuum.jesica_jesica',segments:[8,7],repeats:[2,2]}]);
   assert(result.data && 'operationId' in result.data);
   if (locks) {
     for (const change of [{cleangenius:'Deep cleaning'}, {cleangenius_cleaning:true}, {cleaning_route:'Unknown'}]) {
@@ -322,8 +379,13 @@ for (const locks of [false, true]) test('cleaning profile reads live options and
   assert.equal(selectors['number.jesica_self_clean_area']![0],'20');
   assert.equal(selectors['select.jesica_cleaning_route']![0],'standard');
   for (const preferences of [{...scope.preferences, wash:{by:'area' as const, area:36}},
+    {...scope.preferences, mode:'mopping' as const},
     {...scope.preferences, mode:'sweeping' as const}, {...scope.preferences, profiles:[{room:'hallway',settings:{wetness:5}}]}])
     await assert.rejects(createHaDevice(transport,{...scope,preferences},f.clock).read(f.authority), {code:'SETTING_UNSUPPORTED'});
+});
+
+test('an exact mixed profile changes and restores only its own room selectors', async () => {
+  const { f, registry, transport, selectors, attrs, original, starts, effects } = profileFixture();
   selectors['switch.jesica_customized_cleaning']![0] = 'on';
   for (const segment of [7,8]) {
     selectors['select.jesica_room_'+segment+'_cleaning_mode'] = ['sweeping_and_mopping', {options:['sweeping','mopping','sweeping_and_mopping']}];
@@ -331,6 +393,29 @@ for (const locks of [false, true]) test('cleaning profile reads live options and
     selectors['select.jesica_room_'+segment+'_cleaning_times'] = ['1x', {options:['1x','2x','3x']}];
   }
   const mixed = resolveJessicaRoomAction(registry,'Clean living room: wetness 5 and hallway: twice');
-  const live = await createHaDevice(transport,{...scope,preferences:mixed.request.preferences!},f.clock).read(f.authority);
+  const scope = { segments:mixed.rooms.map(r => r.segmentId), slugs:mixed.rooms.map(r => r.slug), preferences:mixed.request.preferences! };
+  await assert.rejects(createHaDevice(transport,{...scope,preferences:{lifetime:'temporary',mode:'mopping_after_sweeping'}},f.clock)
+    .read(f.authority), {code:'SETTING_UNSUPPORTED'});
+  const driver = createHaDevice(transport,scope,f.clock);
+  const live = await driver.read(f.authority);
   assert.deepEqual(live.profile!.fields.map(({segment,key,value}) => [segment,key,value]),[[8,'wetness',5],[7,'repeats','2x']]);
+  f.registry.underTest = { id:'room-profile', subject:'oren', capability:'clean_profiles', rooms:scope.slugs,
+    preferences:scope.preferences, maxDispatches:5, expiresAt:new Date(f.clock().getTime()+60_000).toISOString() };
+  let plan: typeof f.intent.plan | undefined;
+  const executor = createJessicaExecutor({ registryConfig:f.registry, policyConfig:f.policy, store:f.store, driver,
+    hooks:{afterIntent:active => { plan = active.plan; }}, clock:f.clock, wait:async () => {}, pollCounts:{setting:1,clean:1} });
+  const result = await executor.execute(mixed.request,{identity:f.identity,authority:f.authority,requestEpoch:'mixed'});
+  assert.equal(result.status,'success',JSON.stringify(result.error));
+  assert.deepEqual(starts,[{entity_id:'vacuum.jesica_jesica',segments:[8,7]}]);
+  assert.equal(selectors['number.jesica_room_8_wetness_level']![0],'5');
+  assert.equal(selectors['select.jesica_room_7_cleaning_times']![0],'2x');
+  assert(plan && result.data && 'observation' in result.data && result.data.observation?.profileUpdatedAt);
+  const revisions = result.data.observation.profileUpdatedAt;
+  attrs.active_segments = [];
+  await restoreProfile(transport,loadRegistry(f.registry),plan,()=>revisions,
+    {...f.authority,capture:()=>()=>{},async assertMutationCurrent(){}},f.clock);
+  assert.equal(selectors['number.jesica_room_8_wetness_level']![0],'12');
+  assert.equal(selectors['select.jesica_room_7_cleaning_times']![0],'1x');
+  assert.deepEqual(attrs,original);
+  assert.equal(effects.length,5);
 });

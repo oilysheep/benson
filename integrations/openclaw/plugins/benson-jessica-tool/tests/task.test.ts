@@ -12,7 +12,7 @@ import { validateDomainResult, readDomainFactsData } from '../../../benson-routi
 import { createJessicaExecuteToolFactory } from '../src/execute-tool.js';
 import { createCompletionAuthority, acceptAgentCompletion } from '../../../benson-routing/core/completion.js';
 import { normalizeLegacyTaskResult } from '../../../benson-routing/core/legacy-response.js';
-import { isJessicaRoomActionRequest, resolveJessicaRoomAction, executeJessicaRoomTask } from '../../../../../agents/jessica-vacuum/lib/task.js';
+import { cleaningControl, isJessicaRoomActionRequest, resolveJessicaRoomAction, executeJessicaRoomTask } from '../../../../../agents/jessica-vacuum/lib/task.js';
 import { createJessicaExecutor } from '../../../../../agents/jessica-vacuum/lib/executor.js';
 import { ingressInputId, ingressTextHash, type NativeCurrentInputEvidence, type CurrentRequestEvidence, type ConversationCutoff } from '../../../benson-routing/core/conversation-context.js';
 import { renderJessicaDomainResult, renderJessicaStartText, startRoomLabels } from '../../../../../agents/jessica-vacuum/lib/presentation.js';
@@ -71,10 +71,26 @@ function roomActionFixture() {
     run: (request: unknown = { kind: 'benson.self-contained-request', version: 1, request: source.request }) => executeJessicaRoomTask(request, deps) };
 }
 test('interactive controls consume one explicit directive, never a negation, a question or a compound start', () => {
+  for (const [command, operation] of [['עצור את גסיקה ותחזיר אותה לעמדת טעינה','dock'], ['החזר את ג׳סיקה לעמדת טעינה','dock'],
+    ['עצור את גסיקה','stop'], ["עצור את ג'סיקה",'stop'], ['השהי את הניקוי','pause'], ['המשך את הניקוי','resume'],
+    ['Continue the same cleaning.','resume'],['Return to the dock.','dock'],['חזרי לעמדת הטעינה','dock']] as const)
+    assert.equal(cleaningControl(command), operation);
   for (const command of ['גסיקה, השהי את הניקוי', 'עצור את גסיקה', 'המשך את הניקוי', 'גסיקה, חזרי לעמדה',
     'Pause Jessica', 'stop cleaning', 'resume cleaning', 'terminate cleaning and return to the dock']) assert(isJessicaRoomActionRequest(command));
-  for (const command of ['stop','pause','עצור','השהי','dock','אל תעצור', 'גסיקה בהשהיה?', 'stop and clean kitchen', 'stop cleaning?', 'pause Reminder', 'המשך מחר'])
+  for (const command of ['stop','pause','עצור','השהי','dock','אל תעצור', 'גסיקה בהשהיה?', 'stop and clean kitchen', 'stop cleaning?', 'pause Reminder', 'המשך מחר',
+    'continue', 'return to the dock?', 'do not return to the dock', 'חזרי לעמדת הטעינה ואז נקי את המטבח'])
     assert(!isJessicaRoomActionRequest(command));
+});
+
+test('an already active vacuum blocks a new clean before reservation', async () => {
+  const f = roomActionFixture();
+  f.evidence.status.state = 'cleaning';
+  const result = await f.run();
+  assert.equal(result.effects.status, 'none');
+  assert(result.content?.state === 'usable');
+  assert.match(result.content.text, /לא פנויה.*לא שלחתי.*לבדוק/);
+  assert.equal(f.effects(), 0);
+  assert.equal(f.store.writes, 0);
 });
 
 async function controlFixture() {
@@ -188,13 +204,19 @@ test('natural cleaning requests keep exact modes, lifetimes, ranges and ordered 
     assert.equal(parse('Clean kitchen with ' + label).preferences?.mode, mode);
   for (const [label, level] of Object.entries({quiet:'quiet',standard:'standard',intense:'strong',max:'turbo'}))
     assert.equal(parse('Clean kitchen with '+ label +' suction').preferences?.suction, level);
+  for (const [label, suction] of Object.entries({קלה:'quiet', בינונית:'standard', חזקה:'strong', טורבו:'turbo'}))
+    assert.deepEqual(parse('שלח את גסיקה לשאוב את הסלון שאיבה ' + label).preferences,
+      { lifetime:'temporary', mode:'sweeping', suction });
   for (let wetness = 1; wetness <= 32; wetness++)
     assert.equal(parse('נקי את המטבח עם רטיבות '+wetness).preferences?.wetness, wetness);
   for (const n of [1,2,3]) assert.equal(parse('Clean kitchen with '+n+'x').preferences?.repeats, n);
-  for (const value of ['wetness 0','wetness 33','wetness 1.5','repeat 4','twice, twice','mop only, vacuum only'])
+  for (const value of ['wetness 0','wetness 33','wetness 1.5','1','repeat 4','twice, twice','mop only, vacuum only'])
     assert.throws(() => parse('Clean kitchen with '+value));
   assert.deepEqual(parse('נקי את כל הבית').target,{kind:'home'});
   assert.deepEqual(parse('נקי את המטבח פעמיים').preferences,{lifetime:'temporary',repeats:2});
+  assert.deepEqual(parse('שלח את גסיקה לשאוב את הסלון פעמיים שאיבה חזקה').preferences,
+    {lifetime:'temporary',mode:'sweeping',repeats:2,suction:'strong'});
+  assert.throws(() => parse('Vacuum kitchen twice with strong suction, once'));
   assert.deepEqual(parse('Clean kitchen with wash every 15 minutes and save settings').preferences,
     {lifetime:'persistent',wash:{by:'time',minutes:15}});
   for (const by of ['room', 'area', 'time'])
@@ -238,7 +260,11 @@ for (const fault of ['forged-request', 'unsupported', 'multiple-rooms', 'setting
     const execute = () => fault === 'pending' ? f.run({ ...task, version: 2, pending: { schemaVersion: 1, domain: 'jessica-vacuum',
       binding: { requesterId: 'tal-route', conversationId: 'original-conversation' }, clarificationId: 'prior' } }) :
       fault === 'forged-request' ? f.run(task) : f.run();
-    if (fault === 'unknown-dispatch' || fault === 'wrong-segment') {
+    if (fault === 'multiple-rooms' || fault === 'settings') {
+      const result = validateDomainResult(await execute());
+      assert.equal(result.outcome.status, 'failure'); assert.equal(result.effects.status, 'none');
+      assert.equal(f.effects(), 0); assert.equal(f.store.writes, 0);
+    } else if (fault === 'unknown-dispatch' || fault === 'wrong-segment') {
       const result = validateDomainResult(await execute());
       assert.notEqual(result.outcome.status, 'success'); assert.notEqual(result.facts.verified, true);
       assert.equal(result.effects.status, 'possible'); assert.equal(result.effects.reconciliation.required, true);
@@ -315,7 +341,7 @@ for (const fault of ['foreign-caller', 'foreign-route', 'missing-cutoff', 'sourc
     // Reconstruct to apply any host policy change before construction.
     if (fault === 'permission-denied') { assert.throws(f.make, /policy.*roster/i); assert.equal(f.effects(), 0); return; }
     const tool = f.make();
-    if (fault === 'settings') {
+    if (fault === 'settings' || fault === 'unsupported') {
       const result = validateDomainResult((await f.run(tool)).details);
       assert.equal(result.outcome.status, 'failure');
       assert.equal(result.effects.status, 'none'); assert.equal(f.effects(), 0);
@@ -333,6 +359,30 @@ for (const fault of ['foreign-caller', 'foreign-route', 'missing-cutoff', 'sourc
     assert.equal(f.state.reads, 0);
   });
 }
+
+test('private inventory rejects a substituted question and a source retired during the read', async () => {
+  const f = nativeRoomActionFixture(), question = 'What can Jessica do?';
+  const make = () => {
+    const tool = createJessicaTaskToolFactory({ ...f.options, async read() {
+      f.state.reads++;
+      f.retire();
+      return validateResult({schemaVersion:'1', domain:'jessica-vacuum', operation:'capabilities', status:'success',
+        verified:true, data:{kind:'capabilities',observedAt:f.clock().toISOString(), sourceUpdatedAt:null, freshness:'fresh',
+          inventoryScope:'accepted_registry_only',liveAvailability:'not_checked',capabilities:f.registry.capabilities},
+        warnings:[], error:null, pendingContext:null},null,f.clock());
+    } })(f.context);
+    assert(tool && !Array.isArray(tool));
+    return tool;
+  };
+  await assert.rejects(() => make().execute('inventory', {kind:'benson.self-contained-request',version:1,request:question},
+    f.abort.signal,undefined),/original_request_mismatch/);
+  assert.equal(f.state.reads,0);
+  f.source.request = question;
+  await assert.rejects(() => f.run(make()));
+  assert.equal(f.state.reads,1);
+  assert.equal(f.effects(),0);
+  assert.deepEqual(f.state.records,[]);
+});
 
 test('native room action: existing reasoning assembly coexists without shadowing exact room actions', async () => {
   const f = nativeRoomActionFixture(); let runs = 0;

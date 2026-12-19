@@ -263,6 +263,7 @@ export function registerResponseController(api: ResponseHost, identities: Identi
         runId() { if (!main) fail('native_main_run_unbound'); return main.runId; }, assertCurrent: current,
         responseFor(payload) {
           current(); if (!main || terminal === undefined || !plain(payload) || typeof payload.text !== 'string') fail('native_main_terminal_unbound');
+          const failure = terminal ? null : { code: 'MAIN_RUN_FAILED' };
           if (calls.size) {
             if (results.size + unverified.size !== calls.size) fail('native_task_result_missing');
             if (unverified.size) return createResponseV4Envelope({ messageCandidate: null }, {
@@ -271,12 +272,12 @@ export function registerResponseController(api: ResponseHost, identities: Identi
               lifecycle: { domainExecution: 'uncertain', failure: { code: 'TASK_OUTCOME_UNVERIFIED' } },
               responsePolicy: { preferredMode: 'safe_failure', allowedModes: ['safe_failure'] } });
             return createResponseV4Envelope({ messageCandidate: null }, { requestId, source: { type: 'main', agentId: 'main', runId: main.runId },
-              results: [...results.values()].map(item => item.value), lifecycle: { domainExecution: 'attempted', failure: terminal ? null : 'MAIN_RUN_FAILED' },
+              results: [...results.values()].map(item => item.value), lifecycle: { domainExecution: 'attempted', failure },
               responsePolicy: { preferredMode: 'deterministic', allowedModes: ['deterministic'] } });
           }
           return createResponseEnvelope({ messageCandidate: terminal ? { text: payload.text, language: 'he' } : null }, {
             requestId, source: { type: 'main', agentId: 'main', runId: main.runId }, status: terminal ? 'success' : 'failure', results: [], pendingContext: null,
-            provenance: { executionVerified: 'not_applicable', completionCorrelated: false }, lifecycle: { domainExecution: 'none', failure: terminal ? null : 'MAIN_RUN_FAILED' },
+            provenance: { executionVerified: 'not_applicable', completionCorrelated: false }, lifecycle: { domainExecution: 'none', failure },
             responsePolicy: { preferredMode: terminal ? 'pass_through' : 'safe_failure', allowedModes: terminal ? ['pass_through'] : ['safe_failure'] } });
         }, presentation: { language: 'he', timezone: 'Asia/Jerusalem', get now() { return new Date().toISOString(); },
           assertResponseCurrent() { current(); for (const item of results.values()) item.current(); },

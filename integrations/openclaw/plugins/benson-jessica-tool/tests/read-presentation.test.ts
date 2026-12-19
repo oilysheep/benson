@@ -33,15 +33,17 @@ test('Jessica status task composes portable domain read, complete facts, cached-
 });
 test('Jessica status distinguishes a charging robot with a completed task from room cleaning', async () => {
   const f = fixture(), at = f.clock().toISOString();
-  for (const [segments, task, charging, conflict] of [
+  const old = new Date(f.clock().getTime() - 86_400_000).toISOString();
+  for (const [segments, task, charging, conflict, taskTime = at, chargeTime = at] of [
     [null,'completed','charging',true], [[8],'completed','charging',false],
     [null,'segment_cleaning','charging',false], [null,'completed','unavailable',false],
+    [null,'completed','charging',false,old,at], [null,'completed','charging',false,at,old],
   ] as const) {
     const reader = createJessicaReader({ registryConfig: f.registry, policyConfig: f.policy, clock: f.clock, source: {
       async readState() { return { state: { entity_id: 'vacuum.jesica_jesica', state: 'cleaning', last_updated: at,
         attributes: { battery: 92, active_segments: segments, current_segment: 8 } }, observedAt: at }; },
-      async readSensors() { return new Map([['sensor.jesica_task_status',task],['sensor.jesica_charging_status',charging]]
-        .map(([id,state]) => [id!, { entity_id:id!, state:state!, attributes:{}, last_updated:at }])); },
+      async readSensors() { return new Map([['sensor.jesica_task_status',task,taskTime],['sensor.jesica_charging_status',charging,chargeTime]]
+        .map(([id,state,time]) => [id!, { entity_id:id!, state:state!, attributes:{}, last_updated:time! }])); },
     } });
     const result = await executeJessicaStatusTask('status-call', { operation: 'status' }, { identity: f.identity, authority: f.authority, read: reader, clock: f.clock });
     assert.ok(result.content?.state === 'usable');

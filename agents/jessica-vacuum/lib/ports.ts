@@ -32,6 +32,7 @@ export const HomeGeometrySchema = object({ sha256: Nonempty, mapId: Positive,
 export const TaskDeviceSchema = object({ value: SafeInteger, sourceReadAt: Nonempty });
 // These are private domain observations, never raw host sessions or transport responses.
 export const DeviceSnapshotSchema = Type.Object({ profile: Type.Optional(ProfileSchema), map: Type.Optional(MapSchema), status: ObservationSchema,
+  lockedProfileSelectors: Type.Optional(Type.Array(Type.Enum(['route', 'frequency']), { uniqueItems: true })),
   taskId: Type.Optional(nullable(Nonempty)), taskScope: Type.Optional(nullable(Nonempty)),
   taskStatus: Type.Optional(nullable(TaskSignalSchema)), currentArea: Type.Optional(nullable(NumericSignalSchema)),
   currentTime: Type.Optional(nullable(NumericSignalSchema)), chargingStatus: Type.Optional(nullable(ChargingSignalSchema)),

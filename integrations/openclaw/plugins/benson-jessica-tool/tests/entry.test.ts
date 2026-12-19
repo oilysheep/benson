@@ -53,14 +53,15 @@ test('every approved family route has the same control policy and group identity
   assert.throws(() => assertRosterPolicyAgreement(roster, missingControl));
 });
 
-function fixture(registrationMode: 'full' | 'tool-discovery' = 'full', haResponse: 'valid' | 'unavailable' | 'malformed' = 'valid') {
+function fixture(registrationMode: 'full' | 'tool-discovery' = 'full', haResponse: 'valid' | 'unavailable' | 'malformed' | 'unexpected-state' = 'valid') {
   const identities = loadCanonicalIdentityContract();
   const config: unknown = JSON.parse(readFileSync('agents/reminder-service/config/recipients.json', 'utf8'));
   assert(plain(config) && Array.isArray(config.recipients));
   const person = config.recipients.find(item => plain(item) && item.id === identities.trustedRequesterIds[0]);
   assert(plain(person) && typeof person.to === 'string');
   const state = { current: true, bound: true, reads: 0, credentials: 0, retireOnRead: false, records: [] as unknown[],
-    retained: [] as (() => void)[] };
+    sourceTime: new Date(Date.now() - 1_000).toISOString() as string | undefined,
+    retained: [] as (() => void)[], unverified: [] as string[] };
   const authority = () => assert(state.current, 'native invocation retired');
   const context: OpenClawPluginToolContext<2> = { agentId: 'main', sessionKey: 'main', sessionId: 'main-id',
     deliveryContext: { channel: 'whatsapp', accountId: identities.accountId, to: person.to },
@@ -70,8 +71,9 @@ function fixture(registrationMode: 'full' | 'tool-discovery' = 'full', haRespons
       authority(); assert.equal(options.method, 'GET'); state.reads++;
       if (haResponse === 'unavailable') return new Response(null, { status: 503 });
       const value = url.endsWith(`/api/states/${VACUUM_ENTITY}`)
-        ? { entity_id: VACUUM_ENTITY, state: 'docked', attributes: { battery: haResponse === 'malformed' ? 999 : 90, active_segments: [], current_segment: null },
-          last_updated: new Date(Date.now() - 1_000).toISOString() } : [];
+        ? { entity_id: VACUUM_ENTITY, state: haResponse === 'unexpected-state' ? 'private device diagnostic' : 'docked',
+          attributes: { battery: haResponse === 'malformed' ? 999 : 90, active_segments: [], current_segment: null },
+          last_updated: state.sourceTime } : [];
       if (state.retireOnRead) state.current = false;
       return new Response(JSON.stringify(value), { status: 200 });
     } });
@@ -87,7 +89,13 @@ function fixture(registrationMode: 'full' | 'tool-discovery' = 'full', haRespons
         source() { throw Error('Status must not acquire source history'); },
         currentInput() { throw Error('Status must not acquire the current message'); },
         originalUserTurns() { throw Error('Status must not acquire history'); },
-        caller(received: unknown, callId: string) { authority(); assert.equal(received, context); assert.equal(callId, 'status-call'); },
+        caller(received: unknown, callId: string) {
+          authority(); assert.equal(received, context); assert.equal(callId, 'status-call');
+          assert.equal(context.requesterSenderId, person.to);
+        },
+        recordUnverified(received: unknown, callId: string, name: string) {
+          authority(); assert.equal(received, context); assert.equal(name, 'jessica_task'); state.unverified.push(callId);
+        },
         record(received: unknown, callId: string, value: unknown, current: () => void) {
           authority(); assert.equal(received, context); assert.equal(callId, 'status-call');
           current(); state.records.push(value); state.retained.push(current);
@@ -159,6 +167,26 @@ test('Jessica status composes canonical HA read, authorization, domain result an
   f.state.retained[0]!(); f.state.current = false; assert.throws(f.state.retained[0]!, /retired/);
 });
 
+test('status distinguishes a fresh HA retrieval from cached or undated observations', async () => {
+  const f = fixture();
+  for (const [time, note] of [['2025-01-02T09:04:00Z', /עודכן 2 בינואר 2025 בשעה 11:04/],
+    [undefined, /מועד העדכון לא ידוע/]] as const) {
+    f.state.sourceTime = time;
+    const result = validateDomainResultEnvelope((await f.tool.execute('status-call', { operation: 'status' })).details);
+    assert.ok(result.content?.state === 'usable');
+    assert.match(result.content.text, /docked.*90%.*Home Assistant/);
+    assert.match(result.content.text, note);
+  }
+});
+
+test('status never quotes an unrecognized device state in the private reply', async () => {
+  const f = fixture('full', 'unexpected-state');
+  const result = validateDomainResultEnvelope((await f.tool.execute('status-call', { operation: 'status' })).details);
+  assert.ok(result.content?.state === 'usable');
+  assert.doesNotMatch(result.content.text, /private device diagnostic/);
+  assert.match(result.content.text, /לא ידוע.*90%/);
+});
+
 test('unavailable and malformed HA status return a handled domain failure without effects', async () => {
   for (const fault of ['unavailable', 'malformed'] as const) {
     const f = fixture('full', fault);
@@ -185,5 +213,6 @@ for (const fault of ['missing-source', 'untrusted', 'retired', 'retired-during-r
     await assert.rejects(f.tool.execute('status-call', args));
     assert.equal(f.state.reads, fault === 'retired-during-read' ? 1 : 0);
     assert.equal(f.state.records.length, 0);
+    assert.deepEqual(f.state.unverified, fault.startsWith('history') ? ['status-call'] : []);
   });
 }

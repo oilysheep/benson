@@ -106,7 +106,9 @@ Normally one SIGNIFICANT stage/branch/PR. Branch from accepted synchronized `mai
 
 Before push: accepted evidence, required review, Plan closure and a concise brief on working E2E, remaining gaps, risks and rollback.
 
-**Push requires explicit approval; Codex never merges.**
+Push only an explicitly authorized feature branch. Never push to main or a PR base. Only Oren may merge. Never merge any branch, enable auto-merge, enqueue a merge, delegate merging or change branch protections. Leave the PR open for Oren.
+
+For source work, use isolated build and test paths. Never write to production output or load deployed code as the test candidate. Verify the resolved paths before running scripts.
 
 After approved push, reuse/create the PR, verify head/base and never auto-merge. English PR: What, Why, How, Validation, Risks.
 

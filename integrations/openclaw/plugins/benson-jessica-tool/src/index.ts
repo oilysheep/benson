@@ -20,7 +20,7 @@ import { createJessicaCompositeSource } from '../../../../../agents/jessica-vacu
 import { createHaDevice, restoreProfile } from '../../../../../agents/jessica-vacuum/lib/adapters/ha-device.js';
 import { loadRegistry } from '../../../../../agents/jessica-vacuum/lib/registry.js';
 import { createOperationState } from '../../../../../agents/jessica-vacuum/lib/operation-state.js';
-import { createJessicaWarningEventEntry, createJessicaFaultEventEntry, createJessicaCompletionEventEntry, cleaningControl, resolveJessicaRoomAction } from '../../../../../agents/jessica-vacuum/lib/task.js';
+import { createJessicaWarningEventEntry, createJessicaFaultEventEntry, createJessicaCompletionEventEntry } from '../../../../../agents/jessica-vacuum/lib/task.js';
 import { createNativeJessicaState } from './state.js';
 import { eventContext, knownEventAuthority, type DomainEvents } from '../../../benson-routing/src/index.js';
 import type { createHaEventHostBinding } from '../../../benson-routing/adapters/openclaw/ha-event-host.js';
@@ -256,7 +256,7 @@ export function createJessicaToolEntry({ deviceFor = scope => createHaDevice(cre
       const registryConfig: unknown = JSON.parse(readFileSync(registryPath, 'utf8'));
       const roster = { accountId: identities.accountId, approvedIds: identities.trustedRequesterIds,
         subjectForRoute: (route: string) => identities.requesterForPrivateRoute(route) };
-      const read = createJessicaReader({ registryConfig, policyConfig, source: createHaReader(createHaTransport()) });
+      const read = createJessicaReader({ registryConfig, policyConfig, source: createHaReader(completionIO?.transport ?? createHaTransport()) });
       // Stock hosts retain the exact deterministic entry. K11 supplies authority,
       // never model arguments; diagnostics grant no authority or completion.
       const task: Parameters<typeof createJessicaTaskToolFactory>[0]['task'] =
@@ -328,6 +328,11 @@ export function createJessicaToolEntry({ deviceFor = scope => createHaDevice(cre
             } catch (error) { scope.discard(); receipts?.dispose(); throw error; }
           },
         } : undefined;
+      const assertConfigCurrent = () => {
+        if (!isDeepStrictEqual(loadRegistry(JSON.parse(readFileSync(registryPath, 'utf8'))), loadRegistry(registryConfig)) ||
+            !isDeepStrictEqual(loadPolicy(JSON.parse(readFileSync(policyPath, 'utf8'))), loadPolicy(policyConfig)))
+          throw new Error('jessica_policy_changed');
+      };
       const tool = createJessicaTaskToolFactory({ roster, policy: loadPolicy(policyConfig), read, resultVersion: 3,
         roomAction: {
           registryConfig,
@@ -336,22 +341,24 @@ export function createJessicaToolEntry({ deviceFor = scope => createHaDevice(cre
             // Domain registration/policy custody survives Tool retirement, never plugin retirement.
             if (!api.lifecycle.signal) throw new Error('jessica_plugin_lifecycle_unavailable');
             api.lifecycle.signal.throwIfAborted();
-            if (!isDeepStrictEqual(loadPolicy(JSON.parse(readFileSync(policyPath, 'utf8'))), loadPolicy(policyConfig)))
-              throw new Error('jessica_policy_changed');
+            assertConfigCurrent();
           },
-          executor(context, source) {
-            const control = cleaningControl(source.request);
-            if (!startAuthority) throw new Error('jessica_completion_authority_unavailable');
+          executor(context, source, { request, rooms }) {
             if (!api.lifecycle.signal) throw new Error('jessica_plugin_lifecycle_unavailable');
             const pluginSignal = api.lifecycle.signal;
             const authority = { signal: pluginSignal, assertCurrent() {
               pluginSignal.throwIfAborted(); context.assertInvocationCurrent(); source.assertCurrent();
-              if (!isDeepStrictEqual(loadRegistry(JSON.parse(readFileSync(registryPath, 'utf8'))), loadRegistry(registryConfig)) ||
-                  !isDeepStrictEqual(loadPolicy(JSON.parse(readFileSync(policyPath, 'utf8'))), loadPolicy(policyConfig)))
-                throw new Error('jessica_policy_changed');
+              assertConfigCurrent();
             } };
             const store = createNativeJessicaState(api.runtime.state, authority);
-            if (control) {
+            if (!startAuthority) {
+              // The executor checks prior effects before preflight. With no
+              // completion authority this invocation has no device access.
+              const unavailable = (): never => { throw new Error('jessica_completion_authority_unavailable'); };
+              return createJessicaExecutor({ registryConfig, policyConfig, store, driver: { read: unavailable, dispatch: unavailable } });
+            }
+            if (request.operation !== 'clean') {
+              const control = request.operation;
               let device: ReturnType<typeof createHaDevice> | undefined;
               return createJessicaExecutor({ registryConfig, policyConfig, store, ...startAuthority, driver: {
                 async read(guard) {
@@ -369,7 +376,6 @@ export function createJessicaToolEntry({ deviceFor = scope => createHaDevice(cre
                 },
               } });
             }
-            const { request, rooms } = resolveJessicaRoomAction(loadRegistry(registryConfig), source.request);
             return createJessicaExecutor({ registryConfig, policyConfig, store,
               driver: deviceFor({ segments: rooms.map(r => r.segmentId), home: request.target.kind === 'home',
                   ...request.preferences ? { preferences: request.preferences, slugs: rooms.map(r => r.slug) } : {} }), ...startAuthority });
@@ -384,8 +390,15 @@ export function createJessicaToolEntry({ deviceFor = scope => createHaDevice(cre
       })(context);
       if (!tool || Array.isArray(tool)) return null;
       return { ...tool, async execute(callId, request, signal, onUpdate) {
-        currentNativeTurn(api, context).caller(context, callId);
-        return tool.execute(callId, request, signal, onUpdate);
+        const turn = currentNativeTurn(api, context);
+        turn.caller(context, callId);
+        try { return await tool.execute(callId, request, signal, onUpdate); }
+        catch (error) {
+          // Report a bound failure while the invocation is still live. The
+          // Response owner rejects stale, cancelled or already settled calls.
+          if (!signal?.aborted) turn.recordUnverified?.(context, callId, 'jessica_task');
+          throw error;
+        }
       } };
     } }, { name: 'jessica_task', optional: true });
   }

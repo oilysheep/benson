@@ -280,7 +280,12 @@ function controlV3(response: DomainResponse, options: ResponseOptions | DomainRe
   });
   const ordinary = !segments.length && response.lifecycle.failure === null && response.lifecycle.domainExecution === 'none';
   let composed = segments.length === 1 ? segments[0] : segments.map((text, index) => `${index + 1}. ${text}`).join('\n\n');
-  if (segments.length && response.lifecycle.failure !== null) composed = `${zeroResultFailure(response.lifecycle.domainExecution, language)}\n\n${composed}`;
+  if (segments.length && response.lifecycle.failure !== null) {
+    const notice = response.lifecycle.domainExecution === 'uncertain'
+      ? zeroResultFailure('uncertain', language)
+      : language === 'he' ? 'לא הצלחתי להשלים את התשובה.' : 'I could not prepare the full reply.';
+    composed = `${notice}\n\n${composed}`;
+  }
   const modes = [response.responsePolicy.preferredMode, ...response.responsePolicy.allowedModes.filter(mode => mode !== response.responsePolicy.preferredMode)];
   for (const mode of modes) {
     let message: string | undefined;

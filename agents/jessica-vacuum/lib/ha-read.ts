@@ -76,7 +76,10 @@ export function selectSensors(raw: unknown): ReadonlyMap<string, HaEntity> {
 function sensorEvidence(states: ReadonlyMap<string, HaEntity>, name: Sensor, type: 'number' | 'text', unit: string | null, observedAt: string): ReadItem {
   const entity = states.get(SENSOR_FIELDS[name]), raw = entity?.state, updated = entity?.last_updated ?? null;
   if (entity && (!updated || !Number.isFinite(Date.parse(updated)) || Date.parse(updated) > Date.parse(observedAt))) deny('READ_INVALID', 'verification', 'Invalid sensor source timestamp');
-  const unavailable = !entity || raw === 'unknown' || raw === 'unavailable' || raw === null;
+  // A mapped unit covers an omitted HA attribute, never a contradictory one.
+  const reportedUnit = entity?.attributes.unit_of_measurement;
+  const unavailable = !entity || raw === 'unknown' || raw === 'unavailable' || raw === null ||
+    (reportedUnit != null && reportedUnit !== unit);
   let value: string | number | null = null;
   if (!unavailable) {
     if (typeof raw !== 'string' || !raw.trim() || type === 'text' && raw.length > 80) deny('READ_INVALID', 'verification', 'Invalid sensor value');

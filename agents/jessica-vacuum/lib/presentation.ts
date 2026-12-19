@@ -2,10 +2,16 @@ import { freeze, plain, boundedCopy, decode } from '../../../integrations/opencl
 import type { Presentation } from '../../../integrations/openclaw/benson-routing/core/response-control.js';
 import type { AnyDomainResult } from '../../../integrations/openclaw/benson-routing/core/contracts.js';
 import { validateDomainResultEnvelope, readDomainFactsData } from '../../../integrations/openclaw/benson-routing/core/domain-result.js';
-import { validateResult, ResultSchema, type ActionData } from './results.js';
+import { validateResult, ResultSchema, type ActionData, type Result, type ReadItem } from './results.js';
 import type { Registry } from './registry.js';
 import type { ExecutePlan, Preferences } from './schemas.js';
 import { formatUserDatetime } from '../../../shared/benson-datetime.js';
+// The HA fetch and entity update can be days apart. Report each at local minute precision.
+function sourceNote(updatedAt: string | null, retrieved: string, now: Date) {
+  if (updatedAt === null) return ' (מועד העדכון לא ידוע)';
+  const updated = formatUserDatetime(updatedAt, 'Asia/Jerusalem', { now });
+  return updated === retrieved ? '' : ` (עודכן ${updated})`;
+}
 /** Shared status wording derives only from validated domain facts, never model prose. */
 export function renderJessicaStatusText(raw: unknown, now: Date): string {
   const facts = validateResult(raw, null, now);
@@ -13,14 +19,70 @@ export function renderJessicaStatusText(raw: unknown, now: Date): string {
   const data = facts.data && 'kind' in facts.data && facts.data.kind === 'status' ? facts.data : null;
   if (!data || facts.status !== 'success') return 'לא ניתן לאמת כעת את מצב Jessica. לא בוצעה פעולה במכשיר.';
   const health = facts.data && 'health' in facts.data ? facts.data.health : [];
+  // Dreame also maps dock washing to cleaning. Older sensor readings cannot
+  // explain a newer vacuum state.
   const reports = (name: string, value: string) => health.some(item =>
-    item.name === name && 'availability' in item && item.availability === 'available' && item.value === value);
-  // Dreame also maps dock washing to HA's cleaning state.
+    item.name === name && 'availability' in item && item.availability === 'available' && item.value === value &&
+    item.sourceUpdatedAt && data.sourceUpdatedAt && Date.parse(item.sourceUpdatedAt) >= Date.parse(data.sourceUpdatedAt));
   const state = data.state === 'cleaning' && !data.activeSegments?.length &&
     reports('chargingStatus', 'charging') && reports('taskStatus', 'completed')
     ? 'בטעינה. המשימה מסומנת כהושלמה ואין דיווח על חדר פעיל. ייתכן שמתבצעת שטיפת מטליות בעמדה'
-    : data.state;
-  return `מצב Jessica: ${state}; סוללה: ${data.batteryLevel === null ? 'לא ידוע' : `${data.batteryLevel}%`}. לפי נתוני Home Assistant שנקראו ${formatUserDatetime(data.observedAt, 'Asia/Jerusalem', { now })}.`;
+    : ['docked', 'idle', 'cleaning', 'returning', 'paused', 'stopped', 'error'].includes(data.state) ? data.state : 'לא ידוע';
+  const retrieved = formatUserDatetime(data.observedAt, 'Asia/Jerusalem', { now });
+  return `מצב Jessica: ${state}, סוללה: ${data.batteryLevel === null ? 'לא ידוע' : `${data.batteryLevel}%`}` +
+    `${sourceNote(data.sourceUpdatedAt, retrieved, now)}. לפי נתוני Home Assistant שנקראו ${retrieved}.`;
+}
+/** The inventory is read-only. Registry evidence does not establish live availability. */
+export function renderJessicaReadText(facts: Result, now: Date): string {
+  if (facts.operation === 'status') return renderJessicaStatusText(facts, now);
+  const data = facts.data;
+  if (facts.status === 'failure') return 'לא הצלחתי לאמת את המידע המבוקש על ג׳סיקה. לא נשלחה פקודה.';
+  if (!facts.verified || !data || !('kind' in data) || data.kind !== facts.operation) throw new Error('jessica_read_unverified');
+  if (data.kind === 'rooms') {
+    const labels = data.rooms.filter(room => room.enabled).map(room => room.label);
+    if (!labels.length || !labels.every(validRoomLabel)) return 'לא הצלחתי לאמת את רשימת החדרים.';
+    return 'החדרים המאושרים במפה הם ' + hebrewList(labels) + '.';
+  }
+  if (data.kind === 'capabilities' && 'inventoryScope' in data) {
+    const capabilities = data.capabilities;
+    const singles = capabilities.find(c => c.name === 'clean_single_room')?.verifiedRooms?.length ?? 0;
+    const sets = capabilities.find(c => c.name === 'clean_multi_room')?.verifiedRoomSets?.length ?? 0;
+    const reads = Object.entries({read_status:'מצב',read_rooms:'חדרים',read_maintenance:'תחזוקה',read_statistics:'נתוני ניקוי'})
+      .flatMap(([key,label]) => capabilities.some(c => c.name === key && c.support !== 'disabled') ? [label] : []);
+    const controls = Object.entries({pause:'השהיה',dock:'חזרה לעמדה'})
+      .flatMap(([key,label]) => capabilities.some(c => c.name === key && c.support === 'verified') ? [label] : []);
+    return [reads.length && 'אפשר לבקש מידע על ' + hebrewList(reads) + '.',
+      singles && 'אפשר לנקות כל אחד מ־' + singles + ' חדרים בנפרד.',
+      sets && (sets === 1 ? 'אושר גם צירוף חדרים אחד.' : 'אושרו גם ' + sets + ' צירופי חדרים.'),
+      controls.length && 'במשימות נתמכות שהתחלנו אפשר לבקש ' + hebrewList(controls) + '.',
+      'הזמינות בפועל לא נבדקה.'].filter(Boolean).join(' ');
+  }
+  const retrieved = formatUserDatetime(data.observedAt, 'Asia/Jerusalem', { now });
+  const observed = 'לפי נתוני Home Assistant שנקראו ' + retrieved + '.';
+  const measurement = (items: ReadItem[], name: string, unit: string, suffix: string) => {
+    const item = items.find(i => i.name === name);
+    return item && 'availability' in item && item.availability === 'available' && typeof item.value === 'number' &&
+      item.unit === unit ? item.value + suffix + sourceNote(item.sourceUpdatedAt, retrieved, now) : null;
+  };
+  if (data.kind === 'statistics') return 'סך הכול ' + [
+    measurement(data.metrics,'cleaningCount','count',' ניקויים') ?? 'מספר הניקויים לא זמין',
+    measurement(data.metrics,'totalCleanedArea','m²',' מ״ר') ?? 'השטח לא זמין',
+    measurement(data.metrics,'totalCleaningMinutes','min',' דקות') ?? 'זמן הניקוי לא זמין'].join(', ') + '. ' + observed;
+  if (data.kind === 'maintenance') {
+    const life = (key:string, label:string) => label + ' — ' + ([
+      measurement(data.items,key+'Percent','%','%'), measurement(data.items,key+'Hours','h',' שעות')
+    ].filter(Boolean).join(', ') || 'אין נתונים');
+    const presence = (key: string) => {
+      const item = data.items.find(i => i.name === key);
+      if (!item || !('availability' in item) || item.availability !== 'available' || item.unit !== null) return 'אין נתונים';
+      const text = item.value === 'installed' ? 'זוהה' : item.value === 'not_installed' ? 'לא מותקן' : null;
+      return text ? text + sourceNote(item.sourceUpdatedAt, retrieved, now) : 'לא ידוע';
+    };
+    return [life('filter','מסנן'), life('mainBrush','מברשת ראשית'), life('sideBrush','מברשת צד'),
+      life('sensorCare','ניקוי חיישנים'), 'חומר ניקוי — ' + presence('detergent') + ', שקית אבק — ' + presence('dustBag'),
+      'מכל מים נקיים — ' + presence('cleanWaterTank') + ', מכל מים מלוכלכים — ' + presence('dirtyWaterTank'), observed].join('\n');
+  }
+  throw new Error('jessica_read_presentation_operation');
 }
 /** Live custody establishes provenance; domain facts establish response claims. */
 export function renderJessicaDomainResult(raw: AnyDomainResult, options: { language: 'en' | 'he'; now?: string }): Presentation {
@@ -34,10 +96,11 @@ export function renderJessicaDomainResult(raw: AnyDomainResult, options: { langu
       // Presentation decodes its validated facts without inventing a second Plan.
       let action = readDomainFactsData(value.facts.data).value;
       let roomLabels: unknown;
-      if (value.operation === 'clean' && value.outcome.status === 'success' && plain(action)) {
+      if (value.operation === 'clean' && plain(action) && Object.hasOwn(action,'roomLabels')) {
         const { roomLabels: labels, ...result } = action;
         roomLabels = labels;
-        action = result;
+        action = value.outcome.status === 'failure' && !Object.keys(result).length &&
+          (value.failures.domain?.code === 'UNKNOWN_ROOM' || value.failures.domain?.code === 'AMBIGUOUS_ROOM') ? null : result;
       }
       const facts = decode(ResultSchema, { schemaVersion: value.domainSchemaVersion, domain: value.domain, operation: value.operation,
         status: value.outcome.status, verified: value.facts.verified, data: action,
@@ -74,7 +137,9 @@ export function renderJessicaDomainResult(raw: AnyDomainResult, options: { langu
       status: value.outcome.status, verified: value.facts.verified, data: readDomainFactsData(value.facts.data).value, warnings: value.warnings,
       error: null, pendingContext: null }, options.language);
   }
-  if (value.domain !== 'jessica-vacuum' || value.operation !== 'status' ||
+  const inventory = value.executionMode === 'deterministic' && options.language === 'he' &&
+    ['rooms','capabilities','maintenance','statistics'].includes(value.operation ?? '');
+  if (value.domain !== 'jessica-vacuum' || (value.operation !== 'status' && !inventory) ||
     value.effects.status !== 'none' || value.warnings.length || value.uncertainty.length || value.evidence.gaps.length ||
     value.pendingContext !== null || value.content?.state !== 'usable' || value.content.language !== options.language ||
     !['success', 'failure'].includes(value.outcome.status)) return unsupported('unsupported_domain_presentation');
@@ -84,7 +149,10 @@ export function renderJessicaDomainResult(raw: AnyDomainResult, options: { langu
       status: value.outcome.status, verified: value.facts.verified, data: readDomainFactsData(value.facts.data).value, warnings: value.warnings,
       error: value.failures.domain, pendingContext: value.pendingContext }, null, new Date(options.now));
     if (options.language === 'en') return renderJessicaPresentation(facts, 'en');
-    return rendered(renderJessicaStatusText(facts, new Date(options.now)));
+    if (inventory && (value.uncertainty.length || value.evidence.gaps.length || value.effects.reconciliation.required ||
+        (facts.verified ? value.facts.verificationScope.length !== 1 || value.facts.verificationScope[0] !== facts.operation + '_read'
+          : value.facts.verificationScope.length !== 0))) return unsupported('unsupported_read_facts');
+    return rendered(renderJessicaReadText(facts, new Date(options.now)));
   } catch { return unsupported('unsupported_status_facts'); }
 }
 const unsupported = (reason = 'semantic_rendering_required'): Presentation => freeze({ kind: 'unsupported', reason });
@@ -139,6 +207,29 @@ function cleaningStart(data: ActionData, labels: unknown) {
 }
 /** The deterministic action entry supplies domain-validated start facts only. */
 export function renderJessicaStartText(value: import('./results.js').Result, roomLabels: unknown = []): string {
+  if (value.error?.sideEffects === 'none') {
+    switch (value.error.code) {
+      case 'SUCTION_UNCLEAR': return 'איזו עוצמת שאיבה רצית — שקטה, רגילה, חזקה או טורבו?';
+      case 'SETTING_UNCLEAR': case 'INVALID_REQUEST': return 'אפשר לכתוב שוב את החדר וההגדרות, עם שם לכל ערך?';
+      case 'CLEANING_UNCLEAR': return 'אפשר לנסח שוב מה ג׳סיקה צריכה לעשות ולציין את החדר וההגדרות?';
+      case 'UNKNOWN_ROOM': case 'AMBIGUOUS_ROOM':
+        if (Array.isArray(roomLabels) && roomLabels.length && roomLabels.every(item => plain(item) && validRoomLabel(item.label)))
+          return 'לא זיהיתי את החדר בוודאות. אפשר לשלוח בקשה מלאה עם שם מהרשימה? ' +
+            roomLabels.map(item => item.label).join(', ') + '.';
+        return 'לא זיהיתי את החדר בוודאות. אפשר לשלוח בקשה מלאה עם שם החדר וההגדרות?';
+      case 'INVALID_ROOM_REFERENCE':
+      case 'DUPLICATE_ROOM': case 'INVALID_ROOM_SET': return 'אילו חדרים לנקות ובאילו הגדרות?';
+      case 'RESOURCE_BUSY': return 'ג׳סיקה עדיין לא פנויה לניקוי נוסף. אפשר לבדוק את מצב הניקוי הקודם.';
+      case 'CONFLICT_ACTIVE_TASK': return 'ג׳סיקה לא פנויה כרגע. לא שלחתי פקודה. אפשר לבדוק את המצב שלה.';
+      case 'CONFLICT_UNRESOLVED': return 'תוצאת הפעולה הקודמת עדיין לא ברורה. לא שלחתי פקודה נוספת. כדאי לבדוק את ג׳סיקה לפני ניסיון נוסף.';
+      case 'CAPABILITY_UNSUPPORTED': case 'SETTING_UNSUPPORTED': case 'ROOM_DISABLED':
+        return 'הפעולה שביקשת לא זמינה כרגע. לא שלחתי פקודה.';
+      case 'NO_ACTIVE_TASK': return 'לא זיהיתי ניקוי שאפשר לשלוט בו. לא שלחתי פקודה. אפשר לבדוק את המצב של ג׳סיקה.';
+      case 'EXECUTION_UNAVAILABLE': return 'לא הצלחתי לבצע את הבקשה כרגע. לא שלחתי פקודה.';
+      case 'READ_UNAVAILABLE': case 'RESOURCE_STATE_UNAVAILABLE':
+        return 'לא הצלחתי לבדוק את המצב של ג׳סיקה. לא שלחתי פקודה.';
+    }
+  }
   if (value.operation !== 'clean') {
     if (value.status !== 'success') {
       if (value.error?.sideEffects !== 'none') return 'לא הצלחתי לאמת את הפעולה. ייתכן שהיא בוצעה. לא אנסה שוב אוטומטית.';

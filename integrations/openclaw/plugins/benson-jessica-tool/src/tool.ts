@@ -1,8 +1,10 @@
 import Type from 'typebox';
+import type { JessicaAction } from '../../../../../agents/jessica-vacuum/lib/task.js';
+import type { createJessicaExecutor } from '../../../../../agents/jessica-vacuum/lib/executor.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { OpenClawPluginToolFactory, OpenClawPluginToolContext } from 'openclaw/plugin-sdk/plugin-entry';
-import { executeJessicaRoomTask, isJessicaRoomActionRequest, executeJessicaStatusTask, bindJessicaTaskPending, JESSICA_TASK_SCHEMA, JESSICA_TASK_ENTRY_SCHEMA } from '../../../../../agents/jessica-vacuum/lib/task.js';
+import { executeJessicaRoomTask, isJessicaRoomActionRequest, jessicaCurrentRead, executeJessicaStatusTask, bindJessicaTaskPending, JESSICA_TASK_SCHEMA, JESSICA_TASK_ENTRY_SCHEMA } from '../../../../../agents/jessica-vacuum/lib/task.js';
 import { resolveTrustedIdentity, assertRosterPolicyAgreement, type FamilyRoutes } from '../../../../../agents/jessica-vacuum/lib/identity.js';
 import { authorize, type loadPolicy } from '../../../../../agents/jessica-vacuum/lib/policy.js';
 import { DOMAIN_RESULT_OUTPUT_SCHEMA, DOMAIN_RESULT_V3_OUTPUT_SCHEMA, createCompletionDomainResult, createCompletionDomainResultV3 } from '../../../benson-routing/core/domain-result.js';
@@ -173,7 +175,8 @@ export function createJessicaTaskToolFactory(options: {
    * Installation and runtime activation require separate approval.
    * The host supplies qualified ingress origin or persisted cutoff, never a model epoch. */
   roomAction?: Pick<Parameters<typeof executeJessicaRoomTask>[1], 'registryConfig'> & {
-    executor: Parameters<typeof executeJessicaRoomTask>[1]['executor'] | ((context: OpenClawPluginToolContext<2>, source: Parameters<typeof executeJessicaRoomTask>[1]['source']) => Parameters<typeof executeJessicaRoomTask>[1]['executor']);
+    executor: ReturnType<typeof createJessicaExecutor> | ((context: OpenClawPluginToolContext<2>,
+      source: Parameters<typeof executeJessicaRoomTask>[1]['source'], action: JessicaAction) => ReturnType<typeof createJessicaExecutor>);
     source(context: OpenClawPluginToolContext<2>): Promise<Parameters<typeof executeJessicaRoomTask>[1]['source']>;
     /** Required with ingress source: originating plugin lifetime and current policy. */
     assertResultCurrent?: () => void;
@@ -213,11 +216,13 @@ export function createJessicaTaskToolFactory(options: {
         let result: AnyDomainResult;
         let assertResultCurrent = () => assertInvocationCurrent(authority);
         let assertCompletionCurrent: (() => void) | undefined;
-        if (request !== null && typeof request === 'object' && 'operation' in request) {
+        const task = request !== null && typeof request === 'object' && 'operation' in request ? null : validateTaskEnvelope(request);
+        const readOperation = task?.version === 1 && jessicaCurrentRead(task.request);
+        if (!task) {
           result = await executeJessicaStatusTask(callId, request, { identity, authority, read: options.read,
             ...options.clock ? { clock: options.clock } : {} });
-        } else if (options.roomAction && (!options.task || isJessicaRoomActionRequest(validateTaskEnvelope(request).request))) {
-          const action = options.roomAction, task = validateTaskEnvelope(request);
+        } else if (options.roomAction && (readOperation || !options.task || isJessicaRoomActionRequest(task.request))) {
+          const action = options.roomAction;
           const callerSessionKey = context.sessionKey, callerSessionId = context.sessionId;
           const callerRoute = { channel: route.channel, accountId: route.accountId, to: route.to, senderId: context.requesterSenderId };
           if (!callerSessionKey || !callerSessionId) fail('jessica_task_caller_unavailable');
@@ -228,7 +233,7 @@ export function createJessicaTaskToolFactory(options: {
               context.deliveryContext.accountId !== callerRoute.accountId || context.deliveryContext.to !== callerRoute.to) fail('jessica_task_caller_changed');
             const fresh = resolveTrustedIdentity({ ...callerRoute, senderId: callerRoute.senderId ?? '' }, options.roster);
             if (!isDeepStrictEqual(fresh, identity)) fail('jessica_task_identity_changed');
-            authorize(options.policy, fresh, 'control');
+            authorize(options.policy, fresh, readOperation ? 'read' : 'control');
           };
           assertCaller();
           if (taskStarted) fail('jessica_task_already_started');
@@ -242,8 +247,10 @@ export function createJessicaTaskToolFactory(options: {
           };
           assertSource();
           let retained: (() => void) | undefined;
+          const executor = action.executor;
           result = await executeJessicaRoomTask(task, { source, roster: options.roster, policyConfig: options.policy,
-            registryConfig: action.registryConfig, executor: typeof action.executor === 'function' ? action.executor(context, source) : action.executor,
+            readInvocation: { callId, read: options.read },
+            registryConfig: action.registryConfig, executor: typeof executor === 'function' ? selected => executor(context, source, selected) : executor,
             authority: { signal: authority.signal, assertCurrent: assertSource },
             ...action.assertResultCurrent ? { assertResultCurrent: action.assertResultCurrent } : {},
             ...options.clock ? { clock: options.clock } : {}, retainResult(assertCurrent) { retained = assertCurrent; } });
@@ -257,7 +264,6 @@ export function createJessicaTaskToolFactory(options: {
           if (!options.task) throw new Error('jessica_task_source_unavailable');
           const callerSessionKey = context.sessionKey, callerSessionId = context.sessionId;
           if (!callerSessionKey || !callerSessionId) throw new Error('jessica_task_caller_unavailable');
-          const task = validateTaskEnvelope(request);
           const evidence = synchronous(options.task.source(context), 'jessica_task_source_must_be_synchronous');
           const taskSignal = evidence.drainSignal ? AbortSignal.any([authority.signal, evidence.drainSignal]) : authority.signal;
           const current = createCurrentRequestContext({ ...evidence, assertCurrent() {
