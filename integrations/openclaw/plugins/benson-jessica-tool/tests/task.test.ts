@@ -384,6 +384,30 @@ test('private inventory rejects a substituted question and a source retired duri
   assert.deepEqual(f.state.records,[]);
 });
 
+test('an unresolved delegation requires reasoning before choosing any business capability', async () => {
+  for (const request of ["לשח את ג'סיקה לנקות את השרותים בשטיפה 22", "שלח את ג'סיקה למקות שירותי אורחים",
+    "שלצאת ג'סיקה לנקות את המטבח", 'נקי את הסלון בלי להזיז את הכיסאות', 'אפשר בבקשה לטפל בסלון?']) {
+    const f = nativeRoomActionFixture();
+    f.source.request = request;
+    let runs = 0;
+    const tool = createJessicaTaskToolFactory({ ...f.options, task: { source: () => f.source,
+      async run(task, work) {
+        runs++;
+        assert.equal(task.request, request);
+        assert.equal(work.source.context.current.text, request);
+        assert.equal(work.reasoning.disposition, 'reasoning-required');
+        assert.equal(work.reasoning.admission.callId, work.callId);
+        assert.equal(work.reasoning.effects.status, 'none');
+        throw new Error('isolated native launch boundary');
+      } } })(f.context);
+    assert(tool && !Array.isArray(tool));
+    await assert.rejects(f.run(tool), /isolated native launch boundary/);
+    assert.equal(runs, 1);
+    assert.equal(f.effects(), 0);
+    assert.equal(f.state.reads, 0);
+  }
+});
+
 test('native room action: existing reasoning assembly coexists without shadowing exact room actions', async () => {
   const f = nativeRoomActionFixture(); let runs = 0;
   const tool = createJessicaTaskToolFactory({ ...f.options, task: { source: () => f.source,

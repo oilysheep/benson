@@ -84,12 +84,37 @@ export function renderJessicaReadText(facts: Result, now: Date): string {
   }
   throw new Error('jessica_read_presentation_operation');
 }
+export const interpretationUnavailable = 'לא הצלחתי לאמת את פירוש הבקשה. לא שלחתי פקודה לג׳סיקה.';
 /** Live custody establishes provenance; domain facts establish response claims. */
 export function renderJessicaDomainResult(raw: AnyDomainResult, options: { language: 'en' | 'he'; now?: string }): Presentation {
   const value = validateDomainResultEnvelope(raw);
+  if (value.domain === 'jessica-vacuum' && value.effects.status === 'none' &&
+      value.facts.verified === false && options.language === 'he' && !value.facts.verificationScope.length) {
+    const code = value.failures.domain?.code;
+    if (code === 'JESSICA_INTERPRETATION_UNAVAILABLE' || (value.executionMode === 'agentic' &&
+        value.outcome.status === 'unknown' && !value.uncertainty.length && value.evidence.gaps.length === 1 &&
+        value.evidence.gaps[0]?.code === 'REPORT')) return rendered(interpretationUnavailable);
+    if (value.executionMode === 'agentic' && value.outcome.status === 'failure' && value.failures.domain?.sideEffects === 'none') {
+      if (code === 'NO_ACTION_REQUESTED') return rendered('לא שלחתי פקודה לג׳סיקה.');
+      if (code === 'ACTION_SCOPE_UNCONFIRMED') return rendered('לא שלחתי פקודה לג׳סיקה. אפשר לשלוח הוראה מפורשת עם הפעולה, היעד וכל התנאים?');
+      if (code === 'CONSTRAINT_UNSUPPORTED') return rendered('לא ניתן לבצע את הניקוי עם כל התנאים שביקשת. לא שלחתי פקודה לג׳סיקה.');
+      if (code === 'CAPABILITY_UNSUPPORTED') return rendered('הפעולה שביקשת לא זמינה כרגע. לא שלחתי פקודה.');
+    }
+    if (value.executionMode === 'agentic' && value.outcome.status === 'clarification_required' && value.operation === 'clean' && value.pendingContext &&
+        !value.evidence.gaps.length && !value.uncertainty.length && !value.warnings.length && !value.failures.domain &&
+        !value.failures.handling && options.now && Date.parse(value.pendingContext.expiresAt) > Date.parse(options.now)) {
+      const data = readDomainFactsData(value.facts.data).value;
+      if (plain(data) && typeof data.question === 'string' && Array.isArray(data.candidates) && data.candidates.length &&
+          data.candidates.every(item => plain(item) && validRoomLabel(item.label)) &&
+          [false,true].some(constrained => data.question === renderRoomQuestion(data.candidates, constrained)))
+        return rendered(data.question, value.pendingContext);
+    }
+  }
   // Native Response preparation re-renders the action entry's start facts;
   // neither Main wording nor docked/completed observations prove completion.
-  if (value.domain === 'jessica-vacuum' && value.executionMode === 'deterministic' && ['clean','pause','stop','dock','resume'].includes(value.operation ?? '') &&
+  if (value.domain === 'jessica-vacuum' && (value.executionMode === 'deterministic' || value.failures.handling ||
+      value.effects.details.some(item => item.kind === 'jessica-dispatch' && typeof item.requestId === 'string')) &&
+    ['clean','pause','stop','dock','resume'].includes(value.operation ?? '') &&
     options.language === 'he' && value.pendingContext === null && !value.warnings.length && !value.evidence.gaps.length) {
     try {
       // The retained action witness owns Plan-dependent semantic validation.
@@ -137,11 +162,12 @@ export function renderJessicaDomainResult(raw: AnyDomainResult, options: { langu
       status: value.outcome.status, verified: value.facts.verified, data: readDomainFactsData(value.facts.data).value, warnings: value.warnings,
       error: null, pendingContext: null }, options.language);
   }
-  const inventory = value.executionMode === 'deterministic' && options.language === 'he' &&
+  const inventory = options.language === 'he' &&
     ['rooms','capabilities','maintenance','statistics'].includes(value.operation ?? '');
   if (value.domain !== 'jessica-vacuum' || (value.operation !== 'status' && !inventory) ||
     value.effects.status !== 'none' || value.warnings.length || value.uncertainty.length || value.evidence.gaps.length ||
-    value.pendingContext !== null || value.content?.state !== 'usable' || value.content.language !== options.language ||
+    value.pendingContext !== null || !(value.content?.state === 'usable' && value.content.language === options.language ||
+      value.executionMode === 'agentic' && value.content?.state === 'unavailable') ||
     !['success', 'failure'].includes(value.outcome.status)) return unsupported('unsupported_domain_presentation');
   try {
     if (!options.now || !Number.isFinite(Date.parse(options.now))) return unsupported('status_presentation_clock_required');
@@ -206,6 +232,15 @@ function cleaningStart(data: ActionData, labels: unknown) {
     ? ` בסיום אחזיר את ${fields[0]} להגדרה הקודמת.` : ' בסיום אחזיר את ההגדרות ששיניתי למצבן הקודם.');
 }
 /** The deterministic action entry supplies domain-validated start facts only. */
+function roomQuestion(choices: {label: string}[]) {
+  return 'לא זיהיתי את החדר בוודאות. אפשר לשלוח בקשה מלאה עם שם מהרשימה? ' +
+    choices.map(item => item.label).join(', ') + '.';
+}
+export function renderRoomQuestion(choices: unknown, constrained: boolean) {
+  if (!Array.isArray(choices) || !choices.length || !choices.every(item => plain(item) && validRoomLabel(item.label)))
+    throw new Error('jessica_room_candidates_invalid');
+  return (constrained ? 'לא ניתן לבצע את הניקוי עם כל התנאים שביקשת. ' : '') + 'לא שלחתי פקודה. ' + roomQuestion(choices);
+}
 export function renderJessicaStartText(value: import('./results.js').Result, roomLabels: unknown = []): string {
   if (value.error?.sideEffects === 'none') {
     switch (value.error.code) {
@@ -214,8 +249,7 @@ export function renderJessicaStartText(value: import('./results.js').Result, roo
       case 'CLEANING_UNCLEAR': return 'אפשר לנסח שוב מה ג׳סיקה צריכה לעשות ולציין את החדר וההגדרות?';
       case 'UNKNOWN_ROOM': case 'AMBIGUOUS_ROOM':
         if (Array.isArray(roomLabels) && roomLabels.length && roomLabels.every(item => plain(item) && validRoomLabel(item.label)))
-          return 'לא זיהיתי את החדר בוודאות. אפשר לשלוח בקשה מלאה עם שם מהרשימה? ' +
-            roomLabels.map(item => item.label).join(', ') + '.';
+          return roomQuestion(roomLabels);
         return 'לא זיהיתי את החדר בוודאות. אפשר לשלוח בקשה מלאה עם שם החדר וההגדרות?';
       case 'INVALID_ROOM_REFERENCE':
       case 'DUPLICATE_ROOM': case 'INVALID_ROOM_SET': return 'אילו חדרים לנקות ובאילו הגדרות?';

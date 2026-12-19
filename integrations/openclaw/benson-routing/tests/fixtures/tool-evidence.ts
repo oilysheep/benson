@@ -21,12 +21,12 @@ function receiptArgs(name: string): unknown {
 /** Unit-only host provider. Snapshot once, before injecting evidence faults. */
 export function unitToolEvidence(input: { binding: ToolExecutionCoverage['identity'];
   preceding?: readonly { tool: { callId: string; name: string }; after: { value: unknown } }[];
-  tool?: { callId: string; name: string }; after?: { value: unknown } }, args: (name: string) => unknown = receiptArgs) {
+  tool?: { callId: string; name: string }; after?: { value: unknown } }, args: (name: string, ordinal: number) => unknown = receiptArgs) {
   const items = [...input.preceding ?? [], ...input.tool && input.after ? [{ tool: input.tool, after: input.after }] : []];
   const value: ToolExecutionCoverage = { version: 1, identity: structuredClone({ runId: input.binding.runId,
     sessionKey: input.binding.sessionKey, sessionId: input.binding.sessionId, agentId: input.binding.agentId }),
     receipts: items.map(({ tool, after }, ordinal) => ({ ordinal, attempt: 1, callId: tool.callId, name: tool.name,
-      originalArgs: structuredClone(args(tool.name)), validatedArgs: structuredClone(args(tool.name)), executionArgs: structuredClone(args(tool.name)),
+      originalArgs: structuredClone(args(tool.name,ordinal)), validatedArgs: structuredClone(args(tool.name,ordinal)), executionArgs: structuredClone(args(tool.name,ordinal)),
       executionStarted: true, originalIsError: false, originalResult: structuredClone(after.value), isError: false, result: structuredClone(after.value) })),
     seal: { complete: true, count: items.length, attempts: 1 } };
   return retainToolExecutionEvidence(() => value, () => {});
