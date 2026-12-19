@@ -35,13 +35,15 @@ const profileEntity = Type.Object({ ...EntitySignal.properties, attributes: Type
 function unsupported(reason: string): never { return deny('SETTING_UNSUPPORTED', 'precondition', reason); }
 
 async function readProfile(transport: HaTransport, authority: InvocationAuthority, scope: DispatchScope, prefs: Preferences,
-  state: { state: string; attributes: Record<string, unknown>; last_updated?: string }, visible: number[], now: Date): Promise<Profile> {
+  state: { state: string; attributes: Record<string, unknown>; last_updated?: string }, visible: number[], now: Date) {
   const profile: Profile = { version: '1', preferences: prefs, fields: [] };
+  const lockedProfileSelectors: NonNullable<DeviceSnapshot['lockedProfileSelectors']> = [];
   const get = async (id: string) => {
     const item = { ...decode(profileEntity, await transport.get('/api/states/' + id, authority), 'profile_entity_invalid') };
     // Dreame locks these controls at launch. Only the active vacuum's own
     // reported values can stand in for them, never a requested or cached value.
-    if (item.state === 'unavailable' && state.state === 'cleaning' && !scope.restoring) {
+    const locked = item.state === 'unavailable' && state.state === 'cleaning' && !scope.restoring;
+    if (locked) {
       const a = state.attributes;
       if (id === 'switch.jesica_customized_cleaning' && typeof a.customized_cleaning === 'boolean')
         item.state = a.customized_cleaning ? 'on' : 'off';
@@ -54,7 +56,7 @@ async function readProfile(transport: HaTransport, authority: InvocationAuthorit
     }
     if (item.entity_id !== id || ['unknown','unavailable'].includes(item.state) ||
         !(Date.parse(item.last_updated) <= now.getTime())) unsupported('Setting unavailable or invalid: ' + id);
-    return item;
+    return { ...item, locked };
   };
   const add = async (key: keyof typeof fields, value: string | number, segment: number | null = null) => {
     const item = await get(entityFor(key, segment)), a = item.attributes;
@@ -69,6 +71,7 @@ async function readProfile(transport: HaTransport, authority: InvocationAuthorit
     if (segment === null && ['suction','mode','wetness'].includes(key) &&
         String(state.attributes[fields[key]]).toLowerCase().replaceAll(' ', '_') !== String(previous))
       unsupported('Device and setting disagree: ' + key);
+    if (item.locked && (key === 'route' || key === 'frequency')) lockedProfileSelectors.push(key);
     profile.fields.push({ key, segment, value, previous, updatedAt: item.last_updated });
   };
   const customized = (await get('switch.jesica_customized_cleaning')).state;
@@ -125,7 +128,8 @@ async function readProfile(transport: HaTransport, authority: InvocationAuthorit
     if (settings.wetness) await add('wetness', settings.wetness, segment);
     if (settings.repeats && customizedRooms) await add('repeats', settings.repeats + 'x', segment);
   }
-  return decode(ProfileSchema, profile, 'profile_snapshot_invalid');
+  return { profile: decode(ProfileSchema, profile, 'profile_snapshot_invalid'),
+    ...(lockedProfileSelectors.length ? { lockedProfileSelectors } : {}) };
 }
 
 function profileCommand({ key, segment, value }: Field) {
@@ -256,10 +260,10 @@ export function createHaDevice(transport: HaTransport, scope: DispatchScope, clo
         hiddenSegmentIds: g.hidden_segment_ids, noGoCount: g.no_go_count, noMopCount: g.no_mop_count, virtualWallCount: g.virtual_wall_count } };
     }
     const status = projectStatus(state, observedAt), map = projectMap(state, observedAt);
-    const profile = reviewed.preferences ? await readProfile(transport, authority, reviewed, reviewed.preferences,
+    const snapshot = reviewed.preferences ? await readProfile(transport, authority, reviewed, reviewed.preferences,
       state, map.rooms.map(r => r.id), clock()) : undefined;
-    if (profile && !approved) approved = structuredClone(profile);
-    return { ...home, ...(profile ? { profile } : {}), map, status: { observedAt: status.observedAt, sourceUpdatedAt: status.sourceUpdatedAt,
+    if (snapshot && !approved) approved = structuredClone(snapshot.profile);
+    return { ...home, ...snapshot, map, status: { observedAt: status.observedAt, sourceUpdatedAt: status.sourceUpdatedAt,
       state: status.state, activeSegments: status.activeSegments, currentSegment: status.currentSegment },
       taskStatus: { state: task.value, observedAt: task.observedAt, sourceUpdatedAt: task.sourceUpdatedAt }, currentArea, currentTime, chargingStatus,
       taskId: null, taskScope: null, ...(options ? { options } : {}), settings, settingSources, deviceSuction,

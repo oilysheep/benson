@@ -95,6 +95,12 @@ test('closed request schemas reject extra authority and malformed values', () =>
   assert.deepEqual(parseExecuteRequest(maximum), maximum);
   assert.throws(() => parseExecuteRequest({ operation: 'clean', target: { kind: 'home', entity_id: 'vacuum.any' } }), code('INVALID_REQUEST'));
   assert.throws(() => parseExecuteRequest({ operation: 'dock', confirmed: true }), code('INVALID_REQUEST'));
+  for (const operation of ['carpet_boost','smart_clean','wash_mop','dry','empty','refill','reset_filter',
+    'edit_map','schedule','pending_clean','send_command','camera','self_repair'])
+    assert.throws(() => parseExecuteRequest({ operation }), code('INVALID_REQUEST'));
+  for (const target of [{kind:'workflow',id:32},{kind:'spot',x:10,y:20},{kind:'zone',name:'desk'},{kind:'destination',name:'door'}])
+    assert.throws(() => parseExecuteRequest({operation:'clean',target}), code('INVALID_REQUEST'));
+  assert.throws(() => parseReadRequest({operation:'statistics',period:'today'}), code('INVALID_REQUEST'));
 });
 
 test('home under-test registry and result are bound to Oren and a reviewed geometry digest', () => {

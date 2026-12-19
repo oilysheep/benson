@@ -227,7 +227,9 @@ export function createJessicaExecutor({ registryConfig, policyConfig, store, dri
       }
       if (step.kind === 'setting') {
         const updated = await state.transition(active, ['verifying'], value => ({ ...value, phase: 'prepared', stepIndex: value.stepIndex + 1,
+          lastObservation: known.lastObservation,
           before: { observedAt: verdict.observation.observedAt, sourceUpdatedAt: verdict.observation.sourceUpdatedAt,
+            ...(verdict.observation.profileUpdatedAt ? { profileUpdatedAt: verdict.observation.profileUpdatedAt } : {}),
             state: verdict.observation.state, activeSegments: verdict.observation.activeSegments, currentSegment: verdict.observation.currentSegment,
             taskId: evidence.taskId ?? null, taskScope: evidence.taskScope ?? null,
             taskStatus: active.plan.roomTaskSignal ? verdict.taskStatus : null,
