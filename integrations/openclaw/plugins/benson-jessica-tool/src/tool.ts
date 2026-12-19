@@ -4,10 +4,10 @@ import type { createJessicaExecutor } from '../../../../../agents/jessica-vacuum
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { OpenClawPluginToolFactory, OpenClawPluginToolContext } from 'openclaw/plugin-sdk/plugin-entry';
-import { executeJessicaRoomTask, isJessicaRoomActionRequest, jessicaCurrentRead, executeJessicaStatusTask, bindJessicaTaskPending, JESSICA_TASK_SCHEMA, JESSICA_TASK_ENTRY_SCHEMA } from '../../../../../agents/jessica-vacuum/lib/task.js';
+import { executeJessicaRoomTask, selectJessicaMode, jessicaReasoningRequired, executeJessicaStatusTask, bindJessicaTaskPending, JESSICA_TASK_SCHEMA, JESSICA_TASK_ENTRY_SCHEMA } from '../../../../../agents/jessica-vacuum/lib/task.js';
 import { resolveTrustedIdentity, assertRosterPolicyAgreement, type FamilyRoutes } from '../../../../../agents/jessica-vacuum/lib/identity.js';
 import { authorize, type loadPolicy } from '../../../../../agents/jessica-vacuum/lib/policy.js';
-import { DOMAIN_RESULT_OUTPUT_SCHEMA, DOMAIN_RESULT_V3_OUTPUT_SCHEMA, createCompletionDomainResult, createCompletionDomainResultV3 } from '../../../benson-routing/core/domain-result.js';
+import { DOMAIN_RESULT_OUTPUT_SCHEMA, DOMAIN_RESULT_V3_OUTPUT_SCHEMA, validateDomainResultEnvelope, createCompletionDomainResult, createCompletionDomainResultV3 } from '../../../benson-routing/core/domain-result.js';
 import type { TaskEnvelope, Effects, AnyDomainResult } from '../../../benson-routing/core/contracts.js';
 import { assertInvocationCurrent } from '../../../benson-routing/core/invocation.js';
 import { boundedCopy, synchronous, fail } from '../../../benson-routing/core/value.js';
@@ -176,7 +176,7 @@ export function createJessicaTaskToolFactory(options: {
    * The host supplies qualified ingress origin or persisted cutoff, never a model epoch. */
   roomAction?: Pick<Parameters<typeof executeJessicaRoomTask>[1], 'registryConfig'> & {
     executor: ReturnType<typeof createJessicaExecutor> | ((context: OpenClawPluginToolContext<2>,
-      source: Parameters<typeof executeJessicaRoomTask>[1]['source'], action: JessicaAction) => ReturnType<typeof createJessicaExecutor>);
+      source: Parameters<typeof executeJessicaRoomTask>[1]['source'], action?: JessicaAction) => ReturnType<typeof createJessicaExecutor>);
     source(context: OpenClawPluginToolContext<2>): Promise<Parameters<typeof executeJessicaRoomTask>[1]['source']>;
     /** Required with ingress source: originating plugin lifetime and current policy. */
     assertResultCurrent?: () => void;
@@ -185,8 +185,9 @@ export function createJessicaTaskToolFactory(options: {
     source(context: OpenClawPluginToolContext<2>): CurrentRequestEvidence & { drainSignal?: AbortSignal };
     history?(context: OpenClawPluginToolContext<2>, callId: string): Promise<Parameters<typeof bindJessicaTaskPending>[1] & { assertRetainedCurrent(): void }>;
     run(request: TaskEnvelope, work: { callId: string; source: CurrentRequestProjection; execution: ExecutionContext;
+      reasoning: ReturnType<typeof jessicaReasoningRequired>['reasoning'];
       pending?: ReturnType<typeof bindJessicaTaskPending> }):
-      Promise<{ completion: unknown; authority: CompletionAuthority; effects: Effects }>;
+      Promise<{ started: false } | { completion: unknown; authority: CompletionAuthority; effects: Effects; witness?: Result }>;
   };
 }): OpenClawPluginToolFactory<2>['create'] {
   const project = options.resultVersion === 3 ? createCompletionDomainResultV3 :
@@ -216,28 +217,30 @@ export function createJessicaTaskToolFactory(options: {
         let result: AnyDomainResult;
         let assertResultCurrent = () => assertInvocationCurrent(authority);
         let assertCompletionCurrent: (() => void) | undefined;
+        const serialize = (value: AnyDomainResult) => {
+          const serialized = synchronous(options.jsonResult(value, callId, assertCompletionCurrent), 'jessica_task_serialization_must_be_synchronous');
+          assertResultCurrent();
+          return serialized;
+        };
         const task = request !== null && typeof request === 'object' && 'operation' in request ? null : validateTaskEnvelope(request);
-        const readOperation = task?.version === 1 && jessicaCurrentRead(task.request);
-        if (!task) {
-          result = await executeJessicaStatusTask(callId, request, { identity, authority, read: options.read,
-            ...options.clock ? { clock: options.clock } : {} });
-        } else if (options.roomAction && (readOperation || !options.task || isJessicaRoomActionRequest(task.request))) {
-          const action = options.roomAction;
-          const callerSessionKey = context.sessionKey, callerSessionId = context.sessionId;
-          const callerRoute = { channel: route.channel, accountId: route.accountId, to: route.to, senderId: context.requesterSenderId };
+        const mode = task && selectJessicaMode(task, options.roomAction?.registryConfig);
+        const readOperation = mode?.kind === 'read';
+        const callerSessionKey = context.sessionKey, callerSessionId = context.sessionId;
+        const callerRoute = { channel: route.channel, accountId: route.accountId, to: route.to, senderId: context.requesterSenderId };
+        const executeBound = async (task: TaskEnvelope, interpretation?: Parameters<typeof executeJessicaRoomTask>[1]['interpretation']) => {
+          const action = options.roomAction ?? fail('jessica_action_unavailable');
+          const live = assertResultCurrent, completion = assertCompletionCurrent;
           if (!callerSessionKey || !callerSessionId) fail('jessica_task_caller_unavailable');
           const assertCaller = () => {
-            assertInvocationCurrent(authority); authority.signal.throwIfAborted();
+            live(); completion?.();
             if (context.sessionKey !== callerSessionKey || context.sessionId !== callerSessionId ||
               context.requesterSenderId !== callerRoute.senderId || context.deliveryContext?.channel !== callerRoute.channel ||
               context.deliveryContext.accountId !== callerRoute.accountId || context.deliveryContext.to !== callerRoute.to) fail('jessica_task_caller_changed');
             const fresh = resolveTrustedIdentity({ ...callerRoute, senderId: callerRoute.senderId ?? '' }, options.roster);
             if (!isDeepStrictEqual(fresh, identity)) fail('jessica_task_identity_changed');
-            authorize(options.policy, fresh, readOperation ? 'read' : 'control');
+            authorize(options.policy, fresh, readOperation || interpretation ? 'read' : 'control');
           };
           assertCaller();
-          if (taskStarted) fail('jessica_task_already_started');
-          taskStarted = true;
           const source = await action.source(context); assertCaller();
           const assertSource = () => {
             assertCaller();
@@ -248,7 +251,7 @@ export function createJessicaTaskToolFactory(options: {
           assertSource();
           let retained: (() => void) | undefined;
           const executor = action.executor;
-          result = await executeJessicaRoomTask(task, { source, roster: options.roster, policyConfig: options.policy,
+          const outcome = await executeJessicaRoomTask(task, { source, ...interpretation ? { interpretation } : {}, roster: options.roster, policyConfig: options.policy,
             readInvocation: { callId, read: options.read },
             registryConfig: action.registryConfig, executor: typeof executor === 'function' ? selected => executor(context, source, selected) : executor,
             authority: { signal: authority.signal, assertCurrent: assertSource },
@@ -256,13 +259,24 @@ export function createJessicaTaskToolFactory(options: {
             ...options.clock ? { clock: options.clock } : {}, retainResult(assertCurrent) { retained = assertCurrent; } });
           assertResultCurrent = () => { assertSource(); if (!retained) fail('jessica_action_result_custody_unavailable'); retained(); };
           assertCompletionCurrent = 'origin' in source ? () => {
+            completion?.();
             if (!retained) fail('jessica_action_result_custody_unavailable');
             retained();
           } : assertResultCurrent;
           assertResultCurrent();
+          return interpretation?.result.executionMode === 'agentic' ? validateDomainResultEnvelope({ ...outcome, executionMode: 'agentic' }) : outcome;
+        };
+        if (task) {
+          if (taskStarted) fail('jessica_task_already_started');
+          taskStarted = true;
+        }
+        if (!task) {
+          result = await executeJessicaStatusTask(callId, request, { identity, authority, read: options.read,
+            ...options.clock ? { clock: options.clock } : {} });
+        } else if (options.roomAction && mode?.kind !== 'reasoning-required') {
+          result = await executeBound(task);
         } else {
           if (!options.task) throw new Error('jessica_task_source_unavailable');
-          const callerSessionKey = context.sessionKey, callerSessionId = context.sessionId;
           if (!callerSessionKey || !callerSessionId) throw new Error('jessica_task_caller_unavailable');
           const evidence = synchronous(options.task.source(context), 'jessica_task_source_must_be_synchronous');
           const taskSignal = evidence.drainSignal ? AbortSignal.any([authority.signal, evidence.drainSignal]) : authority.signal;
@@ -290,16 +304,24 @@ export function createJessicaTaskToolFactory(options: {
           const assertCurrent = () => { assertSource(); pending?.assertCurrent(); };
           assertResultCurrent = assertCurrent;
           assertCurrent();
-          if (taskStarted) throw new Error('jessica_task_already_started');
-          taskStarted = true;
           if (options.task.history) {
             const history = await options.task.history(context, callId); assertSource();
             pending = bindJessicaTaskPending(task, history, source, options.clock ?? (() => new Date()), () => history.assertRetainedCurrent());
           } else if (task.version === 2) fail('jessica_pending_history_unavailable');
           assertCurrent();
-          const handoff = await options.task.run(task, { callId, source, ...pending ? { pending } : {},
+          const { reasoning, unavailableBeforeLaunch } = jessicaReasoningRequired(callId, identity.senderId, task, assertCurrent, options.clock ?? (() => new Date()));
+          const handoff = await options.task.run(task, { callId, source, reasoning, ...pending ? { pending } : {},
             execution: { identity, requestEpoch: source.context.current.entryId, authority: { signal: taskSignal, assertCurrent } } });
           assertCurrent();
+          if ('started' in handoff) {
+            if (handoff.started !== false || pending) fail('jessica_run_outcome_unverified');
+            assertCompletionCurrent = () => {
+              evidence.drainSignal?.throwIfAborted(); options.roomAction?.assertResultCurrent?.();
+            };
+            const unavailable = unavailableBeforeLaunch();
+            return serialize(options.roomAction && task.version === 1 ?
+              await executeBound(task, { inputId: source.context.current.entryId, result: unavailable }) : unavailable);
+          }
           if (released.has(handoff.authority)) throw new Error('jessica_completion_already_released');
           const completion = validateCompletion(handoff.completion, handoff.authority);
           if (completion.schemaVersion !== 6 || completion.kind !== 'domain-task' || completion.binding.domain !== 'jessica-vacuum' ||
@@ -308,7 +330,6 @@ export function createJessicaTaskToolFactory(options: {
             completion.binding.caller?.agentId !== 'main' || completion.binding.caller.sessionKey !== callerSessionKey ||
             completion.binding.caller.sessionId !== callerSessionId || completion.binding.completionTarget !== 'CALLER') throw new Error('jessica_task_completion_binding');
           result = project(completion, handoff.authority, { projectEffects: () => handoff.effects });
-          if (pending) result = pending.project(result);
           const retainedPending = pending;
           assertCompletionCurrent = () => {
             evidence.drainSignal?.throwIfAborted();
@@ -316,10 +337,14 @@ export function createJessicaTaskToolFactory(options: {
             retainedPending?.assertCurrent();
           };
           assertCurrent(); released.add(handoff.authority);
+          if (result.outcome.status === 'partial' && (!handoff.witness || !options.roomAction || task.version !== 1))
+            fail('jessica_interpretation_unverified');
+          if (options.roomAction && task.version === 1)
+            result = await executeBound(task, { inputId: source.context.current.entryId, result,
+              ...handoff.witness ? { witness: handoff.witness } : {} });
+          if (pending) result = pending.project(result);
         }
-        const serialized = synchronous(options.jsonResult(result, callId, assertCompletionCurrent), 'jessica_task_serialization_must_be_synchronous');
-        assertResultCurrent();
-        return serialized;
+        return serialize(result);
       },
     };
   };

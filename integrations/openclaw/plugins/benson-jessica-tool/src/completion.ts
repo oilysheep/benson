@@ -1,3 +1,4 @@
+import { JessicaMeaningSchema, type JessicaMeaning } from '../../../../../agents/jessica-vacuum/lib/task.js';
 import { parseReadRequest, parseExecuteRequest, EXECUTE_OPERATIONS } from '../../../../../agents/jessica-vacuum/lib/schemas.js';
 import { validateResult, type Result } from '../../../../../agents/jessica-vacuum/lib/results.js';
 import type { Facts } from '../../../benson-routing/core/contracts.js';
@@ -7,18 +8,62 @@ import type { OpenClawPluginToolFactory, OpenClawPluginToolContext } from 'openc
 import { settleNativeDomainCompletion, type NativeDomainCompletionInput } from '../../../benson-routing/core/completion.js';
 import { createCompletionDomainResult, createCompletionDomainResultV3 } from '../../../benson-routing/core/domain-result.js';
 import { normalizeLegacyTaskResult } from '../../../benson-routing/core/legacy-response.js';
-import { boundedCopy, synchronous, decode, object, IdentifierSchema, fail, plain, assertion } from '../../../benson-routing/core/value.js';
+import { boundedCopy, synchronous, decode, object, IdentifierSchema, fail, plain, assertion, read, MAX_BYTES } from '../../../benson-routing/core/value.js';
 
-/** The enabled read-only G2 slice. Call only with the validated raw Result.
- * Both child-visible read facts and host knownFacts use this projection;
- * this is neither requester authority nor evidence of native settlement.
- * Other reads/outcomes retain their existing contracts, not inferred scopes.
- */
+/** Preserve the accepted G2 status view and raw v1 receipts. */
 export function projectJessicaReadFacts(value: Result): Facts | null {
   if (value.operation !== 'status' || value.status !== 'success' || !value.verified || value.pendingContext !== null) return null;
   return structuredClone({ domain: value.domain, domainSchemaVersion: value.schemaVersion, operation: value.operation,
     status: value.status, verified: value.verified, verificationScope: ['status_read'],
     data: value.data, warnings: value.warnings, error: value.error, pendingContext: null, effects: [], uncertainty: [] });
+}
+
+/** The native seal owns coverage. Project only a proposal from its single final
+ * text. Completion independently checks the entire report against these facts.
+ * A missing or invalid report cannot turn the last lookup into the answer. */
+export function collectJessicaReasoning(input: Omit<NativeDomainCompletionInput, 'tool'|'after'|'knownFacts'|'preceding'> & {
+  observations: readonly Pick<NativeDomainCompletionInput, 'tool'|'after'>[];
+  source: CurrentRequestProjection;
+}) {
+  const { source, observations, ...native } = input;
+  const last = observations.at(-1);
+  if (input.binding.inputId !== source.context.current.entryId ||
+      input.binding.conversationId !== source.context.conversation.conversationRef ||
+      observations.some(item => item.tool.name !== 'jessica_read')) fail('jessica_reasoning_source');
+  const reads = observations.map(item => validateResult(item.tool.value));
+  const final = native.terminal.messages.at(-1);
+  let proposal: JessicaMeaning | undefined, status: Facts | undefined, witness: Result | undefined;
+  if (reads.length && plain(final) && final.role === 'assistant' && final.stopReason === 'stop' && Array.isArray(final.content)) {
+    const texts = final.content.filter(part => plain(part) && part.type === 'text');
+    const text: unknown = texts.length === 1 && texts[0].text;
+    if (typeof text === 'string' && Buffer.byteLength(text) <= MAX_BYTES) {
+      try {
+        const report: unknown = JSON.parse(text);
+        const legacy = reads.length === 1 && projectJessicaReadFacts(reads[0]!);
+        if (legacy && plain(report) && same(report.facts, legacy)) status = legacy;
+        else if (plain(report) && plain(report.userResponse) && report.userResponse.state === 'unavailable' &&
+            plain(report.facts) && report.facts.status === 'partial') {
+          const { operation, data } = read(JessicaMeaningSchema, { operation: report.facts.operation, data: report.facts.data }, 'jessica_meaning_invalid');
+          const needed = data.decision === 'read' ? operation : operation === 'clean' ? 'rooms' : 'capabilities';
+          witness = reads.findLast(value => value.operation === needed);
+          if (witness && reads.every(value => value.status === 'success' && value.verified && !value.warnings.length))
+            proposal = { operation, data };
+        }
+      } catch { /* The sealed read-only Run still needs truthful settlement. */ }
+    }
+  }
+  const knownFacts: Facts = proposal ? { domain: 'jessica-vacuum', domainSchemaVersion: '1', ...proposal,
+    status: 'partial', verified: false, verificationScope: [], warnings: [], error: null, effects: [], uncertainty: [], pendingContext: null }
+    : status ?? { domain: 'jessica-vacuum', domainSchemaVersion: '1', operation: null,
+      status: 'failure', verified: false, verificationScope: [], data: null, warnings: reads.flatMap(r => r.warnings),
+      error: { code: 'JESSICA_INTERPRETATION_UNAVAILABLE' }, effects: [], uncertainty: [], pendingContext: null };
+  const settled = settleNativeDomainCompletion(last
+    ? { ...native, ...last, preceding: observations.slice(0, -1), knownFacts }
+    : { ...native, noTools: true, knownFacts });
+  const result = createCompletionDomainResultV3(settled.record, settled.authority, { expectedRunId: input.binding.runId });
+  return { completion: settled.record, authority: settled.authority, effects: result.effects,
+    ...proposal && witness && settled.record.completion.outcome === 'NORMAL' &&
+      settled.record.userResponse.state === 'unavailable' ? { witness } : {} };
 }
 
 /** Domain normalization and effect ownership stay here; the existing Completion

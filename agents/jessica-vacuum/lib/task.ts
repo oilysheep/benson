@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { assertInvocationCurrent } from '../../../integrations/openclaw/benson-routing/core/invocation.js';
 import Type from 'typebox';
-import { object, decode, fail, freeze, boundedCopy, assertion } from '../../../integrations/openclaw/benson-routing/core/value.js';
+import { object, decode, fail, freeze, boundedCopy, assertion, TextSchema, nullable } from '../../../integrations/openclaw/benson-routing/core/value.js';
 import { isDeepStrictEqual } from 'node:util';
 import type { GrantedSourceDependencies } from '../../../integrations/openclaw/benson-routing/core/request-control.js';
 import type { DomainNotification, SourceInput, NoRunOutcome } from '../../../integrations/openclaw/benson-routing/core/contracts.js';
@@ -11,10 +11,10 @@ import { createSourceAdmissionController, NATIVE_READ_ADMISSION_VERSION, type So
 import { TaskEnvelopeSchema, type TaskEnvelope, type ConsumedPending, type AnyDomainResult, type NativeDispatchReadAdmission, type NativeActionOutcome } from '../../../integrations/openclaw/benson-routing/core/contracts.js';
 import { reconstructDomainPending, createCurrentRequestContext, type CurrentRequestEvidence, type NativeCurrentInputEvidence, ingressTextHash, type ConversationCutoff, type CurrentRequestProjection } from '../../../integrations/openclaw/benson-routing/core/conversation-context.js';
 import { validateTaskEnvelope } from '../../../integrations/openclaw/benson-routing/core/task-envelope.js';
-import { readDomainFactsData, withDomainPending } from '../../../integrations/openclaw/benson-routing/core/domain-result.js';
+import { readDomainFactsData, withDomainPending, validateDomainResultEnvelope } from '../../../integrations/openclaw/benson-routing/core/domain-result.js';
 import { createNoRunDomainResult, NATIVE_READ_OUTCOME_VERSION, RESPONSE_CONTRACT_VERSION } from '../../../integrations/openclaw/benson-routing/core/envelope.js';
 import { controlReadResponse, controlActionResponse, controlNotificationResponse } from '../../../integrations/openclaw/benson-routing/core/response-control.js';
-import { renderJessicaReadText, renderJessicaStartText, renderJessicaCompletionText, startRoomLabels } from './presentation.js';
+import { renderJessicaReadText, renderJessicaStartText, renderJessicaCompletionText, renderRoomQuestion, interpretationUnavailable, startRoomLabels } from './presentation.js';
 import { validateResult, type Observation, type Result } from './results.js';
 import { changedFields } from './verification.js';
 import { IdentitySchema, parseExecuteRequest, type Preferences, type RoomProfile, type ExecuteRequest } from './schemas.js';
@@ -47,9 +47,11 @@ export function jessicaCurrentRead(text: string) {
 // The original message must be fully consumed. A missing or ambiguous token never
 // downgrades an override to an ordinary clean.
 const prefix = /^(?:(?:jessica|ג['׳]?סיקה)[, ]+)?(?:(?:please|בבקשה) )?(clean|vacuum and mop|mop after vacuum|vacuum|mop|נקה|נקי|תנקי|תנקה|שאבי|תשאבי|שטפי|תשטפי) (?:the |את )?(.+)$/iu;
+const sendJessica = /^(?:בבקשה )?שלחי? את ג['׳]?סיקה (.+)$/u;
+const commandText = (text: string) => text.trim().toLowerCase().replace(/\s+/gu,' ').replace(/[.!]$/u,'');
 function cleaningCommand(text: string) {
-  const input = text.trim().toLowerCase().replace(/\s+/gu,' ').replace(/[.!]$/u,'');
-  const send = /^(?:בבקשה )?שלחי? את ג['׳]?סיקה (.+)$/u.exec(input);
+  const input = commandText(text);
+  const send = sendJessica.exec(input);
   if (!send) return prefix.exec(input);
   const clean = /^ל(נקות|שאוב|שטוף) (.+)$/u.exec(send[1]!);
   if (clean) return prefix.exec((clean[1] === 'שאוב' ? 'שאבי ' : clean[1] === 'שטוף' ? 'שטפי ' : 'נקי ') + clean[2]);
@@ -69,11 +71,7 @@ export function cleaningControl(text: string) {
   if (/^(?:חזרי|חזור|תחזרי|תחזור|(?:החזר|תחזיר|שלח) את ג['׳]?סיקה|(?:החזר|תחזיר) אותה) ל(?:עמדה|בסיס|עמדת ה?טעינה)$/u.test(destination)) return 'dock';
   return null;
 }
-// A malformed send verb can only ask for clarification, never select an action.
-function unclearSend(text: string) {
-  return /^(?:בבקשה )?של[א-ת]*\s+(?:את\s+)?ג['׳]?סיקה\s+ל(?:נקות|שאוב|שטוף)\s+/u.test(text.trim());
-}
-export function isJessicaRoomActionRequest(text: string): boolean { return !!cleaningControl(text) || !!cleaningCommand(text) || unclearSend(text); }
+export function isJessicaRoomActionRequest(text: string): boolean { return !!cleaningControl(text) || !!cleaningCommand(text); }
 const modes = new Map<string, NonNullable<RoomProfile['mode']>>([
   ...['vacuum', 'vacuum only', 'שאיבה', 'שאיבה בלבד', 'שאבי', 'תשאבי'].map(v => [v, 'sweeping'] as const),
   ...['mop', 'mop only', 'שטיפה', 'שטיפה בלבד', 'שטפי', 'תשטפי'].map(v => [v, 'mopping'] as const),
@@ -112,12 +110,11 @@ function parsePreferences(input: string): Partial<Preferences> {
   }
   return values;
 }
+const roomSeparator = /\s*,\s*(?:and )?|\s+and\s+|\s+ו(?:את )?/u;
+const withoutArticle = (item: string) => item.replace(/^(?:the |את )/u,'');
 export function resolveJessicaRoomAction(registry: Registry, text: string) {
   const match = cleaningCommand(text);
-  if (!match) {
-    if (unclearSend(text)) deny('CLEANING_UNCLEAR', 'input', 'Cleaning directive needs clarification');
-    return fail('jessica_action_request_unsupported');
-  }
+  if (!match) return fail('jessica_action_request_unsupported');
   const save = /(?:,? (?:and save settings|and save as default|ושמור כברירת מחדל|ושמרי כברירת מחדל))$/u;
   const lifetime = save.test(match[2]!) ? 'persistent' : 'temporary';
   let body = match[2]!.replace(save,'');
@@ -138,8 +135,8 @@ export function resolveJessicaRoomAction(registry: Registry, text: string) {
   const then = /(?:,?\s+)(?:(?:and )?then|ואז|ואחר כך)\s+/u;
   const ordered = then.test(targets);
   if (ordered) prefs.ordered = true;
-  const pieces = home ? [] : targets.split(ordered ? then : /\s*,\s*(?:and )?|\s+and\s+|\s+ו(?:את )?/u)
-    .map(item => item.replace(/^(?:the |את )/u,'').split(/\s*:\s*/u));
+  const pieces = home ? [] : targets.split(ordered ? then : roomSeparator)
+    .map(item => withoutArticle(item).split(/\s*:\s*/u));
   if (pieces.some(p => p.length > 2 || !p[0] || p[1] === '')) deny('CLEANING_UNCLEAR', 'input', 'Invalid room selection');
   const rooms = home ? [] : resolveRooms(registry, pieces.map(p => p[0]!));
   if (!reviewedRooms(registry, rooms)) deny('ROOM_DISABLED', 'resolution', 'Room not reviewed');
@@ -150,10 +147,13 @@ export function resolveJessicaRoomAction(registry: Registry, text: string) {
   }
   const hasSettings = Object.keys(prefs).length > 1;
   if (!hasSettings && lifetime === 'persistent') deny('SETTING_UNCLEAR', 'input', 'Missing setting');
+  return cleaningAction(rooms, home, hasSettings ? prefs : undefined);
+}
+function cleaningAction(rooms: ReturnType<typeof resolveRooms>, home: boolean, preferences?: Preferences) {
   const request = parseExecuteRequest({ operation: 'clean', target: home ? { kind: 'home' } :
-    { kind: 'rooms', rooms: rooms.map(room => room.slug) }, ...(hasSettings ? { preferences: prefs } : {}) }) as Extract<ExecuteRequest,{operation:'clean'}>;
+    { kind: 'rooms', rooms: rooms.map(room => room.slug) }, ...(preferences ? { preferences } : {}) }) as Extract<ExecuteRequest,{operation:'clean'}>;
   const target = home ? 'home' : rooms.map(room => room.slug).join('.');
-  return { request, rooms, target: hasSettings || rooms.length > 1 ? createHash('sha256').update(JSON.stringify(request)).digest('hex') : target };
+  return { request, rooms, target: preferences || rooms.length > 1 ? createHash('sha256').update(JSON.stringify(request)).digest('hex') : target };
 }
 function resolveAction(registry: Registry, text: string) {
   const control = cleaningControl(text);
@@ -161,6 +161,158 @@ function resolveAction(registry: Registry, text: string) {
     : resolveJessicaRoomAction(registry, text);
 }
 export type JessicaAction = ReturnType<typeof resolveAction>;
+
+// A partial v6 report describes meaning only. Closed fields and complete
+// source coverage keep target, constraints and unresolved text distinguishable.
+export const JessicaMeaningSchema = object({
+  operation: nullable(Type.Enum(['clean','pause','dock','status','rooms','capabilities','maintenance','statistics'])),
+  data: object({
+    decision: Type.Enum(['request','read','clarify_room','unsupported','no_action']),
+    parts: Type.Array(object({ role: Type.Enum(['directive','room','constraint','unresolved','join']), text: TextSchema }),
+      { minItems: 1, maxItems: 32 }),
+  }),
+});
+export type JessicaMeaning = Type.Static<typeof JessicaMeaningSchema>;
+
+// The semantic decision can resolve the action word inside an affirmative
+// send directive. The host independently bounds the entire object of that
+// directive. A model-chosen span cannot consume a modifier or part of a room.
+function directedRooms(registry: Registry, text: string) {
+  const clause = sendJessica.exec(commandText(text))?.[1];
+  const boundary = clause?.indexOf(' ') ?? -1;
+  if (!clause?.startsWith('ל') || boundary < 2) return null;
+  // Check the original word before alias normalization could fold separators.
+  const term = clause.slice(1, boundary);
+  if ([...term].some(letter => letter < 'א' || letter > 'ת') ||
+      registry.aliasOwners[term] || modes.has(term) || suction.has(term)) return null;
+  return resolveRooms(registry, clause.slice(boundary + 1).split(roomSeparator).map(withoutArticle));
+}
+
+/** Consume the bound interpretation once. The child has no action tool.
+ * Only quoted room references can become targets. All device identifiers,
+ * scope decisions and permission checks stay with the ordinary executor. */
+function resolveJessicaMeaning(result: AnyDomainResult, witness: Result, source: CurrentRequestProjection,
+  registry: Registry, now: Date): JessicaAction | AnyDomainResult {
+  if (result.executionMode !== 'agentic' || result.outcome.status !== 'partial' || result.facts.verified !== false ||
+      result.effects.status !== 'none' || result.evidence.gaps.length || result.content?.state !== 'unavailable')
+    fail('jessica_interpretation_unverified');
+  const { operation, data } = decode(JessicaMeaningSchema, { operation: result.operation, data: result.facts.data }, 'jessica_meaning_invalid');
+  const { decision, parts } = data;
+  const read = validateResult(witness, null, now);
+  const { current, conversation } = source.context;
+  const finish = (value: Result) => {
+    const facts = validateResult(value, null, now);
+    return validateDomainResultEnvelope({ ...result, operation: facts.operation,
+      outcome: { disposition: facts.error ? 'failed' : 'handled', status: facts.status },
+      facts: { data: facts.data, verified: facts.verified, verificationScope: facts.verified ? [facts.operation + '_read'] : [] },
+      warnings: facts.warnings, failures: { domain: facts.error, handling: null },
+      pendingContext: facts.pendingContext && { schemaVersion: 1, value: facts.pendingContext, expiresAt: facts.pendingContext.expiresAt,
+        binding: { requesterId: conversation.requesterId, conversationId: conversation.conversationRef } } });
+  };
+  const reject = (code: string) => finish({ schemaVersion: '1', domain: 'jessica-vacuum', operation,
+    status: 'failure', verified: false, data: null, warnings: [], pendingContext: null,
+    error: { code, stage: 'resolution', message: 'No device command issued', sideEffects: 'none', retryable: false, retryMode: 'none' } });
+  let rest = current.text;
+  for (const part of parts) {
+    if (!rest.startsWith(part.text)) rest = rest.trimStart();
+    if (!part.text.trim() || !rest.startsWith(part.text)) return reject('JESSICA_INTERPRETATION_UNAVAILABLE');
+    rest = rest.slice(part.text.length);
+  }
+  if (rest.trim() || !read.verified || read.status !== 'success' || read.warnings.length)
+    return reject('JESSICA_INTERPRETATION_UNAVAILABLE');
+  if (decision === 'read' && operation === read.operation) return finish(read);
+  if (decision === 'no_action') return reject('NO_ACTION_REQUESTED');
+  if (decision === 'unsupported') return reject('CAPABILITY_UNSUPPORTED');
+  const constrained = parts.some(p => p.role === 'constraint');
+  if (constrained && decision !== 'clarify_room') return reject('CONSTRAINT_UNSUPPORTED');
+  const references = parts.filter(p => p.role === 'room').map(p => p.text);
+  const unresolved = parts.filter(p => p.role === 'unresolved');
+  if (conversation.kind !== 'direct' || parts.filter(p => p.role === 'directive').length !== 1)
+    return reject('JESSICA_INTERPRETATION_UNAVAILABLE');
+  if (decision === 'request' && /\p{Number}/u.test(current.text)) return reject('JESSICA_INTERPRETATION_UNAVAILABLE');
+  if (operation === 'dock' || operation === 'pause') return reject('ACTION_SCOPE_UNCONFIRMED');
+  const inventory = read.data;
+  if (operation !== 'clean' || read.operation !== 'rooms' || !inventory || !('kind' in inventory) ||
+      inventory.kind !== 'rooms' || inventory.mapFingerprint !== registry.mapFingerprint)
+    return reject('JESSICA_INTERPRETATION_UNAVAILABLE');
+  const enabled = inventory.rooms.filter(r => r.enabled && registry.rooms.some(known => known.enabled &&
+    known.slug === r.slug && known.label === r.label && known.segmentId === r.segmentId));
+  if (decision === 'clarify_room' && unresolved.length) {
+    let candidates = enabled.map(({ slug: room, label }) => ({ room, label }));
+    if (unresolved.length === 1) {
+      try { resolveRooms(registry, [unresolved[0]!.text]); }
+      catch (error) {
+        if (!(error instanceof DomainError) || error.stage !== 'resolution') throw error;
+        const choices = error.details.candidates;
+        if (Array.isArray(choices)) candidates = candidates.filter(item => choices.some(c => isDeepStrictEqual(item,c)));
+      }
+    }
+    if (!candidates.length) return reject('JESSICA_INTERPRETATION_UNAVAILABLE');
+    const expiresAt = new Date(now.getTime() + 30 * 60_000).toISOString();
+    const clarificationId = createHash('sha256').update(current.entryId!).digest('hex');
+    return finish({ schemaVersion: '1', domain: 'jessica-vacuum', operation, status: 'clarification_required',
+      verified: false, error: null, warnings: [], data: { question: renderRoomQuestion(candidates, constrained), candidates },
+      pendingContext: { version: '1', clarificationId, expiresAt } });
+  }
+  if (decision !== 'request' || unresolved.length || !references.length ||
+      parts.some((p,i) => p.role === 'join' && (parts[i-1]?.role !== 'room' || parts[i+1]?.role !== 'room' ||
+        (' ' + p.text + ' ').split(roomSeparator).some(s => s.trim()))))
+    return reject('JESSICA_INTERPRETATION_UNAVAILABLE');
+  let rooms: JessicaAction['rooms'];
+  try {
+    rooms = resolveRooms(registry, references);
+    if (!isDeepStrictEqual(rooms,directedRooms(registry,current.text))) return reject('ACTION_SCOPE_UNCONFIRMED');
+  }
+  catch (error) {
+    if (!(error instanceof DomainError) || error.stage !== 'resolution') throw error;
+    return reject('JESSICA_INTERPRETATION_UNAVAILABLE');
+  }
+  if (!reviewedRooms(registry, rooms) || rooms.some(room => !enabled.some(item => item.slug === room.slug)))
+    return reject('JESSICA_INTERPRETATION_UNAVAILABLE');
+  return cleaningAction(rooms, false);
+}
+
+/** A recognized prefix alone cannot resolve a free-form request. A disabled
+ * room or duplicate target is a definite domain constraint, not a syntax miss. */
+export function selectJessicaMode(task: TaskEnvelope, config: unknown) {
+  if (task.version === 1 && config !== undefined) {
+    const read = jessicaCurrentRead(task.request);
+    if (read) return { kind: 'read', read } as const;
+    if (isJessicaRoomActionRequest(task.request)) {
+      const action = selectAction(loadRegistry(config), task.request);
+      if (!('rejection' in action) || ['ROOM_DISABLED', 'DUPLICATE_ROOM', 'SETTING_UNSUPPORTED'].includes(action.rejection.error!.code))
+        return { kind: 'action' } as const;
+    }
+  }
+  return { kind: 'reasoning-required' } as const;
+}
+
+/** Same-invocation v2 covers only the no-effect interpretation decision.
+ * A fresh delegated Run and any later v5 action require their own live guards. */
+export function jessicaReasoningRequired(callId: string, subject: string, task: TaskEnvelope,
+  assertCurrent: () => void, clock: () => Date) {
+  const domain = 'jessica-vacuum';
+  const error = { code: 'JESSICA_INTERPRETATION_UNAVAILABLE', message: 'Domain Run unavailable before launch', retryable: false };
+  const controller = createSourceAdmissionController({ invocation: { callId, domain, subject }, assertCurrent,
+    now: () => clock().getTime(), assertDomainOutcome(outcome) {
+      if (outcome.evidence.facts !== null || !(outcome.disposition === 'reasoning-required' ||
+        outcome.disposition === 'failed' && isDeepStrictEqual(outcome.error, boundedCopy(error)))) fail('jessica_reasoning_disposition');
+    } });
+  const admission = controller.admit({ schemaVersion: NATIVE_READ_ADMISSION_VERSION, kind: 'benson.source-input',
+    domain, scope: 'read', request: task.request });
+  const outcome = controller.validateOutcome(admission, { schemaVersion: admission.schemaVersion, kind: 'benson.no-run',
+    admission: { authorityKind: admission.authority.kind, callId, domain, subject }, disposition: 'reasoning-required',
+    evidence: { ref: null, observedAt: null, freshness: 'unknown', facts: null }, effects: { status: 'none', refs: [] },
+    reconciliation: { required: false, reason: null }, notification: null, error: null });
+  if (outcome.schemaVersion !== 2) fail('jessica_reasoning_disposition');
+  return { reasoning: outcome, unavailableBeforeLaunch() {
+    const response = controlReadResponse({ ...outcome, disposition:'failed', error }, { controller, admission,
+      renderOutcome: () => ({ schemaVersion: RESPONSE_CONTRACT_VERSION, message: interpretationUnavailable }) });
+    return createNoRunDomainResult(response, { controller, admission, language:'he', normalizeFacts: () => ({
+      domain, domainSchemaVersion:'1', operation:null, status:'failure', verified:false, verificationScope:[], data:null,
+      warnings:[], error:{ code:error.code, sideEffects:'none' }, effects:[], uncertainty:[], pendingContext:null }) });
+  } };
+}
 
 /** Only input and room resolution failures are eligible for a no-write reply.
  * No device adapter is constructed for these requests. */
@@ -178,8 +330,10 @@ function selectAction(registry: Registry, text: string) {
 export async function executeJessicaRoomTask(raw: unknown, deps: {
   source: (CurrentRequestEvidence & { readonly cutoff: ConversationCutoff }) | NativeCurrentInputEvidence;
   roster: FamilyRoutes; registryConfig: unknown; policyConfig: unknown;
-  executor: ReturnType<typeof createJessicaExecutor> | ((action: JessicaAction) => ReturnType<typeof createJessicaExecutor>);
+  executor: ReturnType<typeof createJessicaExecutor> | ((action?: JessicaAction) => ReturnType<typeof createJessicaExecutor>);
   readInvocation?: { callId: string; read: ReadDependencies['read'] };
+  /** A partial Completion is evidence for interpretation only. */
+  interpretation?: { inputId: string; result: AnyDomainResult; witness?: Result };
   authority: InvocationAuthority;
   clock?: () => Date;
   /** Private result custody for the native Response owner; never serialized. */
@@ -203,11 +357,15 @@ export async function executeJessicaRoomTask(raw: unknown, deps: {
   const identity = resolveTrustedIdentity({ channel: origin.binding.channel, accountId: origin.binding.accountId,
     to: origin.binding.peerId, senderId: origin.binding.requesterId }, deps.roster);
   const readOperation = task.version === 1 ? jessicaCurrentRead(task.request) : null;
+  const interpretation = deps.interpretation;
+  if (interpretation && (readOperation || task.version !== 1 || interpretation.inputId !== operationInputId(origin)))
+    fail('jessica_action_original_request_mismatch');
+  let access: 'read'|'control' = readOperation || interpretation ? 'read' : 'control';
   const checkRequester = () => {
     const resolved = resolveTrustedIdentity({ channel: origin.binding.channel, accountId: origin.binding.accountId,
       to: origin.binding.peerId, senderId: origin.binding.requesterId }, deps.roster);
     if (!isDeepStrictEqual(resolved, identity)) fail('jessica_action_requester_changed');
-    authorize(policy, resolved, readOperation ? 'read' : 'control');
+    authorize(policy, resolved, access);
   };
   const current = () => {
     deps.authority.signal.throwIfAborted(); assertInvocationCurrent(deps.authority);
@@ -235,7 +393,34 @@ export async function executeJessicaRoomTask(raw: unknown, deps: {
     deps.retainResult?.(retained);
     return result;
   }
-  const selected = selectAction(registry, task.request);
+  let previous: { result: Result; correlation: OperationCorrelation } | null = null;
+  let selected: JessicaAction | ReturnType<typeof selectAction>;
+  if (interpretation) {
+    current();
+    const owner = typeof deps.executor === 'function' ? deps.executor() : deps.executor;
+    previous = await owner.previousAction({ identity, origin, requestEpoch: interpretation.inputId,
+      authority: { signal: deps.authority.signal, assertCurrent: current } });
+    current();
+    if (previous) {
+      const { plan } = previous.correlation;
+      if (plan.operation !== 'clean' || plan.targetKind !== 'rooms' || plan.profile || plan.settings)
+        fail('jessica_action_replay_scope');
+      selected = cleaningAction(resolveRooms(registry, plan.rooms.map(room => room.slug)), false);
+    } else {
+      const meaning = interpretation.result.outcome.status === 'partial'
+        ? resolveJessicaMeaning(interpretation.result, interpretation.witness ?? fail('jessica_interpretation_unverified'), projected, registry, clock())
+        : interpretation.result;
+      if (!('request' in meaning)) {
+        deps.retainResult?.(retained);
+        return meaning;
+      }
+      selected = meaning;
+    }
+    access = 'control';
+    current();
+  } else {
+    selected = selectAction(registry, task.request);
+  }
   const { rooms, target } = selected;
   const request = 'request' in selected ? selected.request : null;
   const control = request && request.operation !== 'clean' ? request.operation : null;
@@ -255,7 +440,14 @@ export async function executeJessicaRoomTask(raw: unknown, deps: {
   const authority = { signal: deps.authority.signal, assertCurrent: () => controller.assertCurrent(admission) };
   let result: Result, correlation: OperationCorrelation | null = null;
   let choices: typeof labels, mapRead: Result | undefined;
-  if ('rejection' in selected) {
+  if (previous) {
+    result = previous.result;
+    correlation = previous.correlation;
+    const retainedFacts = boundedCopy(result);
+    assertEvidence = facts => {
+      if (!isDeepStrictEqual(boundedCopy(facts), retainedFacts)) fail('jessica_action_outcome_mismatch');
+    };
+  } else if ('rejection' in selected) {
     result = selected.rejection;
     // Display only. A new complete request must re-resolve every target.
     if (deps.readInvocation && ['UNKNOWN_ROOM','AMBIGUOUS_ROOM'].includes(result.error!.code)) {
@@ -290,7 +482,10 @@ export async function executeJessicaRoomTask(raw: unknown, deps: {
     (request.operation === 'clean' ? correlation.plan.targetKind !== request.target?.kind || correlation.plan.settings !== null ||
     !isDeepStrictEqual(correlation.plan.profile?.preferences, request.preferences) ||
     !isDeepStrictEqual(correlation.plan.rooms, rooms.map(({ slug, segmentId }) => ({ slug, segmentId }))) : !correlation.plan.controlOf))) fail('jessica_action_correlation_missing');
-  const facts = validateResult(result, correlation?.plan ?? null, clock());
+  // A fresh history lookup proves the original start at its recorded time.
+  // It cannot establish current device status or a new dispatch.
+  const observedAt = previous && data?.observation?.observedAt;
+  const facts = validateResult(result, correlation?.plan ?? null, observedAt ? new Date(observedAt) : clock());
   const outcome = control === 'pause' ? 'paused' : control === 'stop' ? 'stopped' : control === 'dock' ? 'docked' : 'started';
   if (facts.operation !== action.operation || facts.pendingContext !== null || facts.status === 'clarification_required' ||
     (data && (!control && !isDeepStrictEqual(data.rooms, rooms.map(room => room.slug)) || Object.keys(data.appliedSettings).length)) ||
@@ -305,7 +500,7 @@ export async function executeJessicaRoomTask(raw: unknown, deps: {
   expected = freeze({ schemaVersion: 5, kind: 'benson.no-run',
     admission: { authorityKind: 'native-action', requestId: admission.requestId, domain: admission.domain, subject: admission.authority.subject, action },
     disposition: facts.status === 'success' ? 'handled' : possible || reconciliation.required ? 'unresolved' : 'failed',
-    evidence: { ref: data?.operationId ?? admission.requestId, observedAt: data?.observation?.observedAt ??
+    evidence: { ref: data?.operationId ?? admission.requestId, observedAt: previous ? clock().toISOString() : data?.observation?.observedAt ??
       (choices?.length && mapRead?.data && 'observedAt' in mapRead.data ? mapRead.data.observedAt : null),
       freshness: facts.status === 'success' || choices?.length ? 'fresh' : 'unknown', facts },
     effects: { status: effectStatus, refs: effectStatus === 'none' ? [] : [data?.operationId ?? admission.requestId], details },

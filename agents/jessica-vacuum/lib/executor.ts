@@ -30,6 +30,7 @@ interface Dependencies {
 }
 const TIMEOUT: Record<Operation, number> = { clean: CLEAN_START_WINDOW_MS, pause: 30_000, resume: 240_000, stop: 15_000, dock: 240_000 };
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const requestKey = (subject: string, epoch: string) => digest(['jessica-vacuum', subject, epoch]);
 function ordered(value: unknown): unknown {
   if (Array.isArray(value)) return value.map((item: unknown) => ordered(item));
   return plain(value) ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => [k, ordered(v)])) : value;
@@ -79,7 +80,7 @@ export function createJessicaExecutor({ registryConfig, policyConfig, store, dri
     if (origin !== undefined && (operationInputId(origin) !== epoch || origin.binding.channel !== 'whatsapp' || origin.binding.kind !== 'direct')) {
       throw new DomainError('ORIGIN_UNTRUSTED', 'identity', 'Original input and return route are unavailable or mismatched');
     }
-    return { request, key: digest(['jessica-vacuum', auth.subject, epoch]),
+    return { request, key: requestKey(auth.subject, epoch),
       requestHash: digest(ordered(origin === undefined ? request : { request, origin })),
       requesterId: auth.subject, requestEpoch: epoch, origin };
   }
@@ -387,6 +388,25 @@ export function createJessicaExecutor({ registryConfig, policyConfig, store, dri
           !isDeepStrictEqual(ordered(value), ordered(retained))) throw new Error('jessica_operation_evidence_unavailable');
     } };
   }
-  return Object.freeze({ executeWithCompletion, execute: (raw: unknown, context: ExecutionContext) => currentResult(raw, context, false),
+  // Interpretation can change between deliveries of one input. Look up the
+  // original commitment independently of the new proposal, without advancing it.
+  async function previousAction(context: ExecutionContext & { origin: OperationOrigin }) {
+    const subject = authorize(policy, context.identity, 'read').subject;
+    const key = requestKey(subject, operationInputId(context.origin));
+    const guarded = invocationState(context.authority);
+    // Read active first so a concurrent transition to history cannot disappear.
+    const active = await guarded.active(), history = await guarded.history(key);
+    if (!history && active?.requestKey !== key) return null;
+    const prior = history ?? active!;
+    const result = prior.result ?? await pending(guarded, active!);
+    const data = result.data;
+    const correlation = data && 'operationId' in data ? await guarded.correlation(data.operationId) : null;
+    if (!correlation || correlation.owner.requestKey !== key || correlation.owner.requesterId !== subject ||
+        correlation.owner.requestEpoch !== context.requestEpoch || correlation.requestHash !== prior.requestHash ||
+        correlation.planHash !== prior.planHash || !isDeepStrictEqual(correlation.origin,context.origin))
+      throw new Error('jessica_operation_evidence_unavailable');
+    return { result, correlation };
+  }
+  return Object.freeze({ executeWithCompletion, previousAction, execute: (raw: unknown, context: ExecutionContext) => currentResult(raw, context, false),
     reconcile: (raw: unknown, context: ExecutionContext) => currentResult(raw, context, true), state });
 }

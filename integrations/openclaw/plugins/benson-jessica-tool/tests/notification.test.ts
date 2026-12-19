@@ -1,6 +1,7 @@
 import type { OpenClawPluginApi, OpenClawPluginService } from 'openclaw/plugin-sdk/plugin-entry';
 import type { StateRecords, OperationCorrelation } from '../../../../../agents/jessica-vacuum/lib/operation-state.js';
 import type { Policy, Preferences } from '../../../../../agents/jessica-vacuum/lib/schemas.js';
+import type { JessicaMeaning } from '../../../../../agents/jessica-vacuum/lib/task.js';
 import { decode, plain } from '../../../benson-routing/core/value.js';
 import assert from 'node:assert/strict';
 import test, { after, type TestContext } from 'node:test';
@@ -25,6 +26,7 @@ assert(plain(nativeStore) && typeof nativeStore.createPluginStateKeyedStore === 
 const { createPluginStateKeyedStore } = nativeStore;
 const { createRoutingEntry } = await import('../../../benson-routing/src/index.js');
 const { currentNativeTurn } = await import('../../../benson-routing/adapters/openclaw/response.js');
+const { unitToolEvidence } = await import('../../../benson-routing/tests/fixtures/tool-evidence.js');
 const { createReminderTaskToolFactory } = await import('../../benson-reminder-tool/src/tool.js');
 const { loadIdentityContract } = await import('../../../../../agents/reminder-service/lib/identity.js');
 const { default: shippedEntry, createJessicaToolEntry } = await import('../src/index.js');
@@ -62,7 +64,15 @@ type Grant = { authorityRef: string; authorityRevision: string; expiresAt: numbe
 type Config = { completionAuthority?: { subject: string; sourceRef: string; notify: Grant; reconcile?: Grant; family?: { subject: string; notify: Grant; reconcile: Grant }[] } };
 type Session = { correlation: Extract<OperationCorrelation,{version:'2'}>; segment: number; dispatchedAt: string; published?: boolean; startAt?: string };
 type Fields = Record<string, unknown>;
-type Controls = { controlFault?: 'missing' | 'replacement' | 'expire'; lockedRoute?: boolean; resetRoute?: boolean; editBetweenWrites?: boolean; loseRestoreAck?: boolean; editDuringRestore?: boolean; ready: boolean | 'stale' | 'revoke-during-read'; proof: boolean; duringRead?: () => void; duringDock?: () => void; duringStop?: () => void; historyOffset?: number } &
+type ChildReply = { read: string; report: unknown; extraRead?: string };
+function proposal(read: string, operation: JessicaMeaning['operation'], decision: JessicaMeaning['data']['decision'],
+  ...parts: [JessicaMeaning['data']['parts'][number]['role'],string][]): ChildReply {
+  return { read, report: { schemaVersion:6, kind:'domain-task', facts:{ domain:'jessica-vacuum', domainSchemaVersion:'1',
+    operation, status:'partial', verified:false, verificationScope:[], data:{ decision, parts:parts.map(([role,text])=>({role,text})) },
+    warnings:[], error:null, effects:[], uncertainty:[], pendingContext:null },
+    userResponse:{state:'unavailable',reason:{code:'DOMAIN_RENDERING_REQUIRED',detail:'Render verified domain facts.'}} } };
+}
+type Controls = { loseStartAck?: boolean; controlFault?: 'missing' | 'replacement' | 'expire'; lockedRoute?: boolean; resetRoute?: boolean; editBetweenWrites?: boolean; loseRestoreAck?: boolean; editDuringRestore?: boolean; ready: boolean | 'stale' | 'revoke-during-read'; proof: boolean; duringRead?: () => void; duringDock?: () => void; duringStop?: () => void; historyOffset?: number } &
   Partial<Record<'omitTaskEvents' | 'resetProgress' | 'remapRoom' | 'extraRow' | 'rewriteRow' | 'republish' | 'omitDock' | 'dockFirst' | 'sensorTimeout', boolean>> &
   Partial<Record<'progressFields' | 'returningFields' | 'dockFields' | 'terminalFields' | 'rowFields',Fields>> &
   { sensors?: Fields[] };
@@ -159,18 +169,54 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
     authorityRef:'offline-read',authorityRevision:'1',expiresAt,...warnings==='notify'?{faultNotify:{
       subject:'oren',authorityRef:'offline-fault',authorityRevision:'1',expiresAt}}:{}}} : {};
   let eventBinding:unknown;
-  const cfg = { plugins: { enabled: true, allow: ['whatsapp', 'benson-routing', id], load: { paths: [provider, pluginRoot] },
+  const cfg = { agents:{entries:{'jessica-vacuum':{workspace:dir,agentDir:join(dir,'agent')}}},
+    plugins: { enabled: true, allow: ['whatsapp', 'benson-routing', id], load: { paths: [provider, pluginRoot] },
     entries: { 'benson-routing':{enabled:true,config:routingConfig}, whatsapp: { enabled: true, config: { dir, expectedPeer } }, [id]: { enabled: true, config: pluginConfig } } }, channels: { whatsapp: { enabled: true } } };
   let publishedConfig = cfg;
   function publish(change: (entry: {config: Config}) => void) { const next = structuredClone(publishedConfig); change(next.plugins.entries[id]! as {config: Config}); publishedConfig = next; }
+  // Stand in only for the native model and sealed observation ports. The
+  // registered child read, collector, Completion and effect path are real.
+  type Child = {agentId:string;runId:string;sessionKey:string;sessionId:string};
+  const runs: string[] = [];
+  let childReply: ChildReply | undefined, original: string, observerUnavailable = false;
+  let runEmbeddedAgent: (params: Child & {prompt:string; requesterDelegation:Fields;sessionPersistence:string}) => Promise<void>;
+  const observeExecution: NonNullable<Host['observeExecution']> = async (key, assertCurrent) => {
+    if (observerUnavailable) throw Error('offline observer unavailable');
+    let child: Child, evidence: ReturnType<typeof unitToolEvidence>, text:string;
+    runEmbeddedAgent = async ({prompt, requesterDelegation, sessionPersistence, agentId, runId, sessionKey, sessionId}) => {
+      assert(childReply); assertCurrent();
+      assert.equal(JSON.parse(prompt).request, original);
+      assert.equal(sessionPersistence,'detached'); assert.equal(key,sessionKey); assert(!runs.includes(runId));
+      runs.push(runId);
+      child = {agentId,runId,sessionKey,sessionId};
+      const ctx = {...child,delegatedRequester:{...requesterDelegation,child},assertInvocationCurrent:assertCurrent};
+      assert.equal(tools.get('jessica_execute').create(ctx),null);
+      const name = 'jessica_read', calls = [], operations = [childReply.read];
+      if (childReply.extraRead) operations.push(childReply.extraRead);
+      for (const [index,operation] of operations.entries()) {
+        const callId = 'read-'+runId+'-'+index;
+        const value = await tools.get(name).create(ctx).execute(callId,{operation},lifetime.signal);
+        calls.push({tool:{callId,name},after:{value}});
+      }
+      evidence = unitToolEvidence({binding:child,preceding:calls},(_,index)=>({operation:operations[index]}));
+      text = JSON.stringify(childReply.report);
+    };
+    return { async waitForSettlement() {}, inspectIdentity(runId) { assert.equal(runId,child.runId); return child; },
+      evidence() { assertCurrent(); return evidence; },
+      terminal(runId) { return {runId,sessionKey:key,sessionId:child.sessionId,success:true,
+        messages:[{role:'assistant',stopReason:'stop',content:[{type:'text',text}]}]}; },
+      close() { assertCurrent(); }, dispose() {} };
+  };
   const api = { config: cfg, get pluginConfig() { return publishedConfig.plugins.entries[id]?.config; }, registrationMode: 'full', logger,
-    lifecycle: { signal: lifetime.signal, onDispose(fn: () => void) { lifetime.signal.addEventListener('abort', fn, { once: true }); } },
+    lifecycle: { signal: lifetime.signal, runInBackgroundContext: (run:()=>unknown) => run(),
+      onDispose(fn: () => void) { lifetime.signal.addEventListener('abort', fn, { once: true }); } },
     resolvePath(path: string) {
       if (path.endsWith('manifest.json')) return resolve('integrations/openclaw/patches/tool-execution-receipts/manifest.json');
       if (path.endsWith('registry.v1.json')) return profile || home || stopTrial || reviewedSet ? join(dir,'registry.v1.json') : resolve('agents/jessica-vacuum/config/registry.v1.json');
       assert(['recipients.json', 'policy.v2.json'].includes(basename(path))); return join(dir, basename(path));
     },
-    runtime: { config: { current(options?: {clone?: boolean}) { return options?.clone ? structuredClone(publishedConfig) : publishedConfig; } }, state: { openKeyedStore: open }, channel: { runtimeContexts: {
+    runtime: { agent:{resolveAgentTimeoutMs:()=>30_000,runEmbeddedAgent:(params:Parameters<typeof runEmbeddedAgent>[0])=>runEmbeddedAgent(params)},
+      config: { current(options?: {clone?: boolean}) { return options?.clone ? structuredClone(publishedConfig) : publishedConfig; } }, state: { openKeyedStore: open }, channel: { runtimeContexts: {
       get(key:{channelId:string;accountId:string}) { return key.channelId==='ha'?(key.accountId===id?eventBinding:undefined):binding; },
       register({context,channelId}: {context: NonNullable<typeof binding>;channelId:string}) {
         if(channelId==='ha') {assert.equal(eventBinding,undefined);eventBinding=context;return {dispose(){eventBinding=undefined;}};}
@@ -341,6 +387,9 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
         return {accepted:true};
       }
       sessions.push({ correlation: held.correlation, segment, dispatchedAt: iso() });
+      // The action can outlive the inventory's 60s freshness window. A receipt
+      // stays historical evidence and cannot substitute for effect verification.
+      if (controls.loseStartAck) t.mock.timers.tick(61_000);
       if (controls.lockedRoute) updated = iso();
       if (!controls.omitTaskEvents) {
         if (home) serviceFrame('start', {entity_id:entity});
@@ -352,13 +401,16 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
         active_segments: segments, paused: true, cleaning_paused: 0, started: true, running: false, cleaned_area: 0, cleaning_time: 0,
         task_status_device_observation: { value: 0, source_read_at: new Date(Date.now() - 1000).toISOString() } } });
       device.status = { observedAt: iso(), sourceUpdatedAt: iso(), state: 'cleaning', activeSegments: segments, currentSegment: null };
-      device.taskStatus = { state: 'room_cleaning', observedAt: iso(), sourceUpdatedAt: iso() }; return { accepted: true };
+      device.taskStatus = { state: 'room_cleaning', observedAt: iso(), sourceUpdatedAt: iso() };
+      if (controls.loseStartAck) throw Error('lost start acknowledgement');
+      return { accepted: true };
     } };
   };
-  const plugin = useShippedEntry ? shippedEntry : createJessicaToolEntry({ completionIO, deviceFor });
+  const plugin = useShippedEntry ? shippedEntry : createJessicaToolEntry({ completionIO, deviceFor, observeExecution });
   const routing = createRoutingEntry(completionIO);
   routing.register!({...api,pluginConfig:routingConfig} as unknown as OpenClawPluginApi);
   plugin.register!(api as unknown as OpenClawPluginApi);
+  for (const hook of hooks.get('gateway_start') ?? []) hook({}, {abortSignal:lifetime.signal});
   const ctx = { config: {}, stateDir: dir, logger, serviceHealth: {
     reportFailure(error: unknown) { if (warnings === 'notify') notice?.reject(error); serviceFailures.push(error instanceof Error ? error.message : String(error)); nextResult?.reject(error); }, clearFailure() {} } };
   t.after(() => { service?.stop?.(ctx); lifetime.abort(); });
@@ -380,7 +432,13 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
       const toolName = outcome === 'reminder' ? 'reminder_task' : 'jessica_task';
       for (const hook of hooks.get('before_tool_call')) hook({ ...ids, toolName }, ids);
       const context = { ...ids, requesterSenderId: peer,
-        captureRequesterDelegation() { throw Error('unexpected child run'); },
+        captureRequesterDelegation(scope: {tools:string[];signal:AbortSignal;assertSourceCurrent():void}) {
+          assert(childReply || observerUnavailable,'unexpected child run'); assert.deepEqual(scope.tools,['jessica_read']);
+          original = command;
+          return {contract:'openclaw.requester-delegation.v1',parent:{...ids,toolName},
+            requester:{senderId:peer,deliveryContext:{channel:'whatsapp',accountId,to:peer}},
+            signal:scope.signal,assertCurrent:scope.assertSourceCurrent};
+        },
         deliveryContext: { channel: 'whatsapp', accountId, to: peer }, assertInvocationCurrent() {} };
       if (outcome === 'reminder') {
         const native = currentNativeTurn(api as unknown as OpenClawPluginApi,context);
@@ -407,6 +465,10 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
       if (outcome === 'tool-error') await assert.rejects(execute(), /offline state unavailable/);
       else {
         const raw = await execute();
+        if (childReply) {
+          assert.equal(raw.details.executionMode,observerUnavailable ? 'deterministic' : 'agentic');
+          childReply = undefined;
+        }
         if (outcome === 'status') {
           assert.equal(raw.details.operation, 'status');
           assert.equal(raw.details.effects.status, 'none');
@@ -415,6 +477,7 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
         } else {
           assert.equal(raw.details.facts.verified, false);
           assert.equal(raw.details.effects.status, outcome);
+          if (outcome === 'possible') assert.equal(raw.details.effects.reconciliation.required,true);
         }
       }
       for (const hook of hooks.get('agent_end')) hook({ success: mainSuccess }, ids);
@@ -512,7 +575,8 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
     t.mock.timers.tick(296);
     stateFrame({ ...dock, last_updated: iso() });
   }
-  return { start, reply, activeTask, dispatched, progressMinute, terminal, event, stateFrame, repeatDock, get restores() { return restores; }, retouch() { wetAt = iso(); }, sessions, taskFrame, serviceFrame, get messages() { return messages(); }, lookup, controls, publish, calls, serviceFailures,
+  return { start, reply, runs, child(value:ChildReply) { childReply=value; }, disableObserver() { observerUnavailable=true; },
+    activeTask, dispatched, progressMinute, terminal, event, stateFrame, repeatDock, get restores() { return restores; }, retouch() { wetAt = iso(); }, sessions, taskFrame, serviceFrame, get messages() { return messages(); }, lookup, controls, publish, calls, serviceFailures,
     ha, get statusReads() { return statusReads; },
     loseState() { api.runtime.state.openKeyedStore = () => { throw Error('offline state unavailable'); }; },
     historyAvailability(available: boolean, at = iso()) {
@@ -540,6 +604,176 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
     revokeNotify() { writePolicy({ ...policy, rules: policy.rules.filter(rule => rule.actionClass !== 'notify') }); } };
 }
 
+// Replay the two original TaskEnvelope texts and the blind Hebrew model's
+// reports. A free fixture can verify a start. A second request cannot take over.
+test('semantic recovery of an ambiguous WhatsApp request keeps ambiguity and wetness constraints', async t => {
+  const peer = '+12025550204';
+  const f = await setup(t,{expectedPeer:peer});
+  f.controls.dockFields = profileFixture().attrs;
+  f.child(proposal('rooms','clean','clarify_room',['directive',"לשח את ג'סיקה לנקות את"],
+    ['unresolved','השרותים'],['constraint','בשטיפה'],['constraint','22']));
+  const answer = await f.reply('ambiguous-input',"לשח את ג'סיקה לנקות את השרותים בשטיפה 22",'none',peer);
+  assert.match(answer.text,/התנאים.*לא שלחתי.*בקשה מלאה.*שירותי אורחים/);
+  assert.deepEqual(f.dispatched,[]);
+  assert.equal(f.runs.length,1);
+  await assert.rejects(f.lookup('device:jessica-vacuum'),/missing native state row/);
+});
+test('semantic recovery of a misspelled WhatsApp directive respects an existing owner', async t => {
+  const f = await setup(t);
+  f.controls.dockFields = profileFixture().attrs;
+  const command = "שלח את ג'סיקה למקות שירותי אורחים";
+  const clean = proposal('rooms','clean','request',['directive',"שלח את ג'סיקה למקות"],['room','שירותי אורחים']);
+  f.child(clean);
+  assert.equal((await f.reply('guest-input',command,'verified')).text,startText);
+  const owner = (await f.lookup('device:jessica-vacuum')).resource.owner;
+  assert(owner); assert.equal(f.sessions[0]?.segment,10);
+  f.child(clean);
+  assert.equal((await f.reply('guest-input',command,'verified')).text,startText);
+  assert.deepEqual(f.dispatched,['clean']);
+  f.child({...clean,extraRead:'capabilities'});
+  const busy = await f.reply('another-input',command,'none');
+  assert.match(busy.text,/לא פנויה.*הניקוי הקודם/);
+  assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,owner);
+  assert.deepEqual(f.dispatched,['clean']); assert.equal(f.runs.length,3);
+});
+
+test('semantic recovery retains the prior effect when the same input returns a different report or cannot launch', async t => {
+  const f = await setup(t);
+  f.controls.dockFields = profileFixture().attrs;
+  const command = "שלח את ג'סיקה למקות שירותי אורחים";
+  f.child(proposal('rooms','clean','request',['directive',"שלח את ג'סיקה למקות"],['room','שירותי אורחים']));
+  assert.equal((await f.reply('same-input',command,'verified')).text,startText);
+  t.mock.timers.tick(65_000);
+  for (const changed of [proposal('capabilities',null,'no_action',['directive',command]), {read:'rooms',report:{}}]) {
+    f.child(changed);
+    assert.equal((await f.reply('same-input',command,'verified')).text,startText);
+  }
+  f.disableObserver();
+  assert.equal((await f.reply('same-input',command,'verified')).text,startText);
+  assert.equal(f.runs.length,3);
+  f.loseState();
+  assert.match((await f.reply('same-input',command,'tool-error')).text,/ייתכן/);
+  assert.deepEqual(f.dispatched,['clean']);
+});
+
+test('semantic recovery rejects an opaque directive masking a larger room, extra scope or negation', async t => {
+  const f = await setup(t,{room:'kitchen'});
+  f.controls.dockFields = profileFixture().attrs;
+  for (const directive of ['נא לנקות את פינת הישיבה ב', 'אל תבקש מג׳סיקה לנקות את ה',
+    "שלח את ג'סיקה לנקות את הסלון וגם את ה", "שלח את ג'סיקה לנקות פעמיים את ה",
+    "שלח את ג'סיקה לסלון את ה", "שלח את ג'סיקה לשטיפה את ה",
+    "שלח את ג'סיקה לסלון, ", "שלח את ג'סיקה לשטיפה, ", "שלח את ג'סיקה לסלון/מסדרון "]) {
+    f.child(proposal('rooms','clean','request',['directive',directive],['room','מטבח']));
+    const answer = await f.reply('scope-'+f.messages.length,directive+'מטבח','none');
+    assert.doesNotMatch(answer.text,/התחלתי/);
+  }
+  assert.deepEqual(f.dispatched,[]);
+  await assert.rejects(f.lookup('device:jessica-vacuum'),/missing native state row/);
+});
+
+test('semantic recovery cannot turn arbitrary text into a control of an active cleaning', async t => {
+  const f = await setup(t);
+  await f.start('owned-cleaning');
+  f.activeTask();
+  const question = 'כמה זמן נשאר עד לסיום?';
+  for (const operation of ['pause','dock'] as const) {
+    f.child(proposal('capabilities',operation,'request',['directive',question]));
+    const answer = await f.reply('control-'+operation,question,'none');
+    assert.match(answer.text,/לא שלחתי/);
+  }
+  assert.deepEqual(f.dispatched,['clean']);
+});
+
+test('semantic recovery cannot substitute a proposal for current start authority', async t => {
+  const f = await setup(t);
+  f.controls.dockFields = profileFixture().attrs;
+  f.controls.duringRead = f.withdrawInPlace;
+  f.child(proposal('rooms','clean','request',['directive',"שלח את ג'סיקה למקות"],['room','שירותי אורחים']));
+  const answer = await f.reply('withdraw',"שלח את ג'סיקה למקות שירותי אורחים",'none');
+  assert.match(answer.text,/לא שלחתי/);
+  assert.equal(f.runs.length,1);
+  assert.deepEqual(f.dispatched,[]);
+  await assert.rejects(f.lookup('device:jessica-vacuum'),/missing native state row/);
+});
+
+test('semantic recovery cannot launch without observation and reports no dispatch', async t => {
+  const f = await setup(t);
+  f.disableObserver();
+  f.child(proposal('rooms','clean','request',['directive','נא לנקות את'],['room','שירותי אורחים']));
+  const answer = await f.reply('unavailable-child','נא לנקות את שירותי אורחים','none');
+  assert.match(answer.text,/פירוש.*לא שלחתי/);
+  assert.equal(f.runs.length,0);
+  assert.deepEqual(f.dispatched,[]);
+});
+
+test('semantic recovery never promotes an invalid report, a partial quote or an unrelated read to a start', async t => {
+  const f = await setup(t);
+  f.controls.dockFields = profileFixture().attrs;
+  const original = 'נא לנקות את שירותי אורחים';
+  const valid = proposal('rooms','clean','request',['directive','נא לנקות את'],['room','שירותי אורחים']);
+  for (const [command,reply] of [
+    [original,{read:'rooms',report:{status:'success',verified:true}}],
+    [original,{...valid,report:{...valid.report as Fields,authority:'forged'}}],
+    [original,{...valid,read:'status'}],
+    [original,proposal('rooms','clean','request',['directive','נא לנקות את'],['room','המטבח'])],
+    [original+' וגם את המטבח',valid],
+    [original+' בשטיפה 22',valid],
+    [original,proposal('rooms','clean','request',['directive','נא לנקות את שירותי אורחים'])],
+  ] as const) {
+    f.child(reply);
+    const answer = await f.reply('bad-proposal-'+f.messages.length,command,'none');
+    assert.match(answer.text,/לא שלחתי/);
+    assert.doesNotMatch(answer.text,/התחלתי|ייתכן|docked/);
+  }
+  assert.deepEqual(f.dispatched,[]);
+  await assert.rejects(f.lookup('device:jessica-vacuum'),/missing native state row/);
+});
+
+test('semantic recovery preserves a possible dispatch and its reconciliation fence', async t => {
+  const f = await setup(t);
+  f.controls.dockFields = profileFixture().attrs;
+  f.controls.loseStartAck = true;
+  const command = "שלח את ג'סיקה למקות שירותי אורחים";
+  f.child(proposal('rooms','clean','request',['directive',"שלח את ג'סיקה למקות"],['room','שירותי אורחים']));
+  const answer = await f.reply('unknown-start',command,'possible');
+  assert.match(answer.text,/ייתכן.*לא א/);
+  f.child({read:'rooms',report:{}});
+  assert.match((await f.reply('unknown-start',command,'possible')).text,/ייתכן.*לא א/);
+  assert.deepEqual(f.dispatched,['clean']);
+  assert((await f.lookup('device:jessica-vacuum')).resource.owner);
+});
+
+for (const [room,command,directive,label,segment] of [
+  ['kitchen','תוכלי בבקשה להעביר ניקוי במטבח','תוכלי בבקשה להעביר ניקוי ב','מטבח',12],
+  ['living_room','בנסון, שהרובוטית תעשה סיבוב ניקיון בסלון','בנסון, שהרובוטית תעשה סיבוב ניקיון ב','סלון',8],
+  ['kitchen',"שלצאת ג'סיקה לנקות את המטבח","שלצאת ג'סיקה לנקות את ה",'מטבח',12],
+] as const) test('semantic recovery needs an independent directive before starting for '+command, async t => {
+  const f = await setup(t,{room});
+  f.controls.dockFields = profileFixture().attrs;
+  f.child(proposal('rooms','clean','request',['directive',directive],['room',label]));
+  assert.match((await f.reply('new-request',command,'none')).text,/לא שלחתי.*הוראה מפורשת/);
+  assert.deepEqual(f.dispatched,[]);
+  const confirmation = await f.reply('explicit-request','נקי את ה'+label,'verified');
+  assert.equal(confirmation.text,'התחלתי לנקות את ה'+label+'.');
+  assert.equal(f.sessions[0]?.segment,segment);
+  assert.deepEqual(f.dispatched,['clean']); assert.equal(f.runs.length,1);
+});
+
+test('semantic recovery distinguishes negation, ambiguity, repeats and a battery question', async t => {
+  const f = await setup(t);
+  f.controls.dockFields = {...profileFixture().attrs,battery:95};
+  f.child(proposal('capabilities',null,'no_action',['directive','אל תבקש מג׳סיקה לנקות את ה'],['room','מטבח']));
+  assert.match((await f.reply('negated','אל תבקש מג׳סיקה לנקות את המטבח','none')).text,/לא שלחתי/);
+  f.child(proposal('rooms','clean','clarify_room',['directive','בבקשה לנקות את'],['unresolved','השירותים']));
+  assert.match((await f.reply('ambiguous','בבקשה לנקות את השירותים','none')).text,/בקשה מלאה.*שירותי אורחים/);
+  f.child(proposal('rooms','clean','request',['directive','תוכלי בבקשה לנקות את ה'],['room','מטבח'],['constraint','פעמיים']));
+  assert.match((await f.reply('repeats','תוכלי בבקשה לנקות את המטבח פעמיים','none')).text,/התנאים.*לא שלחתי/);
+  const battery = 'כמה כוח נשאר לג׳סיקה בסוללה?';
+  f.child(proposal('status','status','read',['directive',battery]));
+  assert.match((await f.reply('battery',battery,'verified')).text,/95%/);
+  assert.deepEqual(f.dispatched,[]); assert.equal(f.runs.length,4);
+});
+
 test('private cleaning directives reach one offline WhatsApp receipt each without dropping settings', async t => {
   const f = await setup(t, { room: 'kitchen' });
   assert.equal((await f.reply('chat', 'שלום', 'chat')).text, 'שלום!');
@@ -547,13 +781,19 @@ test('private cleaning directives reach one offline WhatsApp receipt each withou
     () => [{isFallbackNotice:true,text:'model transition'},{text:'untrusted answer'}]);
   assert.equal(reminder.text,'לא נמצאו תזכורות הנגישות לך.');
   assert.match((await f.reply('unavailable', 'נקי את המטבח', 'model-error')).text, /לא הצלחתי/);
+  f.controls.dockFields = profileFixture().attrs;
+  for (const [directive,modifier] of [
+    ['של את גסיקה לנקות את','במסלול מהיר שטיפה בלבד 15'],
+    ['שלח את גסיקה לנקות את','במסלול מהיר, שטיפה בלבד, 15'],
+    ['שלח את גסיקה לנקות את','בשאיבה חלה'],
+  ] as const) {
+    f.child(proposal('rooms','clean','request',['directive',directive],['room','המטבח'],['constraint',modifier]));
+    const answer = await f.reply('modified-'+f.messages.length, directive+' המטבח '+modifier,'none');
+    assert.match(answer.text,/התנאים.*לא שלחתי/);
+  }
   for (const [request, expected] of [
-    ['של את גסיקה לנקות את המטבח במסלול מהיר שטיפה בלבד 15', /\?$/],
-    ['שלח את גסיקה לנקות את המטבח במסלול מהיר, שטיפה בלבד, 15', /\?$/],
     ['שלח את ג׳סיקה לנקות את המטבח במסלול מהיר, שטיפה בלבד, רטיבות 15', /לא.*זמינ/],
-    ['שלח את גסיקה לנקות את המטבח בשאיבה חלה', /שאיבה.*\?$/],
     ['שלח את גסיקה לשאוב את הסלון שאיבה בינונית', /לא.*זמינ/],
-    ["שלצאת ג'סיקה לנקות את המטבח", /\?$/],
   ] as const) {
     const answer = await f.reply('message-' + f.messages.length, request, 'none');
     assert.match(answer.text, expected);
@@ -879,9 +1119,12 @@ test('private Jessica inventory reads keep map, availability and lifetime limits
     {...sensor('total_cleaning_time','2'),attributes:{unit_of_measurement:'h'}}];
   const rooms = await f.reply('rooms','אילו חדרים ג׳סיקה יכולה לנקות?', 'verified');
   assert.match(rooms.text,/מסדרון.*מטבח/);
+  const clarify = proposal('rooms','clean','clarify_room',['directive','נקי את'],['unresolved','החדר']);
+  f.child(clarify);
   const partial = await f.reply('ambiguous','נקי את החדר','none');
   assert.match(partial.text,/חדר הראל.*חדר טל/);
   assert.doesNotMatch(partial.text,/מטבח/);
+  f.child(proposal('rooms','clean','clarify_room',['directive','Clean'],['room','hallway'],['join','and'],['unresolved','Room 17']));
   const mixed = await f.reply('unknown','Clean hallway and Room 17','none');
   assert.match(mixed.text,/בקשה מלאה.*מסדרון.*מטבח/);
   assert.doesNotMatch(mixed.text,/Room 17|התחלתי/);
@@ -896,6 +1139,7 @@ test('private Jessica inventory reads keep map, availability and lifetime limits
   assert.match(totals.text,/^סך הכול 45 ניקויים, 340 מ״ר, זמן הניקוי לא זמין\. לפי/);
   f.controls.dockFields = {...attrs, selected_map_id:9};
   assert.match((await f.reply('stale-map','אילו חדרים ג׳סיקה יכולה לנקות?', 'none')).text,/לא הצלחתי/);
+  f.child(clarify);
   assert.doesNotMatch((await f.reply('stale-room','נקי את החדר','none')).text,/חדר טל/);
   assert.equal(f.statusReads,2);
   assert.deepEqual(f.dispatched,[]);
