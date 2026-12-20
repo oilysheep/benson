@@ -40,6 +40,7 @@ export function fixture(root = '.', clockSource?: () => Date) {
   const request = { operation: 'clean', target: { kind: 'rooms', rooms: [room.slug] } };
   const at = clock().toISOString();
   const evidence: DeviceSnapshot = { map, status: { observedAt: at, sourceUpdatedAt: at, state: 'docked', activeSegments: [], currentSegment: null },
+    taskDevice: { value: 0, sourceReadAt:at },
     taskStatus: { state: 'completed', observedAt: at, sourceUpdatedAt: at }, taskId: null, taskScope: null, settings: {}, settingSources: null, error: null };
   const core = createDomainCore(registry, policy), plan = core.prepareExecute(request, identity, evidence, clock());
   const intent: Intent = { version: '1', requestKey: 'key', requestHash: 'request-hash', planHash: 'plan-hash', requestEpoch: 'epoch', requesterId: 'oren', operationId: 'j4-fixture',
@@ -80,6 +81,7 @@ export function profileFixture(locks = false, f = fixture(), advance = f.tick) {
       const entity_id = path.slice('/api/states/'.length), last_updated = f.clock().toISOString();
       const cleaning = !!attrs.active_segments.length;
       if (entity_id === entity) return { entity_id, last_updated, attributes: { ...structuredClone(attrs),
+        error:'No error',task_status_device_observation:{value:cleaning ? 3 : 0,source_read_at:last_updated},
         ...(cleaning ? { ...activeOptions, current_segment:attrs.active_segments[0] } : {}) }, state: cleaning ? 'cleaning' : 'docked' };
       if (entity_id === 'sensor.jesica_task_status') return { entity_id, last_updated, state: cleaning ? 'room_cleaning' : 'completed' };
       const [state, attributes] = selectors[entity_id]!;

@@ -162,9 +162,9 @@
       },
       "expected": {
         "disposition": "render_candidate",
-        "userVisibleFacts": ["cleaning started", "one requested room"],
-        "exactText": "הניקוי בחדר שביקשת התחיל.",
-        "mustNotClaim": ["cleaning completed", "the room is clean"]
+        "userVisibleFacts": ["cleaning request sent", "one requested room"],
+        "exactText": "שלחתי לג׳סיקה בקשה לנקות את החדר שביקשת.",
+        "mustNotClaim": ["cleaning started", "cleaning completed", "the room is clean"]
       },
       "reviewStatus": "reviewed"
     },

@@ -4,7 +4,7 @@ import Type, { type Static } from 'typebox';
 import { isDeepStrictEqual } from 'node:util';
 import { createHash } from 'node:crypto';
 import { DomainNotificationSchema } from '../../../integrations/openclaw/benson-routing/core/contracts.js';
-import { JessicaCompletionProofSchema, completionIdentityValid, historyStartMatches, JessicaCompletionReadinessSchema, type JessicaCompletionReadiness, completionReadinessCurrent, stoppedRoomEnd } from './ha-read.js';
+import { JessicaCompletionProofSchema, completionIdentityValid, historyStartMatches, JessicaCompletionReadinessSchema, type JessicaCompletionReadiness, completionReadinessCurrent, stoppedRoomEnd, FaultConditionSchema, waterWarning } from './ha-read.js';
 import { assertInvocationCurrent, type InvocationAuthority } from '../../../integrations/openclaw/benson-routing/core/invocation.js';
 import { assertion } from '../../../integrations/openclaw/benson-routing/core/value.js';
 import { object, nullable, decode } from '../../../integrations/openclaw/benson-routing/core/value.js';
@@ -95,8 +95,9 @@ const IndexSchema = Type.Union([
   object({ version: Type.Literal('3'), operationId: Nonempty, result: ResultSchema, correlation: CorrelationV2Schema }),
 ]);
 const CanaryClaimSchema = object({ version: Type.Literal('1'), requestKey: Nonempty, operationId: Nonempty, claimedAt: Nonempty });
-const FaultEpisodeSchema = object({version:Type.Literal('1'), observedAt:Nonempty,
-  active:Type.Boolean(), identity:Nonempty, receipt:nullable(SentReceiptSchema)});
+const faultRecord = {observedAt:Nonempty, active:Type.Boolean(), identity:Nonempty, receipt:nullable(SentReceiptSchema)};
+const FaultEpisodeSchema = Type.Union([object({version:Type.Literal('1'),...faultRecord}),
+  object({version:Type.Literal('2'),...faultRecord,seen:Type.Array(FaultConditionSchema,{uniqueItems:true}),paused:Type.Boolean()})]);
 type FaultEpisode = Static<typeof FaultEpisodeSchema>;
 const FAULT_KEY = 'fault:jessica-vacuum';
 export interface StateRecords {
@@ -588,25 +589,38 @@ export function createOperationState(store: AtomicKeyedState<StateRecords>, { ve
     return status('confirmed', write === 'applied' ? 'released' : 'conflict');
   }
   // A fault is device evidence, independent of the cleaning owner and terminal grant.
-  // Only a newer, verified clear re-arms. Never replay an unconfirmed send.
-  async function transitionFault(active:boolean, observedAt:string, identity:string, guard:()=>void) {
+  // A distinct condition may arrive before a clear. Retain every claim,
+  // including unknown sends, until the device positively clears the episode.
+  async function prepareFault({conditions,clear,waterClear,paused,observedAt}:{
+    conditions:readonly string[]; clear:boolean; waterClear:boolean; paused:boolean; observedAt:string;
+  }, unclaimed?:'device'|'water') {
     const before = await store.observe(FAULT_KEY);
     const prior = before.value === undefined ? null : decode(FaultEpisodeSchema,before.value,'jessica_fault_state_invalid');
-    if (!store.compareAndSetAuthorized || !Number.isFinite(Date.parse(observedAt)) ||
-        prior && !(Date.parse(prior.observedAt) < Date.parse(observedAt)) || active === (prior?.active ?? false)) return false;
-    guard();
-    if (prior && !active) {
-      const key = `fault-history:${prior.identity}` as const;
-      if (!await store.registerIfAbsent(key, prior) && !isDeepStrictEqual(await store.lookup(key),prior))
-        throw new Error('Jessica fault history conflict');
-    }
-    return await store.compareAndSetAuthorized(FAULT_KEY,before,
-      {version:'1',observedAt,active,identity,receipt:null},guard) === 'applied';
+    if (!Number.isFinite(Date.parse(observedAt)) || prior && !(Date.parse(prior.observedAt) < Date.parse(observedAt))) return null;
+    const seen = prior?.version === '2' && prior.active ? prior.seen : [];
+    const added = conditions.filter(condition => !seen.includes(condition));
+    // A v1 hold retains neither the original condition nor any subsequent
+    // station warning. Only a complete device and station clear can end it.
+    const legacy = prior?.version === '1' && prior.active;
+    const requiresWaterClear = legacy || unclaimed === 'water' || seen.some(waterWarning) || added.some(waterWarning);
+    if (clear ? (!prior?.active && !unclaimed) || conditions.length || (requiresWaterClear && !waterClear) :
+        !added.length || legacy) return null;
+    return {added,requiresWaterClear,pauseNotice:clear && paused, async commit(identity:string, guard:()=>void, notify:boolean) {
+      if (!store.compareAndSetAuthorized || !clear && !notify) return false;
+      guard();
+      if (prior && (prior.active || prior.version === '2' && prior.paused)) {
+        const key = `fault-history:${prior.identity}` as const;
+        if (!await store.registerIfAbsent(key, prior) && !isDeepStrictEqual(await store.lookup(key),prior))
+          throw new Error('Jessica fault history conflict');
+      }
+      return await store.compareAndSetAuthorized(FAULT_KEY,before,
+        {version:'2',observedAt,active:!clear,identity,receipt:null,seen:clear ? [] : [...seen,...added],paused:clear && paused && notify},guard) === 'applied';
+    }};
   }
   async function archiveFault(receipt:CompletionReceipt, guard:()=>void) {
     const before = await store.observe(FAULT_KEY);
     const prior = decode(FaultEpisodeSchema,before.value,'jessica_fault_state_invalid');
-    if (!prior.active || prior.identity !== receipt.identity || prior.receipt || !store.compareAndSetAuthorized ||
+    if (!(prior.active || prior.version === '2' && prior.paused) || prior.identity !== receipt.identity || prior.receipt || !store.compareAndSetAuthorized ||
         await store.compareAndSetAuthorized(FAULT_KEY,before,{...prior,receipt:decode(SentReceiptSchema,receipt,'jessica_fault_receipt_invalid')},guard) !== 'applied')
       throw new Error('Jessica fault receipt conflict');
   }
@@ -764,6 +778,6 @@ export function createOperationState(store: AtomicKeyedState<StateRecords>, { ve
     return record.result;
   }
   return Object.freeze({ active, resource, history, operation, correlation, controlTarget, reserve, transition, finish, claimUnderTest,
-    transitionFault, archiveFault, completionCandidate, claimCompletion, completionCurrent, commitNotification, archiveDelivery, releaseDelivered, matchesSnapshot, matchesOperation, claimMutation, mutationCurrent, settleMutation, releaseResource });
+    prepareFault, archiveFault, completionCandidate, claimCompletion, completionCurrent, commitNotification, archiveDelivery, releaseDelivered, matchesSnapshot, matchesOperation, claimMutation, mutationCurrent, settleMutation, releaseResource });
 }
 export type OperationState = ReturnType<typeof createOperationState>;

@@ -47,7 +47,7 @@ writeFileSync(join(provider, 'openclaw.plugin.json'), JSON.stringify({ id: 'what
 copyFileSync(new URL('./fixtures/notification-provider.js', import.meta.url), join(provider, 'index.js'));
 
 const target = '+12025550101', accountId = 'offline-account', subject = 'oren';
-const request = 'נקה את שירותי האורחים', startText = 'התחלתי לנקות את שירותי האורחים.';
+const request = 'נקה את שירותי האורחים', startText = 'ג׳סיקה קיבלה את המשימה לנקות את שירותי האורחים.';
 const endText = 'לפי נתוני הניקוי, ג׳סיקה סיימה לנקות את שירותי האורחים.';
 const sessionKey = 'agent:main:whatsapp:direct:offline', entity = 'vacuum.jesica_jesica';
 const iso = () => new Date().toISOString();
@@ -416,6 +416,7 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
         task_status_device_observation: { value: 0, source_read_at: new Date(Date.now() - 1000).toISOString() } } });
       device.status = { observedAt: iso(), sourceUpdatedAt: iso(), state: 'cleaning', activeSegments: segments, currentSegment: null };
       device.taskStatus = { state: 'room_cleaning', observedAt: iso(), sourceUpdatedAt: iso() };
+      device.taskDevice = { value: 3, sourceReadAt: iso() };
       if (controls.loseStartAck) throw Error('lost start acknowledgement');
       return { accepted: true };
     } };
@@ -516,15 +517,15 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
     if (control === 'stop') return ['עצור את הניקוי', 'ג׳סיקה עצרה את הניקוי. חזרה לעמדה לא אומתה.'];
     if (control === 'dock') return ['סיימי את הניקוי וחזרי לעמדה', 'ג׳סיקה חזרה לעמדת הטעינה.'];
     if (control === 'pause') return ['השהי את הניקוי', 'ג׳סיקה השהתה את הניקוי.'];
-    if (home) return ['נקי את כל הבית', 'התחלתי לנקות את כל הבית.'];
+    if (home) return ['נקי את כל הבית', 'ג׳סיקה קיבלה את המשימה לנקות את כל הבית.'];
     if (profile === 'suction') return ['נקי את שירותי האורחים עם עוצמת שאיבה רגילה',
-      'התחלתי לנקות את שירותי האורחים בעוצמת שאיבה רגילה. בסיום אחזיר את עוצמת השאיבה להגדרה הקודמת.'];
+      'ג׳סיקה קיבלה את המשימה לנקות את שירותי האורחים בעוצמת שאיבה רגילה. בסיום אחזיר את עוצמת השאיבה להגדרה הקודמת.'];
     if (profile && pair) return ['נקי את שירותי האורחים ואת המסדרון עם שאיבה ושטיפה, עוצמת שאיבה חזקה, רטיבות 20, מסלול רגיל',
-      'התחלתי לנקות את שירותי האורחים ואת המסדרון בשאיבה ושטיפה, בעוצמת שאיבה חזקה, ברמת רטיבות 20 ובמסלול רגיל.' +
+      'ג׳סיקה קיבלה את המשימה לנקות את שירותי האורחים ואת המסדרון בשאיבה ושטיפה, בעוצמת שאיבה חזקה, ברמת רטיבות 20 ובמסלול רגיל.' +
       (initialWetness === 20 ? '' : ' בסיום אחזיר את רמת הרטיבות להגדרה הקודמת.')];
     if (profile) return [request + ' עם מסלול מהיר, רטיבות 20',
-      'התחלתי לנקות את שירותי האורחים ברמת רטיבות 20 ובמסלול מהיר. בסיום אחזיר את ההגדרות ששיניתי למצבן הקודם.'];
-    if (pair) return ['נקי את הסלון ואת המסדרון', 'התחלתי לנקות את הסלון ואת המסדרון.'];
+      'ג׳סיקה קיבלה את המשימה לנקות את שירותי האורחים ברמת רטיבות 20 ובמסלול מהיר. בסיום אחזיר את ההגדרות ששיניתי למצבן הקודם.'];
+    if (pair) return ['נקי את הסלון ואת המסדרון', 'ג׳סיקה קיבלה את המשימה לנקות את הסלון ואת המסדרון.'];
     return [request, startText];
   }
   async function start(id: string, peer = target, control?: 'pause'|'dock'|'stop') {
@@ -563,6 +564,7 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
       updated = terminalAt;
     }
     device.status = { observedAt: terminalAt, sourceUpdatedAt: terminalAt, state: 'docked', activeSegments: [], currentSegment: null };
+    device.taskDevice = { value: 0, sourceReadAt: terminalAt };
     device.taskStatus = { state: 'completed', observedAt: terminalAt, sourceUpdatedAt: terminalAt };
   }
   function event() {
@@ -592,6 +594,10 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
   return { start, reply, runs, child(value:ChildReply) { childReply=value; }, disableObserver() { observerUnavailable=true; },
     activeTask, dispatched, progressMinute, terminal, event, stateFrame, repeatDock, get restores() { return restores; }, retouch() { wetAt = iso(); }, sessions, taskFrame, serviceFrame, get messages() { return messages(); }, lookup, controls, publish, calls, serviceFailures,
     ha, get statusReads() { return statusReads; },
+    async seedLegacyFault() {
+      await open(JESSICA_STATE_OPTIONS).registerIfAbsent('fault:jessica-vacuum',
+        {version:'1',observedAt:iso(),active:true,identity:'legacy',receipt:null});
+    },
     loseState() { api.runtime.state.openKeyedStore = () => { throw Error('offline state unavailable'); }; },
     historyAvailability(available: boolean, at = iso()) {
       if (available) { published = iso(); stateFrame(historyState()); }
@@ -599,13 +605,13 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
         new_state:{ entity_id:historyEntity, state:'unavailable', attributes:{}, last_updated:at } }, at);
     },
     withdrawInPlace() { delete pluginConfig.completionAuthority!.reconcile; },
-    faultEvent(active:boolean,repeated=false) {
+    faultEvent(active:boolean,repeated=false,fields:Fields={}) {
       noticeAt = iso();
       notice = Promise.withResolvers();
       const emit=()=>stateFrame({entity_id:entity,state:active?'error':'cleaning',last_updated:iso(),
         attributes:{has_error:active,error:active?'Brush':'No error',started:true,running:!active,paused:active,
           active_segments:segments,cleaned_area:7,selected_map_id:1,docked:false,
-          task_status_device_observation:{value:3,source_read_at:iso()}}});
+          task_status_device_observation:{value:3,source_read_at:iso()},...fields}});
       emit();
       if(repeated){t.mock.timers.tick(1000);emit();}
       return notice.promise;
@@ -768,7 +774,7 @@ for (const [room,command,directive,label,segment] of [
   assert.match((await f.reply('new-request',command,'none')).text,/לא שלחתי.*הוראה מפורשת/);
   assert.deepEqual(f.dispatched,[]);
   const confirmation = await f.reply('explicit-request','נקי את ה'+label,'verified');
-  assert.equal(confirmation.text,'התחלתי לנקות את ה'+label+'.');
+  assert.equal(confirmation.text,'ג׳סיקה קיבלה את המשימה לנקות את ה'+label+'.');
   assert.equal(f.sessions[0]?.segment,segment);
   assert.deepEqual(f.dispatched,['clean']); assert.equal(f.runs.length,1);
 });
@@ -814,7 +820,7 @@ test('private cleaning directives reach one offline WhatsApp receipt each withou
   }
   assert.deepEqual(f.dispatched, []);
   const started = await f.reply('ordinary', 'שלח את גסיקה לנקות את המטבח', 'verified');
-  assert.equal(started.text, 'התחלתי לנקות את המטבח.');
+  assert.equal(started.text, 'ג׳סיקה קיבלה את המשימה לנקות את המטבח.');
   assert.deepEqual(f.dispatched, ['clean']);
   assert.deepEqual(f.sessions[0]?.correlation.plan.rooms.map(r => r.slug), ['kitchen']);
 });
@@ -851,7 +857,7 @@ for (const [command, room, segment, settings, changes, expected] of [
 test('private living room start preserves custody through out-of-scope controls and a new kitchen request', async t => {
   const f = await setup(t, { room: 'living_room' });
   const answer = await f.reply('start', 'שלח את גסיקה לנקות את הסלון', 'verified');
-  assert.equal(answer.text, 'התחלתי לנקות את הסלון.');
+  assert.equal(answer.text, 'ג׳סיקה קיבלה את המשימה לנקות את הסלון.');
   f.activeTask();
   for (const command of ['עצור את גסיקה ותחזיר אותה לעמדת טעינה', 'החזר את ג׳סיקה לעמדת טעינה', 'עצור את גסיקה', "עצור את ג'סיקה", 'המשך את הניקוי'])
     assert.match((await f.reply('control-' + f.messages.length, command, 'none')).text, /לא שלחתי/);
@@ -1004,6 +1010,256 @@ test('history availability gap blocks starts until a newer baseline and preserve
   assert.equal(f.messages.length, 3);
   assert.deepEqual(f.calls, { sockets:1, credentials:1 });
   assert.deepEqual(f.serviceFailures, []);
+});
+
+for (const progress of ['no renewed progress','cached task','stale pause sample','another pause after progress','verified renewed progress']) test(
+  'guest bathroom wash pause, clear and ' + progress,{timeout:20_000}, async t=>{
+  const resumed = progress === 'verified renewed progress';
+  const f=await setup(t,{warnings:'notify',reviewedSet:{rooms:['guest_bathroom'],controls:false}});
+  const launch=await f.start('guest-wash');
+  const owner=launch.correlation.owner, runs=f.runs.length;
+  assert.equal(f.ha?.starts.length,1);
+  assert.equal(f.messages[0].text,startText);
+  const index=await f.lookup(`operation:${owner.operationId}`);
+  assert(plain(index.result.data) && 'observation' in index.result.data);
+  assert.equal(index.result.data.observation?.deviceTask?.value,3);
+  const paused={docked:true,running:false,paused:true,washing_paused:true,cleaned_area:0,low_water_warning:'No warning'};
+  t.mock.timers.tick(8000);
+  await f.faultEvent(false,true,{...paused,error:'Water tank dry'});
+  const beforeClear=iso();
+  t.mock.timers.tick(124_000);
+  await f.faultEvent(false,true,progress === 'stale pause sample' ?
+    {...paused,cleaned_area:2,task_status_device_observation:{value:3,source_read_at:beforeClear}} : paused);
+  assert.equal(f.messages.length,3);
+  assert.match(f.messages[1].text,/מכל המים ריק/);
+  assert.match(f.messages[2].text,/עדיין מושהית/);
+  assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,owner);
+  assert.deepEqual(await f.lookup(`operation:${owner.operationId}`),index);
+  assert.equal(f.restores,0);
+  f.controls.progressFields = progress === 'no renewed progress' ? {...paused,started:true,error:'No error'} :
+    {started:true,running:true,paused:false,docked:false,error:'No error',low_water_warning:'No warning',cleaned_area:2,
+      ...progress === 'cached task' ? {task_status_device_observation:{value:3,source_read_at:iso()}} : {}};
+  if (progress !== 'no renewed progress') {
+    t.mock.timers.tick(1000);
+    await f.faultEvent(false,false,f.controls.progressFields);
+    assert.equal(f.messages.length,3);
+  }
+  const pausedAgain = progress === 'another pause after progress';
+  if (pausedAgain) {
+    const earlier=iso();
+    t.mock.timers.tick(31_000);
+    await f.faultEvent(false,false,{...paused,cleaned_area:2,task_status_device_observation:{value:3,source_read_at:earlier}});
+    t.mock.timers.tick(1000);
+    await f.faultEvent(false,false,f.controls.progressFields); // running again, same area
+  }
+  f.terminal();
+  const result=await f.event();
+  assert.equal(factData(result).completion,resumed ? 'inferred' : pausedAgain ? 'unknown' : 'uncertain');
+  assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,resumed ? null : owner);
+  assert.deepEqual(f.dispatched,['clean']);
+  assert.equal(f.runs.length,runs);
+  assert.deepEqual(f.serviceFailures,[]);
+});
+
+test('a malformed fault flag cannot qualify a physical pause for later success',async t=>{
+  const f=await setup(t,{reviewedSet:{rooms:['guest_bathroom'],controls:false}});
+  const launch=await f.start('invalid-flag');
+  t.mock.timers.tick(8000);
+  f.stateFrame({entity_id:entity,state:'cleaning',last_updated:iso(),attributes:{error:'Water tank dry',
+    started:true,docked:true,running:false,paused:true,washing_paused:true,active_segments:[10],cleaned_area:0,
+    selected_map_id:1,task_status_device_observation:{value:3,source_read_at:iso()}}});
+  f.controls.progressFields={started:true,running:true,paused:false,docked:false,error:'No error',cleaned_area:2};
+  f.terminal();
+  assert.equal(factData(await f.event()).completion,'unknown');
+  assert.equal(f.messages.length,1);
+  assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,launch.correlation.owner);
+});
+
+test('back-to-back distinct warnings and continuing paused clears preserve each notification',async t=>{
+  const f=await setup(t,{warnings:'notify'});
+  const paused={has_error:false,running:false,paused:true};
+  const emit=(error:string)=>f.stateFrame({entity_id:entity,state:'cleaning',last_updated:iso(),attributes:{...paused,error}});
+  emit('Water tank dry');
+  t.mock.timers.tick(100);
+  await f.faultEvent(false,false,{...paused,error:'Filter blocked'});
+  assert.equal(f.messages.length,2);
+  assert.match(f.messages[0].text,/מים/);
+  assert.match(f.messages[1].text,/מסנן/);
+  t.mock.timers.tick(100);
+  emit('No error');
+  t.mock.timers.tick(100);
+  await f.faultEvent(false,false,{...paused,low_water_warning:'No warning'});
+  assert.equal(f.messages.length,3);
+  assert.match(f.messages[2].text,/עדיין מושהית/);
+  t.mock.timers.tick(100);
+  await f.faultEvent(false,false,{...paused,error:'Water tank dry'});
+  t.mock.timers.tick(100);
+  emit('No error');
+  t.mock.timers.tick(100);
+  await f.faultEvent(false);
+  assert.equal(f.messages.length,4); // Resumed before the pending pause notice.
+  assert.equal((await f.lookup('fault:jessica-vacuum')).active,false);
+  assert.deepEqual(f.dispatched,[]);
+  assert.equal(f.runs.length,0);
+  assert.deepEqual(f.serviceFailures,[]);
+});
+
+for (const edge of ['paused clear','station pending','already running','active but running'])
+test('overlapping device observations: '+edge,async t=>{
+  const f=await setup(t,{warnings:'notify'});
+  const paused={running:false,paused:true};
+  const emit=(fields:Fields)=>{
+    f.stateFrame({entity_id:entity,state:'cleaning',last_updated:iso(),attributes:{has_error:false,...fields}});
+    t.mock.timers.tick(100);
+  };
+  if (edge==='paused clear') {
+    emit({...paused,error:'Water tank dry'});
+    await f.faultEvent(false,false,paused);
+    assert.equal(f.messages.length,1);
+    assert.match(f.messages[0].text,/עדיין מושהית/);
+  } else if (edge==='station pending') {
+    emit({error:'Filter blocked'});
+    emit({error:'No error',low_water_warning:'Low water'});
+    await f.faultEvent(false);
+    assert.equal(f.messages.length,2);
+    assert.match(f.messages[0].text,/מסנן/);
+    assert.match(f.messages[1].text,/מפלס המים/);
+    assert.equal((await f.lookup('fault:jessica-vacuum')).active,true);
+  } else if (edge==='already running') {
+    await f.faultEvent(true);
+    t.mock.timers.tick(100);
+    const clear=f.faultEvent(false,false,paused);
+    t.mock.timers.tick(100);
+    emit({error:'Unknown',paused:false,running:true});
+    await clear;
+    assert.equal(f.messages.length,1);
+  } else {
+    emit({...paused,error:'Water tank dry'});
+    await f.faultEvent(false,false,{error:'Water tank dry'});
+    assert.equal(f.messages.length,1);
+    assert.doesNotMatch(f.messages[0].text,/ג׳סיקה מושהית/);
+  }
+  assert.deepEqual(f.dispatched,[]);
+  assert.equal(f.runs.length,0);
+  assert.deepEqual(f.serviceFailures,[]);
+});
+
+test('an out-of-order clear before restart cannot re-arm a repeated warning',async t=>{
+  const f=await setup(t,{warnings:'notify'});
+  const signal={error:'Water tank dry'};
+  await f.faultEvent(false,false,signal);
+  t.mock.timers.tick(5000);
+  const old=iso();
+  t.mock.timers.tick(5000);
+  f.stateFrame({entity_id:entity,state:'cleaning',last_updated:iso(),attributes:{...signal,has_error:false}});
+  await f.restart();
+  t.mock.timers.tick(1000);
+  f.stateFrame({entity_id:entity,state:'cleaning',last_updated:old,attributes:{has_error:false,error:'No error'}});
+  t.mock.timers.tick(1000);
+  await f.faultEvent(false,false,signal);
+  assert.equal(f.messages.length,1);
+  assert.deepEqual(f.serviceFailures,[]);
+});
+
+test('device warnings remain deterministic across distinct conditions, restart, clear and a paused wash', {timeout:15_000}, async t=>{
+  const f=await setup(t,{warnings:'notify'});
+  const paused={docked:true,running:false,paused:true,washing_paused:true,cleaned_area:0,low_water_warning:'No warning'};
+  const warning = async (error:string) => {
+    t.mock.timers.tick(1000);
+    return f.faultEvent(false,true,{...paused,error});
+  };
+  const first=await warning('Water tank dry');
+  assert.equal(first.executionMode,'deterministic');
+  assert.equal(first.effects.status,'known');
+  assert.match(f.messages[0].text,/מים/);
+  const identity=(await f.lookup('fault:jessica-vacuum')).identity;
+  await f.restart();
+  assert.equal((await warning('Water tank dry')).outcome.disposition,'suppressed');
+  await warning('Filter blocked');
+  assert.equal((await f.lookup(`fault-history:${identity}`)).receipt?.messageId,f.messages[0].messageId);
+  assert.match(f.messages[1].text,/מסנן/);
+  t.mock.timers.tick(1000);
+  f.stateFrame({entity_id:entity,state:'cleaning',last_updated:iso(),attributes:{has_error:false,error:'Unknown'}});
+  assert.equal((await warning('Water tank dry')).outcome.disposition,'suppressed');
+  await warning('No error');
+  assert.match(f.messages[2].text,/עדיין מושהית/);
+  await f.restart();
+  assert.equal((await warning('No error')).outcome.disposition,'suppressed');
+  await warning('Filter blocked');
+  assert.equal(f.messages.length,4);
+  assert(f.messages.every(m=>m.to===target));
+  assert.equal(f.sessions.length,0);
+  assert.equal(f.runs.length,0);
+  assert.deepEqual(f.dispatched,[]);
+  assert.deepEqual(f.serviceFailures,[]);
+});
+
+test('a lost warning receipt survives restart without replay or an invented acknowledgement',async t=>{
+  const f=await setup(t,{warnings:'notify'});
+  f.loseAck();
+  const first=await f.faultEvent(false,true,{error:'Water tank dry'});
+  assert.equal(first.effects.status,'possible');
+  const prior=await f.lookup('fault:jessica-vacuum');
+  assert.equal(prior.receipt,null);
+  await f.restart();
+  t.mock.timers.tick(1000);
+  assert.equal((await f.faultEvent(false,true,{error:'Water tank dry'})).outcome.disposition,'suppressed');
+  t.mock.timers.tick(1000);
+  await f.faultEvent(false);
+  assert.deepEqual(await f.lookup(`fault-history:${prior.identity}`),prior);
+  assert.equal(f.messages.length,1);
+  assert.equal(f.runs.length,0);
+  assert.deepEqual(f.dispatched,[]);
+});
+
+test('legacy active fault remains held until verified clear, then re-arms under the new contract',async t=>{
+  const f=await setup(t,{warnings:'notify'});
+  await f.seedLegacyFault();
+  t.mock.timers.tick(1000);
+  assert.equal((await f.faultEvent(true)).outcome.disposition,'suppressed');
+  t.mock.timers.tick(1000);
+  assert.equal((await f.faultEvent(false,false,{low_water_warning:'Low water'})).outcome.disposition,'suppressed');
+  await f.restart();
+  t.mock.timers.tick(1000);
+  const partial=await f.faultEvent(false,false,{running:false,paused:true});
+  assert.equal(partial.outcome.disposition,'suppressed');
+  assert.equal((await f.lookup('fault:jessica-vacuum')).active,true);
+  assert.equal(f.messages.length,0);
+  t.mock.timers.tick(1000);
+  await f.faultEvent(false,false,{low_water_warning:'No warning'});
+  assert.equal((await f.lookup('fault-history:legacy')).version,'1');
+  t.mock.timers.tick(1000);
+  await f.faultEvent(true);
+  assert.equal((await f.lookup('fault:jessica-vacuum')).version,'2');
+  assert.equal(f.messages.length,1);
+  assert.equal(f.runs.length,0);
+});
+
+test('independent water signals need a verified clear and never echo untrusted error text',async t=>{
+  const f=await setup(t,{warnings:'notify'});
+  const send = (fields:Fields,active=false) => {
+    t.mock.timers.tick(1000);
+    return f.faultEvent(active,false,fields);
+  };
+  await send({low_water_warning:'Tank not installed'});
+  assert.match(f.messages[0].text,/אינו מותקן/);
+  assert.equal((await send({})).outcome.disposition,'suppressed');
+  await send({low_water_warning:'Tank not installed'});
+  assert.equal(f.messages.length,1);
+  await send({low_water_warning:'No warning'});
+  await send({low_water_warning:'Tank not installed',error:'Dust bag full',
+    faults:{12:'Brush',invalid:'Filter blocked'}});
+  assert.match(f.messages[1].text,/שקית האבק/);
+  assert.match(f.messages[1].text,/אינו מותקן/);
+  assert.match(f.messages[1].text,/מברשת/);
+  assert.doesNotMatch(f.messages[1].text,/מסנן/);
+  await send({error:'Wheel'},true);
+  await send({error:'arbitrary device text'},true);
+  assert.equal(f.messages.length,4);
+  assert(f.messages.every(m=>!m.text.includes('arbitrary') && !m.text.includes('Wheel')));
+  assert.equal(f.runs.length,0);
+  assert.deepEqual(f.dispatched,[]);
+  assert.deepEqual(f.serviceFailures,[]);
 });
 
 test('external Brush after unavailable with G5 enabled reaches only the device recipient',async t=>{
@@ -1219,7 +1475,7 @@ for (const controls of [false,true]) test('simulated reviewed set preserves exac
   const rooms = selected.map(room => room.slug);
   const f = await setup(t,{reviewedSet:{rooms,controls}});
   const reply = await f.reply('set','נקי את ' + selected.map(room => room.label).join(', '),'verified');
-  assert.match(reply.text,/^התחלתי לנקות/);
+  assert.match(reply.text,/^ג׳סיקה קיבלה את המשימה לנקות/);
   const session = f.sessions[0]!;
   f.select(session);
   assert.deepEqual(session.correlation.plan.rooms.map(room => room.slug),rooms);

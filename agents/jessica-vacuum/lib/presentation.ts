@@ -3,6 +3,7 @@ import type { Presentation } from '../../../integrations/openclaw/benson-routing
 import type { AnyDomainResult } from '../../../integrations/openclaw/benson-routing/core/contracts.js';
 import { validateDomainResultEnvelope, readDomainFactsData } from '../../../integrations/openclaw/benson-routing/core/domain-result.js';
 import { validateResult, ResultSchema, type ActionData, type Result, type ReadItem } from './results.js';
+import type { JessicaWarning } from './ha-read.js';
 import type { Registry } from './registry.js';
 import type { ExecutePlan, Preferences } from './schemas.js';
 import { formatUserDatetime } from '../../../shared/benson-datetime.js';
@@ -205,6 +206,26 @@ function cleaningOptions(p: Partial<Preferences>) {
 export function startRoomLabels(rooms: readonly Registry['rooms'][number][]) {
   return rooms.map(room => ({ slug: room.slug, segmentId: room.segmentId, label: roomName(room) }));
 }
+const warningLabels:Record<JessicaWarning,string> = {
+  'Brush':'תקלה במברשת', 'Remove mop':'יש להסיר את מטלית השטיפה', 'Mop removed':'מטלית השטיפה הוסרה',
+  'Clean mop pad':'יש לנקות את מטלית השטיפה', 'Blocked':'ג׳סיקה חסומה', 'Water tank dry':'מכל המים ריק',
+  'Mop pad stop rotate':'מטלית השטיפה אינה מסתובבת', 'Station disconnected':'התחנה מנותקת',
+  'Dust bag full':'שקית האבק מלאה', 'Self test failed':'הבדיקה העצמית נכשלה',
+  'Low battery turn off':'כיבוי עקב סוללה חלשה', 'No tank box':'מכל חסר', 'Water box empty':'מכל המים ריק',
+  'Filter blocked':'המסנן חסום', 'Check mop install':'יש לבדוק את התקנת מטלית השטיפה',
+  'Wash failed':'השטיפה נכשלה', 'Laser':'תקלה בחיישן הלייזר', 'Battery low':'הסוללה חלשה',
+  'Slippery floor':'הרצפה חלקה', 'Onboard water tank empty':'מכל המים ברובוט ריק',
+  'Onboard dirty water tank full':'מכל המים המלוכלכים ברובוט מלא',
+  'No water left':'המים אזלו', 'No water left after clean':'המים אזלו לאחר הניקוי',
+  'No water for clean':'אין מספיק מים לניקוי', 'Low water':'מפלס המים נמוך', 'Tank not installed':'מכל המים אינו מותקן',
+};
+export function renderJessicaWarning(conditions:readonly string[], cleared:boolean) {
+  if (cleared) return 'ההתראה של ג׳סיקה נעלמה, אבל היא עדיין מושהית. כדאי לבדוק באפליקציית Dreame.';
+  const details = conditions.map(name => Object.hasOwn(warningLabels,name) ? warningLabels[name as JessicaWarning] : 'תקלה במכשיר');
+  return conditions.length === 1 && conditions[0] === 'Brush'
+    ? 'ג׳סיקה מדווחת על תקלה במברשת. יש לבדוק את המברשת.'
+    : 'התראה מג׳סיקה. ' + [...new Set(details)].join('. ') + '. כדאי לבדוק באפליקציית Dreame.';
+}
 function cleaningStart(data: ActionData, labels: unknown) {
   const p = data.requestedProfile;
   if (!Array.isArray(labels) || labels.length !== data.rooms.length) throw new Error('jessica_start_room_invalid');
@@ -217,9 +238,11 @@ function cleaningStart(data: ActionData, labels: unknown) {
     return 'את ' + room.label + (p?.profiles ? cleaningOptions({ ...p, ...options }) : '');
   });
   const target = !targets.length ? 'את כל הבית' : p?.ordered ? targets.join(' ואז ') : hebrewList(targets);
-  // Order and pass counts are plans, not observations of later progress.
-  const planned = p?.ordered || p?.repeats || p?.profiles?.some(item => item.settings.repeats);
-  const start = (planned ? 'התחלתי לנקות. לפי התכנון אנקה ' : 'התחלתי לנקות ') + target + (p && !p.profiles ? cleaningOptions(p) : '') + '.';
+  // A device-confirmed task can still be preparing or paused at the dock.
+  // Older room receipts only corroborate dispatch.
+  const confirmed = targets.length ? data.observation?.deviceTask?.value === 3 : data.observation?.homeTask?.value === 1;
+  const start = (confirmed ? 'ג׳סיקה קיבלה את המשימה לנקות ' : 'שלחתי לג׳סיקה בקשה לנקות ') +
+    target + (p && !p.profiles ? cleaningOptions(p) : '') + '.';
   if (!p) return start;
   if (p.lifetime === 'persistent') return start + ' שמרתי את ההגדרות.';
   const names = { mode:'מצב הניקוי', suction:'עוצמת השאיבה', wetness:'רמת הרטיבות', route:'מסלול הניקוי',
@@ -289,6 +312,9 @@ export function renderJessicaStartText(value: import('./results.js').Result, roo
       (f.segment === null ? '' : ' בחדר ' + f.segment) + ' (' + (f.status === 'verified' ? 'שינוי אומת' : 'שינוי אפשרי') + ')');
     return 'תחילת הניקוי לא אומתה. יש לבדוק את ההגדרות הבאות לפני ניסיון נוסף — ' + changes.join(', ') + '. המצב הנוכחי לא אומת.';
   }
+  if (value.error?.sideEffects === 'observed' && value.data && 'dispatch' in value.data &&
+      value.data.dispatch === 'accepted' && value.data.outcome === 'accepted')
+    return 'שלחתי לג׳סיקה בקשת ניקוי. לא הצלחתי לאמת שהניקוי התחיל. לא אשלח את הבקשה שוב אוטומטית.';
   return value.error?.sideEffects === 'none'
     ? 'לא אומתה תחילת ניקוי. לא אבצע ניסיון נוסף אוטומטית.'
     : 'לא הצלחתי לאמת את תחילת הניקוי. ייתכן שהפעולה בוצעה; לא אבצע אותה שוב אוטומטית.';
@@ -330,7 +356,7 @@ export function renderJessicaPresentation(raw: unknown, language: 'en' | 'he'): 
     for (const room of data.rooms) { if (!plain(room) || !text(room.label) || typeof room.enabled !== 'boolean') return unsupported(); labels.push(`${room.label.trim()} (${room.enabled ? 'פעיל' : 'לא פעיל'})`); }
     return rendered(`החדרים במפה: ${labels.join(', ')}.`);
   }
-  if (raw.operation === 'clean' && language === 'he' && clean && data.outcome === 'started' && data.dispatch === 'accepted' && Array.isArray(data.rooms) && data.rooms.length === 1 && text(data.rooms[0])) return rendered('הניקוי בחדר שביקשת התחיל.');
+  if (raw.operation === 'clean' && language === 'he' && clean && data.outcome === 'started' && data.dispatch === 'accepted' && Array.isArray(data.rooms) && data.rooms.length === 1 && text(data.rooms[0])) return rendered('שלחתי לג׳סיקה בקשה לנקות את החדר שביקשת.');
   if (raw.operation === 'maintenance' && language === 'en' && data.kind === 'maintenance' && Array.isArray(data.items) && data.items.length === 1 &&
     plain(data.items[0]) && data.items[0].name === 'main_brush_remaining' && typeof data.items[0].value === 'number' && Number.isFinite(data.items[0].value) && data.items[0].unit === '%' &&
     Array.isArray(raw.warnings) && raw.warnings.length === 1 && plain(raw.warnings[0]) && raw.warnings[0].code === 'PARTIAL_HEALTH_DATA' && raw.warnings[0].message === 'Dustbin sensor data is unavailable' && raw.error === null && raw.pendingContext === null) return rendered(`The main brush has ${data.items[0].value}% remaining. Warning: dustbin sensor data is unavailable.`);

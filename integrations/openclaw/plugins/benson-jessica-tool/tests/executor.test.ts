@@ -14,6 +14,7 @@ function executorFixture({ ack = true, effect = true, mismatch = false, afterMar
       if (effect && step.kind === 'command') {
         const at = f.clock().toISOString(); f.evidence.status = { observedAt: at, sourceUpdatedAt: at, state: 'cleaning', activeSegments: [mismatch ? 999 : f.room.segmentId], currentSegment: null };
         f.evidence.taskStatus = { observedAt: at, sourceUpdatedAt: at, state: 'room_cleaning' };
+        f.evidence.taskDevice = { value: 3, sourceReadAt: at };
       }
       return { accepted: ack };
     } };
@@ -235,6 +236,7 @@ function suctionFixture() {
         } else if (step.kind === 'command') {
           f.evidence.status = { observedAt: now, sourceUpdatedAt: now, state: 'cleaning', activeSegments: [room.segmentId], currentSegment: room.segmentId };
           f.evidence.taskStatus = { observedAt: now, sourceUpdatedAt: now, state: 'room_cleaning' };
+          f.evidence.taskDevice = { value: 3, sourceReadAt: now };
         }
         return { accepted: true };
       } };

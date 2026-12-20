@@ -11,7 +11,8 @@ export const CLEAN_START_WINDOW_MS = 240_000;
 type FreshObservation = Observation & { sourceUpdatedAt: string };
 export type Verdict = { kind: 'pending' | 'mismatch'; observation?: FreshObservation } |
   { kind: 'verified'; observation: FreshObservation; outcome: 'started' | 'paused' | 'docked' | 'stopped' | null;
-    taskStatus: NonNullable<DeviceSnapshot['taskStatus']> | null; settings: Settings; settingSources: DeviceSnapshot['settingSources'] };
+    taskStatus: NonNullable<DeviceSnapshot['taskStatus']> | null; taskDevice: DeviceSnapshot['taskDevice'];
+    settings: Settings; settingSources: DeviceSnapshot['settingSources'] };
 const time = (value: string | null | undefined): value is string => typeof value === 'string' && Number.isFinite(Date.parse(value));
 const freshRead = (value: string | undefined, now: Date, age = 90_000): value is string => time(value) &&
   Date.parse(value) <= now.getTime() && now.getTime() - Date.parse(value) <= age;
@@ -47,6 +48,11 @@ export function requireHomeBefore(plan: ExecutePlan, evidence: DeviceSnapshot, n
     deny('STATE_UNVERIFIED', 'precondition', 'A fresh idle home-task baseline is unavailable');
   }
 }
+function idleRoomTask(evidence:DeviceSnapshot, now:Date) {
+  const task = evidence.taskDevice, updated = evidence.status.sourceUpdatedAt;
+  return task?.value === 0 && freshRead(task.sourceReadAt,now) && time(updated) &&
+    Date.parse(task.sourceReadAt) <= Date.parse(updated);
+}
 export function preconditions(plan: ExecutePlan, evidence: DeviceSnapshot, now: Date, registry: Registry): Active['before'] {
   const before = observation(evidence, now);
   let progress: Active['before']['progress'] = null;
@@ -57,6 +63,8 @@ export function preconditions(plan: ExecutePlan, evidence: DeviceSnapshot, now: 
       const idle = before.activeSegments?.length === 0 || plan.roomTaskSignal && before.activeSegments === null &&
         evidence.taskStatus?.state === 'completed' && time(evidence.taskStatus.sourceUpdatedAt) && Date.parse(evidence.taskStatus.sourceUpdatedAt) <= Date.parse(before.observedAt);
       if (!['idle', 'docked'].includes(before.state) || plan.targetKind !== 'home' && !idle || plan.roomTaskSignal && evidence.taskStatus?.state !== 'completed') deny('CONFLICT_ACTIVE_TASK', 'precondition', 'Vacuum already has an active task');
+      if (plan.roomTaskSignal && !idleRoomTask(evidence,now))
+        deny('STATE_UNVERIFIED','precondition','A fresh idle device task is required for a room launch');
       break;
     }
     case 'resume': deny('VERIFICATION_UNAVAILABLE', 'precondition', 'Reliable task correlation or stop verification is unavailable');
@@ -100,7 +108,7 @@ export function preconditions(plan: ExecutePlan, evidence: DeviceSnapshot, now: 
     taskStatus: plan.roomTaskSignal ? evidence.taskStatus ?? null : null, progress,
     chargingStatus: plan.operation === 'dock' ? evidence.chargingStatus ?? null : null,
     settings: evidence.settings ?? {}, settingSources: evidence.settingSources ?? null,
-    ...(plan.targetKind === 'home' || plan.controlOf ? { taskDevice: evidence.taskDevice ?? null, homeGeometry: evidence.homeGeometry ?? null } : {}) };
+    ...(plan.operation === 'clean' || plan.controlOf ? { taskDevice: evidence.taskDevice ?? null, homeGeometry: evidence.homeGeometry ?? null } : {}) };
 }
 export function changedFields(profile: NonNullable<ExecutePlan['profile']>) {
   return profile.fields.filter(f => !isDeepStrictEqual(f.value, f.previous));
@@ -146,7 +154,7 @@ function profileRevisionsMatch(active: Active, evidence: DeviceSnapshot, step?: 
     return live === revision;
   });
 }
-export function baselineMatches(active: Active, evidence: DeviceSnapshot): boolean {
+export function baselineMatches(active: Active, evidence: DeviceSnapshot, now:Date): boolean {
   const before = active.before, status = evidence.status;
   const progress = before.progress?.name === 'area' ? evidence.currentArea : evidence.currentTime;
   return profileMatches(active.plan.profile, evidence.profile, active.stepIndex) && profileRevisionsMatch(active, evidence) &&
@@ -155,6 +163,8 @@ export function baselineMatches(active: Active, evidence: DeviceSnapshot): boole
     (['suction', 'mode', 'wetness'] as const).every(name => active.plan.settings?.[name] === undefined ||
       evidence.settings?.[name] === before.settings[name] && evidence.settingSources?.[name]?.sourceUpdatedAt === before.settingSources?.[name]?.sourceUpdatedAt) &&
     (!active.plan.roomTaskSignal || evidence.taskStatus?.state === before.taskStatus?.state && evidence.taskStatus?.sourceUpdatedAt === before.taskStatus?.sourceUpdatedAt) &&
+    (active.plan.operation !== 'clean' || !active.plan.roomTaskSignal || idleRoomTask(evidence,now) &&
+      before.taskDevice?.value === 0 && evidence.taskDevice?.sourceReadAt === before.taskDevice.sourceReadAt) &&
     (active.plan.fromPause || !['pause', 'dock','stop'].includes(active.plan.operation) || progress?.value === before.progress?.value && progress?.sourceUpdatedAt === before.progress?.sourceUpdatedAt) &&
     (active.plan.operation !== 'dock' || evidence.chargingStatus?.value === before.chargingStatus?.value && evidence.chargingStatus?.sourceUpdatedAt === before.chargingStatus?.sourceUpdatedAt);
 }
@@ -164,7 +174,8 @@ export function verifyStep(active: Active, step: DeviceStep, evidence: DeviceSna
   try { after = observation(evidence, now); } catch (error) { if (error instanceof DomainError) return { kind: 'pending' }; throw error; }
   const pending: Verdict = { kind: 'pending', observation: after };
   const verified = (outcome: Extract<Verdict, { kind: 'verified' }>['outcome'], observed = after): Verdict => ({ kind: 'verified', observation: observed,
-    outcome, taskStatus: evidence.taskStatus ?? null, settings: evidence.settings ?? {}, settingSources: evidence.settingSources ?? null });
+    outcome, taskStatus: evidence.taskStatus ?? null, taskDevice:evidence.taskDevice,
+    settings: evidence.settings ?? {}, settingSources: evidence.settingSources ?? null });
   const dispatchedAt = active.dispatchStartedAt;
   if (!time(dispatchedAt)) return pending;
   if (active.plan.profile || active.plan.operation === 'clean' && active.plan.rooms.length > 1) {
@@ -212,14 +223,14 @@ export function verifyStep(active: Active, step: DeviceStep, evidence: DeviceSna
   }
   switch (step.operation) {
     case 'clean': {
-      if (after.state !== 'cleaning') return pending;
+      if (after.state !== 'cleaning' || evidence.error) return pending;
       if (step.targetKind === 'home') {
         const g = evidence.homeGeometry, d = evidence.taskDevice;
         if (g?.sha256 !== active.plan.homeGeometrySha256 || after.activeSegments && after.activeSegments.length > 0) return { kind: 'mismatch', observation: after };
         try { assertFreshMap(registry, evidence.map, now); } catch { return { kind: 'mismatch', observation: after }; }
         if (!g || !d || !homeGeometryMatches(active.plan, evidence, now, registry) || Date.parse(g.deviceMapListReadAt) < Date.parse(dispatchedAt) ||
           !freshRead(d.sourceReadAt, now) || !active.before.taskDevice || Date.parse(d.sourceReadAt) <= Date.parse(active.before.taskDevice.sourceReadAt) ||
-          Date.parse(d.sourceReadAt) < Date.parse(dispatchedAt)) return pending;
+          Date.parse(d.sourceReadAt) <= Date.parse(dispatchedAt) || Date.parse(d.sourceReadAt) > Date.parse(after.sourceUpdatedAt)) return pending;
         return d.value === 1 ? verified('started', { ...after, homeTask: { value: 1, sourceReadAt: d.sourceReadAt, geometrySha256: g.sha256, mapListReadAt: g.deviceMapListReadAt } }) :
           d.value === 0 ? pending : { kind: 'mismatch', observation: after };
       }
@@ -229,6 +240,16 @@ export function verifyStep(active: Active, step: DeviceStep, evidence: DeviceSna
         !evidence.taskId || evidence.taskId === active.before.taskId) return pending;
       if (!after.activeSegments || active.plan.settings?.suction && (evidence.deviceSuction !== active.plan.settings.suction || evidence.settings?.suction !== active.plan.settings.suction)) return pending;
       if (!sameIds(after.activeSegments, step.segments)) return { kind: 'mismatch', observation: after };
+      // Dreame can set both the room sensor and segment cache before the
+      // device responds. A live launch requires a new device TASK_STATUS read.
+      if (active.plan.roomTaskSignal && purpose === 'live') {
+        const d = evidence.taskDevice, prior = active.before.taskDevice;
+        if (!d || prior?.value !== 0 || !time(prior.sourceReadAt) || !freshRead(d.sourceReadAt,now) ||
+            Date.parse(d.sourceReadAt) <= Math.max(Date.parse(dispatchedAt),Date.parse(prior.sourceReadAt)) ||
+            Date.parse(d.sourceReadAt) > Date.parse(after.sourceUpdatedAt)) return pending;
+        if (d.value !== 3) return d.value === 0 ? pending : {kind:'mismatch',observation:after};
+        after.deviceTask = d;
+      }
       return verified('started', active.plan.roomTaskSignal && task ? { ...after, taskStatus: { state: task.state, sourceUpdatedAt: task.sourceUpdatedAt } } : after);
     }
     case 'pause': {

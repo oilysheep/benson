@@ -157,7 +157,7 @@ export function createJessicaExecutor({ registryConfig, policyConfig, store, dri
         return await recover(state, active.requestKey, active.requestHash, active.plan.operation, active) ??
           failure(active.plan.operation, 'READ_UNAVAILABLE', 'precondition', 'Fresh pre-dispatch state is unavailable', clock(), { active, retryMode: 'read_only' });
       }
-      if (!baselineMatches(active, evidence)) return preflightFailure('PRECONDITION_CHANGED','Vacuum changed before dispatch');
+      if (!baselineMatches(active, evidence, clock())) return preflightFailure('PRECONDITION_CHANGED','Vacuum changed before dispatch');
       if (control) checkControl(active,'prepare');
       if (active.plan.underTestId) {
         if (registry.underTest?.id !== active.plan.underTestId || clock().getTime() >= Date.parse(registry.underTest.expiresAt)) return preflightFailure('CANARY_SCOPE_EXPIRED','Under-test scope expired before dispatch');
@@ -190,7 +190,7 @@ export function createJessicaExecutor({ registryConfig, policyConfig, store, dri
             assertFreshMap(registry, fresh.map, clock());
             if (snapshot.plan.targetKind === 'home') requireHomeBefore(snapshot.plan, fresh, clock(), registry);
             if (snapshot.plan.controlOf) preconditions(snapshot.plan, fresh, clock(), registry);
-            if (!baselineMatches(snapshot, fresh)) throw new Error('Jessica setting or launch scope changed');
+            if (!baselineMatches(snapshot, fresh, clock())) throw new Error('Jessica setting or launch scope changed');
           }
           // Only the final transport fence may supplant normal completion. Until
           // this CAS a rejected control leaves the original cleaning untouched.
@@ -234,7 +234,7 @@ export function createJessicaExecutor({ registryConfig, policyConfig, store, dri
             state: verdict.observation.state, activeSegments: verdict.observation.activeSegments, currentSegment: verdict.observation.currentSegment,
             taskId: evidence.taskId ?? null, taskScope: evidence.taskScope ?? null,
             taskStatus: active.plan.roomTaskSignal ? verdict.taskStatus : null,
-            ...(active.plan.targetKind === 'home' ? { taskDevice: evidence.taskDevice ?? null, homeGeometry: evidence.homeGeometry ?? null } : {}),
+            taskDevice: verdict.taskDevice ?? null, homeGeometry: evidence.homeGeometry ?? null,
             settings: verdict.settings, settingSources: verdict.settingSources ?? null }, appliedSettings: known.appliedSettings }));
         if (!updated.changed || !updated.active) return pending(state, known);
         active = updated.active; remember(active); continue;

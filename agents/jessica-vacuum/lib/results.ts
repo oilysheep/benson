@@ -116,6 +116,11 @@ function assertActionSuccess(result: Result, data: ActionData, expected: unknown
       (!o.activeSegments || [...o.activeSegments].sort((a, b) => a - b).join(',') !==
         plan.rooms.map(room => room.segmentId).sort((a, b) => (a ?? 0) - (b ?? 0)).join(','))) reject('Active segments do not match the validated target');
   if (plan.operation === 'clean' && plan.roomTaskSignal && data.outcome === 'started' && o.taskStatus?.state !== 'room_cleaning') reject('Room start lacks room-cleaning task evidence');
+  // Historical receipts predate the direct read. Validate their original
+  // evidence without upgrading it. Live issuance is fenced by verifyStep.
+  if (plan.operation === 'clean' && plan.roomTaskSignal && o.deviceTask &&
+      (o.deviceTask.value !== 3 || !validBefore(o.deviceTask.sourceReadAt,o.sourceUpdatedAt) ||
+       Date.parse(o.observedAt) - Date.parse(o.deviceTask.sourceReadAt) > 90_000)) reject('Invalid room device task read');
   if (plan.operation === 'clean' && plan.targetKind === 'home') {
     const home = o.homeTask;
     if (data.outcome !== 'started' || data.rooms.length || !(plan.underTestId || plan.reviewedHome) || !/^[a-f0-9]{64}$/u.test(plan.homeGeometrySha256 ?? '') ||
