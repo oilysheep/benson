@@ -78,7 +78,7 @@ test('synthetic HA attribute-only warning crosses service, grant, domain, Respon
   assert.equal(result.executionMode, 'deterministic'); assert.equal(result.operation, 'warning');
   assert.deepEqual(result.outcome, boundedCopy({ disposition: 'handled', status: 'success' }));
   assert.deepEqual(result.facts.data, boundedCopy({ kind: 'device-warning', deviceEntity: VACUUM_ENTITY,
-    condition: 'device-reports-error', active: true, severity: 'warning', observedAt: new Date(epoch - 1000).toISOString(),
+    conditions: ['device'], active: true, clear:false, waterClear:false, paused:false, severity: 'warning', observedAt: new Date(epoch - 1000).toISOString(),
     sourceKind: 'ha_event', taskCorrelation: 'unknown' }));
   assert.deepEqual(result.effects, boundedCopy({ status: 'none', refs: [], details: [], reconciliation: { required: false, reason: null } }));
   assert.equal(result.pendingContext, null); assert.equal(result.evidence.observations.length, 1);
@@ -107,7 +107,7 @@ for (const fault of ['unknown-version', 'legacy-raw-frame', 'extra-field', 'over
       if (fault === 'async-projection') return Promise.resolve(prepareJessicaWarningEvent(raw)) as unknown as string;
       if (fault === 'revoked-during-projection') f.state.trusted = false;
       const projected = JSON.parse(prepareJessicaWarningEvent(raw)) as Record<string, unknown>;
-      if (fault === 'unknown-version') projected.schemaVersion = 2;
+      if (fault === 'unknown-version') projected.schemaVersion = 3;
       if (fault === 'extra-field') projected.unrelated = 'must-not-be-admitted';
       return JSON.stringify(projected);
     });

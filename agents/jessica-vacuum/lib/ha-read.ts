@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import Type, { type Static } from 'typebox';
 import { decode, object, plain, fail, freeze, timestamp } from '../../../integrations/openclaw/benson-routing/core/value.js';
@@ -8,12 +9,48 @@ import { deny } from './errors.js';
 import type { Observation, ReadData, ReadItem } from './results.js';
 
 export const VACUUM_ENTITY = 'vacuum.jesica_jesica';
-// Source-only FC7 policy: freshness of the HA observation, not a claim that
-// hardware was independently sampled. No numeric fault semantics are inferred.
+// Dreame v2.0.0b23 excludes WARNING_ERROR_CODE from has_error. Use the
+// integration's public attribute names. Two mop rotation codes share a name.
+const deviceWarnings = ['Remove mop','Mop removed','Clean mop pad','Blocked','Water tank dry','Mop pad stop rotate',
+  'Station disconnected','Dust bag full','Self test failed','Low battery turn off','No tank box','Water box empty',
+  'Filter blocked','Check mop install','Wash failed','Laser','Battery low','Slippery floor',
+  'Onboard water tank empty','Onboard dirty water tank full'] as const;
+const waterWarnings = ['No water left','No water left after clean','No water for clean','Low water','Tank not installed'] as const;
+export type JessicaWarning = typeof deviceWarnings[number] | typeof waterWarnings[number] | 'Brush';
+export const waterWarning = (name:string) => waterWarnings.some(value => value === name);
+export const FaultConditionSchema = Type.Union([Type.Enum([...deviceWarnings,...waterWarnings,'Brush','device']),
+  Type.String({pattern:'^device-[a-f0-9]{64}$'})]);
+
+function deviceWarningsAt(state:unknown, a:Record<string,unknown>) {
+  const conditions = new Set<string>();
+  const known = (name:unknown): name is typeof deviceWarnings[number] => deviceWarnings.some(value => value === name);
+  if (known(a.error)) conditions.add(a.error);
+  else if (a.has_error === true) {
+    // Only the flag authorizes an unlisted error. Never relay provider text.
+    const name = a.error;
+    conditions.add(name === 'Brush' ? name : typeof name === 'string' && name && name !== 'No error'
+      ? 'device-' + createHash('sha256').update(name).digest('hex') : 'device');
+  }
+  // The provider's error and has_error describe only the first fault.
+  if (plain(a.faults)) for (const [code,name] of Object.entries(a.faults)) {
+    if (Number.isSafeInteger(Number(code)) && Number(code) > 0 && String(Number(code)) === code &&
+        (known(name) || name === 'Brush')) conditions.add(name);
+  }
+  if (typeof a.low_water_warning === 'string' && waterWarning(a.low_water_warning)) conditions.add(a.low_water_warning);
+  const waterInactive = a.low_water === undefined || a.low_water === false;
+  const waterClear = a.low_water_warning === 'No warning' && waterInactive;
+  const clear = !conditions.size && a.has_error === false && a.error === 'No error' && state !== 'error' &&
+    (a.faults === undefined || plain(a.faults) && !Object.keys(a.faults).length) &&
+    (waterClear || a.low_water_warning === undefined && waterInactive);
+  const paused = a.running === false && (a.paused === true || a.washing_paused === true ||
+    a.returning_paused === true || a.returning_to_wash_paused === true);
+  return {conditions:[...conditions].sort(), clear, waterClear, paused};
+}
+
 export const WARNING_EVENT_MAX_AGE_MS = 30_000;
-const WarningEventRequestSchema = object({ schemaVersion: Type.Literal(1), kind: Type.Literal('jessica.warning-event'),
+const WarningEventRequestSchema = object({ schemaVersion: Type.Literal(2), kind: Type.Literal('jessica.warning-event'),
   deviceEntity: Type.String(), state: Type.String(), hasError: Type.Boolean(),
-  fault: Type.Optional(Type.Enum(['brush','device','clear'])),
+  conditions: Type.Array(FaultConditionSchema), clear:Type.Boolean(), waterClear:Type.Boolean(), paused:Type.Boolean(),
   timeFired: Type.String(), lastUpdated: Type.String() });
 /** Reduce only an authenticated native event selected by ingress. Authority and
  * original-frame identity remain outside this domain-owned payload. */
@@ -22,26 +59,26 @@ export function prepareJessicaWarningEvent(raw: unknown): string {
       raw.event.event_type !== 'state_changed' || !plain(raw.event.data)) fail('jessica_warning_event_invalid');
   const event = raw.event, data = raw.event.data, state = data.new_state;
   if (!plain(state) || state.entity_id !== data.entity_id || !plain(state.attributes)) fail('jessica_warning_device_or_signal_invalid');
-  return JSON.stringify({ schemaVersion: 1, kind: 'jessica.warning-event', deviceEntity: data.entity_id,
+  return JSON.stringify({ schemaVersion: 2, kind: 'jessica.warning-event', deviceEntity: data.entity_id,
     state: state.state, hasError: state.attributes.has_error,
-    ...(state.attributes.has_error === true ? {fault:state.attributes.error === 'Brush' ? 'brush' : 'device'} :
-      state.attributes.has_error === false && state.attributes.error === 'No error' && state.state !== 'error' ? {fault:'clear'} : {}),
+    ...deviceWarningsAt(state.state,state.attributes),
     timeFired: event.time_fired, lastUpdated: state.last_updated });
 }
-/** Only projection v1 is admitted: legacy raw events and unknown versions fail
- * closed. Freshness and device semantics remain this domain's responsibility. */
+/** Ephemeral projection. Raw events and unsupported versions fail closed. */
 export function projectJessicaWarningEvent(raw: unknown, registry: Registry, now: number) {
   const input = decode(WarningEventRequestSchema, raw, 'jessica_warning_projection_invalid');
   if (!Number.isSafeInteger(now) || registry.mapBinding.deviceEntity !== VACUUM_ENTITY ||
       input.deviceEntity !== registry.mapBinding.deviceEntity ||
-      ['unknown', 'unavailable'].includes(input.state)) fail('jessica_warning_device_or_signal_invalid');
+      !input.state || ['unknown', 'unavailable'].includes(input.state) ||
+      input.clear && (input.state === 'error' || input.hasError || input.conditions.length) ||
+      input.hasError && !input.conditions.length) fail('jessica_warning_device_or_signal_invalid');
   if (!timestamp(input.timeFired) || !timestamp(input.lastUpdated)) fail('jessica_warning_timestamp_invalid');
   const fired = Date.parse(input.timeFired), updated = Date.parse(input.lastUpdated);
   if (updated > fired || fired > now || now - updated > WARNING_EVENT_MAX_AGE_MS) fail('jessica_warning_evidence_not_fresh');
+  const active = input.conditions.length > 0;
   return freeze({ kind: 'device-warning' as const, deviceEntity: VACUUM_ENTITY,
-    condition: 'device-reports-error' as const, active: input.hasError,
-    ...(input.fault === 'brush' || input.fault === 'clear' ? {fault:input.fault} : {}),
-    severity: input.hasError ? 'warning' as const : null,
+    conditions: input.conditions, active, clear:input.clear, waterClear:input.waterClear, paused:input.paused,
+    severity: active ? 'warning' as const : null,
     observedAt: input.lastUpdated, sourceKind: 'ha_event' as const, taskCorrelation: 'unknown' as const });
 }
 export const HaEntitySchema = Type.Object({ entity_id: Nonempty, state: Type.String(),
@@ -343,7 +380,7 @@ interface ObservedCleaning {
   candidate?: { key: number; row: Readonly<Record<string, unknown>>; publishedAt: number; observedAt: string };
   control?: Dispatch; controlSeen?: string; stopClearedAt?: number;
   ended?: boolean;
-  faultPause?: { at: string; area: number; resumed: boolean; nativeResume: boolean };
+  faultPause?: { at: string; area: number; resumed: boolean; nativeResume: boolean; water: boolean };
   maintenanceAt?: string; settledAt?: string; faultAt?: string; interruption?: boolean; blocked?: boolean;
   invalid: boolean; sequenceChanged?: boolean; serviceAt?: string; nativeStartAt?: string;
 }
@@ -441,7 +478,7 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
     const t = a.task_status_device_observation;
     if (state.state !== 'docked' || !plain(t) || t.value !== 0 || !timestamp(t.source_read_at) || !timestamp(state.last_updated) ||
         Date.parse(t.source_read_at) <= readinessAfter || Date.parse(t.source_read_at) > Date.parse(state.last_updated) || Date.parse(state.last_updated) > now() ||
-        a.docked !== true || a.has_error !== false || a.error !== 'No error' || a.cleaning_paused !== 0 || !emptyScope(a.active_segments) ||
+        a.docked !== true || !deviceWarningsAt(state.state,a).clear || a.cleaning_paused !== 0 || !emptyScope(a.active_segments) ||
         a.selected_map_id !== registry.mapBinding.mapId || !Array.isArray(a.schedule) || a.schedule.length ||
         ['started','paused','running','returning','washing','washing_paused','drying','returning_to_wash','returning_to_wash_paused','returning_paused','scheduled_clean'].some(k => a[k] !== false)) return null;
     return t.source_read_at;
@@ -454,23 +491,37 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
       Date.parse(sourceAt) <= Date.parse(updated) && Date.parse(updated) <= Date.parse(at) &&
       now() - Date.parse(sourceAt) <= WARNING_EVENT_MAX_AGE_MS;
     if (run && Date.parse(at) >= Date.parse(run.dispatchedAt)) {
+      const signal = deviceWarningsAt(state.state,a);
+      const warning = signal.conditions.length > 0;
       const taskMatches = fresh && Date.parse(sourceAt) >= Date.parse(run.dispatchedAt) &&
-        task.value === (run.segments.length ? 3 : 1) && a.started === true && a.docked === false &&
+        task.value === (run.segments.length ? 3 : 1) && a.started === true &&
         (run.segments.length ? matchesSegments(a.active_segments,run.segments) : emptyScope(a.active_segments));
-      const faultPause = taskMatches && a.has_error === true && a.paused === true && a.running === false;
-      if (state.state === 'error' || a.has_error === true) {
-        if (fresh && Date.parse(sourceAt) >= Date.parse(run.dispatchedAt) && a.has_error === true &&
+      const faultPause = taskMatches && signal.paused && (a.docked === false || a.docked === true && a.washing_paused === true) &&
+        (warning || run.faultPause && !run.faultPause.resumed && !run.ended && !run.candidate);
+      if (state.state === 'error' || warning) {
+        if (fresh && Date.parse(sourceAt) >= Date.parse(run.dispatchedAt) && warning && typeof a.has_error === 'boolean' &&
             (task.value === 0 || task.value === (run.segments.length ? 3 : 1))) {
           run.faultAt ??= sourceAt;
           if (faultPause && !run.control && !run.candidate && typeof a.cleaned_area === 'number' && a.cleaned_area >= 0) {
             if (!run.faultPause || run.faultPause.resumed)
-              run.faultPause = {at:sourceAt,area:a.cleaned_area,resumed:false,nativeResume:false};
+              run.faultPause = {at:sourceAt,area:a.cleaned_area,resumed:false,nativeResume:false,water:false};
+            run.faultPause.water ||= signal.conditions.some(waterWarning);
           } else if (run.faultPause) delete run.faultPause;
         }
         else run.invalid = true;
       }
+      // Even a pause with a stale task sample excludes its area from later progress.
+      if (signal.paused && run.faultPause && !run.faultPause.resumed) {
+        if (!timestamp(updated) || Date.parse(updated) > Date.parse(at) ||
+            typeof a.cleaned_area !== 'number' || a.cleaned_area < 0) run.invalid = true;
+        else {
+          if (Date.parse(updated) > Date.parse(run.faultPause.at)) run.faultPause.at = updated;
+          run.faultPause.area = Math.max(run.faultPause.area,a.cleaned_area);
+        }
+      }
       if (interrupted(a)) run.interruption = true;
       if (['unavailable','unknown'].includes(String(state.state)) || state.state === 'paused' && !run.control && !faultPause ||
+          run.faultPause?.resumed && signal.paused && !run.control ||
           a.scheduled_clean === true || (a.selected_map_id != null && a.selected_map_id !== registry.mapBinding.mapId) ||
           (a.selected_map != null && a.selected_map !== registry.mapBinding.mapName)) run.invalid = true;
       const currentSample = fresh && Date.parse(sourceAt) >= Date.parse(run.dispatchedAt);
@@ -500,8 +551,9 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
       if (currentTask && a.paused === true && !run.control && !faultPause) run.invalid = true;
       // A fault clear alone proves no continuity. Require fresh positive progress
       // in the original scope and a history start preceding the fault.
-      if (run.faultPause && !run.candidate && taskMatches && running && a.paused === false &&
-          a.has_error === false && a.error === 'No error' && Date.parse(sourceAt) > Date.parse(run.faultPause.at) &&
+      if (run.faultPause && !run.candidate && taskMatches && a.docked === false && running && a.paused === false &&
+          a.washing_paused !== true && a.returning_paused !== true && a.returning_to_wash_paused !== true && signal.clear &&
+          (!run.faultPause.water || signal.waterClear) && Date.parse(sourceAt) > Date.parse(run.faultPause.at) &&
           typeof a.cleaned_area === 'number' && a.cleaned_area > run.faultPause.area)
         run.faultPause.resumed = true;
       if (currentSample || running) observeScope(run,a,registry);

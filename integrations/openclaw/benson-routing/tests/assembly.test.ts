@@ -445,6 +445,7 @@ for (const fault of ['none', 'cancel-before-effect', 'domain-before-effect', 'pe
           const at = f.clock().toISOString();
           f.evidence.status = { observedAt: at, sourceUpdatedAt: at, state: 'cleaning', activeSegments: [f.room.segmentId], currentSegment: null };
           f.evidence.taskStatus = { observedAt: at, sourceUpdatedAt: at, state: 'room_cleaning' };
+          f.evidence.taskDevice = { value:3, sourceReadAt:at };
           return { accepted: true };
         } } });
     let captured: ReturnType<typeof currentNativeTurn> | undefined;
@@ -487,7 +488,7 @@ for (const fault of ['none', 'cancel-before-effect', 'domain-before-effect', 'pe
       assert.equal(native.controller.beforeNativeDeliver(payload(), { kind: 'final' }), null);
     } else {
       const approved = await resolved; assert(plain(approved));
-      assert.equal(approved.text, 'התחלתי לנקות את הסלון.'); assert.equal(effects, 1); assert(reads > 0);
+      assert.equal(approved.text, 'ג׳סיקה קיבלה את המשימה לנקות את הסלון.'); assert.equal(effects, 1); assert(reads > 0);
       assert(captured); const retainedTurn = captured; assert.throws(() => retainedTurn.source(toolContext));
       if (fault === 'cancel-before-deliver') abort.abort();
       if (fault === 'route-changed') native.ctx.From = '+15550000003';

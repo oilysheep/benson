@@ -247,8 +247,8 @@ export function createHaDevice(transport: HaTransport, scope: DispatchScope, clo
     }
     const observedAt = clock().toISOString();
     let home: Pick<DeviceSnapshot, 'taskDevice' | 'homeGeometry'> = {};
-    if (reviewed.owned && !reviewed.home) {
-      const t = decode(HomeTask, state.attributes.task_status_device_observation, 'control_task_invalid');
+    if (!reviewed.home && (reviewed.owned || !reviewed.control)) {
+      const t = decode(HomeTask, state.attributes.task_status_device_observation, 'room_task_invalid');
       home.taskDevice = { value:t.value, sourceReadAt:t.source_read_at };
     }
     if (reviewed.home) {

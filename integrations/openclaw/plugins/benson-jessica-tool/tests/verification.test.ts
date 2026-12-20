@@ -9,6 +9,25 @@ import { createDomainCore } from '../../../../../agents/jessica-vacuum/lib/domai
 import { loadRegistry } from '../../../../../agents/jessica-vacuum/lib/registry.js';
 import { preconditions, verifyStep } from '../../../../../agents/jessica-vacuum/lib/verification.js';
 import type { Active } from '../../../../../agents/jessica-vacuum/lib/operation-state.js';
+test('a cached room launch cannot establish a device task before a new direct observation', () => {
+  const at = (s:string) => '2026-12-20T12:23:' + s + 'Z';
+  const f = fixture('.', () => new Date(at('20.000'))), registry = loadRegistry(f.registry);
+  const before = {...f.intent.before,taskDevice:{value:0,sourceReadAt:at('06.206')}};
+  const active:Active = {...f.intent,before,resourceGeneration:1,revision:2,phase:'verifying',dispatch:'accepted',
+    dispatchStartedAt:at('21.541'),plan:{...f.intent.plan,rooms:[{slug:'guest_bathroom',segmentId:10}],roomTaskSignal:true}};
+  const step = {kind:'command' as const,operation:'clean' as const,targetKind:'rooms' as const,segments:[10],workflowId:null};
+  const observedAt = at('24.823');
+  const cached = {...f.evidence,taskDevice:before.taskDevice,
+    status:{observedAt,sourceUpdatedAt:at('23.897'),state:'cleaning',activeSegments:[10],currentSegment:null},
+    taskStatus:{observedAt,sourceUpdatedAt:at('21.698'),state:'room_cleaning'}};
+  for (const taskDevice of [null,before.taskDevice,{value:3,sourceReadAt:at('06.206')},{value:3,sourceReadAt:at('24.100')}])
+    assert.equal(verifyStep(active,step,{...cached,taskDevice},new Date(observedAt),registry).kind,'pending');
+  const direct = {value:3,sourceReadAt:at('29.564')};
+  const confirmed = verifyStep(active,step,{...cached,taskDevice:direct,
+    status:{...cached.status,sourceUpdatedAt:at('30.401'),observedAt:at('31.020')}},new Date(at('31.020')),registry);
+  assert.equal(confirmed.kind,'verified');
+  assert.deepEqual(confirmed.observation?.deviceTask,direct);
+});
 test('owned command needs exact task codes and fresh device evidence across room and home scopes', () => {
   const f = fixture(), registry = loadRegistry(f.registry), geometry = 'a'.repeat(64);
   for (const count of [0,1,2,3]) for (const operation of ['stop','dock','pause'] as const) {

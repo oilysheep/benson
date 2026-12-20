@@ -5,7 +5,7 @@ import { object, decode, fail, freeze, boundedCopy, assertion, TextSchema, nulla
 import { isDeepStrictEqual } from 'node:util';
 import type { GrantedSourceDependencies } from '../../../integrations/openclaw/benson-routing/core/request-control.js';
 import type { DomainNotification, SourceInput, NoRunOutcome } from '../../../integrations/openclaw/benson-routing/core/contracts.js';
-import { prepareJessicaWarningEvent, projectJessicaWarningEvent, prepareJessicaCompletionEvent, projectJessicaCompletionEvent, verifyJessicaCompletionProof } from './ha-read.js';
+import { prepareJessicaWarningEvent, projectJessicaWarningEvent, waterWarning, prepareJessicaCompletionEvent, projectJessicaCompletionEvent, verifyJessicaCompletionProof } from './ha-read.js';
 import { loadRegistry, resolveRooms, reviewedRooms, type Registry } from './registry.js';
 import { createSourceAdmissionController, NATIVE_READ_ADMISSION_VERSION, type SourceAdmissionController } from '../../../integrations/openclaw/benson-routing/core/request-control.js';
 import { TaskEnvelopeSchema, type TaskEnvelope, type ConsumedPending, type AnyDomainResult, type NativeDispatchReadAdmission, type NativeActionOutcome } from '../../../integrations/openclaw/benson-routing/core/contracts.js';
@@ -14,7 +14,7 @@ import { validateTaskEnvelope } from '../../../integrations/openclaw/benson-rout
 import { readDomainFactsData, withDomainPending, validateDomainResultEnvelope } from '../../../integrations/openclaw/benson-routing/core/domain-result.js';
 import { createNoRunDomainResult, NATIVE_READ_OUTCOME_VERSION, RESPONSE_CONTRACT_VERSION } from '../../../integrations/openclaw/benson-routing/core/envelope.js';
 import { controlReadResponse, controlActionResponse, controlNotificationResponse } from '../../../integrations/openclaw/benson-routing/core/response-control.js';
-import { renderJessicaReadText, renderJessicaStartText, renderJessicaCompletionText, renderRoomQuestion, interpretationUnavailable, startRoomLabels } from './presentation.js';
+import { renderJessicaReadText, renderJessicaStartText, renderJessicaCompletionText, renderJessicaWarning, renderRoomQuestion, interpretationUnavailable, startRoomLabels } from './presentation.js';
 import { validateResult, type Observation, type Result } from './results.js';
 import { changedFields } from './verification.js';
 import { IdentitySchema, parseExecuteRequest, type Preferences, type RoomProfile, type ExecuteRequest } from './schemas.js';
@@ -434,7 +434,9 @@ export async function executeJessicaRoomTask(raw: unknown, deps: {
     assertCurrent: current, assertDomainOutcome(outcome) {
       current();
       if (!expected || !isDeepStrictEqual(outcome, boundedCopy(expected))) fail('jessica_action_outcome_mismatch');
-      assertion(assertEvidence(outcome.evidence.facts), 'jessica_action_witness_async');
+      // The outcome above includes the exact outward projection. Recheck the
+      // original receipt against its witness, including on a legacy replay.
+      assertion(assertEvidence(result), 'jessica_action_witness_async');
     } });
   const admission = controller.admit({ schemaVersion: 5, kind: 'benson.source-input', domain: 'jessica-vacuum', scope: 'action', request: task.request, action });
   const authority = { signal: deps.authority.signal, assertCurrent: () => controller.assertCurrent(admission) };
@@ -482,21 +484,27 @@ export async function executeJessicaRoomTask(raw: unknown, deps: {
     (request.operation === 'clean' ? correlation.plan.targetKind !== request.target?.kind || correlation.plan.settings !== null ||
     !isDeepStrictEqual(correlation.plan.profile?.preferences, request.preferences) ||
     !isDeepStrictEqual(correlation.plan.rooms, rooms.map(({ slug, segmentId }) => ({ slug, segmentId }))) : !correlation.plan.controlOf))) fail('jessica_action_correlation_missing');
-  // A fresh history lookup proves the original start at its recorded time.
-  // It cannot establish current device status or a new dispatch.
-  const observedAt = previous && data?.observation?.observedAt;
-  const facts = validateResult(result, correlation?.plan ?? null, observedAt ? new Date(observedAt) : clock());
+  // Validate history at its recorded time without upgrading cached evidence.
+  const dispatchOnly = result.status === 'success' && result.operation === 'clean' && data?.rooms.length &&
+    correlation?.plan.roomTaskSignal && !data.observation?.deviceTask;
+  const observedAt = (previous || dispatchOnly) && data?.observation?.observedAt;
+  let facts = validateResult(result, correlation?.plan ?? null, observedAt ? new Date(observedAt) : clock());
   const outcome = control === 'pause' ? 'paused' : control === 'stop' ? 'stopped' : control === 'dock' ? 'docked' : 'started';
   if (facts.operation !== action.operation || facts.pendingContext !== null || facts.status === 'clarification_required' ||
     (data && (!control && !isDeepStrictEqual(data.rooms, rooms.map(room => room.slug)) || Object.keys(data.appliedSettings).length)) ||
     (facts.status === 'success' && data?.outcome !== outcome)) fail('jessica_action_result_scope');
+  if (dispatchOnly) {
+    facts = validateResult({...facts,status:'failure',verified:false,data:{...data,outcome:'accepted'},
+      error:{code:'STATE_UNVERIFIED',stage:'verification',retryable:false,retryMode:'reconcile',sideEffects:'observed',
+        message:'Room dispatch recorded without a direct device task observation'}});
+  }
   const possible = facts.error?.sideEffects === 'possible', known = facts.status === 'success' || facts.error?.sideEffects === 'observed';
   const effectStatus = possible ? 'possible' : known ? 'known' : 'none';
   const unsettled = possible || facts.error?.sideEffects === 'observed' || facts.error?.retryMode === 'reconcile';
   const reason = control ? 'JESSICA_CONTROL_NOT_SETTLED' : 'JESSICA_START_NOT_SETTLED';
   const reconciliation = { required: unsettled, reason: unsettled ? reason : null };
   const details = effectStatus === 'none' ? [] : [{ kind: 'jessica-dispatch', requestId: admission.requestId, ...(data ? { operationId: data.operationId } : {}),
-    verified: facts.status === 'success', scope: control ?? 'cleaning_start_only' }];
+    verified: facts.status === 'success', ...dispatchOnly ? {} : {scope: control ?? 'cleaning_start_only'} }];
   expected = freeze({ schemaVersion: 5, kind: 'benson.no-run',
     admission: { authorityKind: 'native-action', requestId: admission.requestId, domain: admission.domain, subject: admission.authority.subject, action },
     disposition: facts.status === 'success' ? 'handled' : possible || reconciliation.required ? 'unresolved' : 'failed',
@@ -520,7 +528,7 @@ export async function executeJessicaRoomTask(raw: unknown, deps: {
     verified: facts.verified, verificationScope: facts.status === 'success' ? control ? [outcome] : rooms.length ? ['room_cleaning_start'] : ['home_cleaning_start'] : [],
     data: roomLabels ? { ...display.data, roomLabels } : display.data, warnings: facts.warnings, error: facts.error, effects: details,
     uncertainty: possible || reconciliation.required ? [{ code: reason }] : [], pendingContext: null }) });
-  deps.retainResult?.(() => { retained(); assertEvidence(facts); });
+  deps.retainResult?.(() => { retained(); assertEvidence(result); });
   return domainResult;
 }
 
@@ -537,7 +545,7 @@ function selectWarning(frame: unknown) {
 export function createJessicaWarningEventEntry(deps: {
   registry: Registry; now(): number; readAuthority: GrantedSourceDependencies['readAuthority'];
 }) {
-  return Object.freeze({ id:'jessica.device-warning', description:'Observe a device error or verified clear',
+  return Object.freeze({ id:'jessica.device-warning', description:'Observe a device error, warning or verified clear',
     eventTypes:['state_changed'], scope:'read' as const, entityIds: Object.freeze([deps.registry.mapBinding.deviceEntity]),
     prepareRequest: selectWarning,
     execute(input: SourceInput, assertCurrent: () => void) {
@@ -558,7 +566,8 @@ export function createJessicaWarningEventEntry(deps: {
         evidence: { ref: admission.source.inputId, observedAt: facts.observedAt, freshness: 'fresh', facts },
         effects: { status: 'none', refs: [] }, reconciliation: { required: false, reason: null }, notification: null, error: null });
       const response = controlReadResponse(expected, { controller, admission, renderOutcome: () => ({ schemaVersion: 2,
-        message: facts.active ? 'Jessica reports a device error. Cleaning-task correlation is unknown.' : 'Jessica reports no device error. Cleaning-task correlation is unknown.' }) });
+        message: (facts.active ? 'Jessica reports a device error or warning.' : facts.clear ?
+          'Jessica reports no current error or warning.' : 'Jessica’s warning state is unknown.') + ' Cleaning-task correlation is unknown.' }) });
       return createNoRunDomainResult(response, { controller, admission, language: 'en', normalizeFacts: () => ({
         status: 'success', domain: admission.domain, domainSchemaVersion: '1', operation: 'warning', verified: true,
         verificationScope: ['ha_device_error_observation'], data: facts, warnings: [], error: null,
@@ -569,23 +578,37 @@ export function createJessicaWarningEventEntry(deps: {
 export function createJessicaFaultEventEntry(deps: {
   registry: Registry; now():number; readAuthority: GrantedSourceDependencies['readAuthority'];
   route: DomainNotification['route']; policyRevision:string;
-  state: Pick<OperationState,'transitionFault'|'archiveFault'>;
+  state: Pick<OperationState,'prepareFault'|'archiveFault'>;
   deliver(notification:DomainNotification, guard:()=>void, commit:(guard:()=>void)=>Promise<boolean>,
     archive:(receipt:CompletionReceipt,guard:()=>void)=>Promise<void>):Promise<boolean>;
 }) {
-  let previous: boolean | undefined, episodeAt: string | undefined, last = -Infinity;
-  return Object.freeze({ id:'jessica.device-fault', description:'Notify once per active fault until a verified clear',
+  // Pre-subscription frames cannot establish a new edge after restart.
+  const activatedAt = deps.now();
+  let previous: string | undefined, last = -Infinity;
+  let cleared = -Infinity, waterCleared = -Infinity, pauseEnded = -Infinity;
+  let stationOpen = false, unclaimed: 'device' | 'water' | undefined;
+  return Object.freeze({ id:'jessica.device-fault', description:'Notify once per condition and report a pause persisting at clear',
     eventTypes:['state_changed'], entityIds:[deps.registry.mapBinding.deviceEntity], scope:'notify' as const,
     prepareRequest(frame:unknown) {
       const request = selectWarning(frame);
       if (request === null) return null;
       const facts = projectJessicaWarningEvent(JSON.parse(request),deps.registry,deps.now());
       const observed = Date.parse(facts.observedAt);
-      if (observed <= last || !facts.active && facts.fault !== 'clear') return null;
+      if (observed < activatedAt || observed <= last) return null;
       last = observed;
-      if (previous === facts.active) return null;
-      previous = facts.active;
-      episodeAt = facts.observedAt;
+      if (facts.active || !facts.paused) pauseEnded = observed;
+      if (!facts.active && !facts.clear) return null;
+      const edge = JSON.stringify([facts.conditions,facts.paused,facts.clear && facts.waterClear]);
+      if (previous === edge) return null;
+      previous = edge;
+      // Ingress can project later frames while an earlier send awaits its
+      // claim. A different warning does not revoke a still-uncleared one.
+      stationOpen ||= facts.conditions.some(waterWarning);
+      if (facts.clear && (!stationOpen || facts.waterClear)) {
+        cleared = observed;
+        if (facts.waterClear) waterCleared = observed;
+        stationOpen = false;
+      }
       return request;
     },
     async execute(input:SourceInput, assertCurrent:()=>void) {
@@ -599,10 +622,12 @@ export function createJessicaFaultEventEntry(deps: {
           if (!isDeepStrictEqual(outcome,boundedCopy(expected))) fail('jessica_fault_outcome_mismatch');
         }});
       const admission = controller.admit(input), facts = project(), recipient = deps.route.recipient;
-      if (admission.authority.subject !== recipient || !facts.active && facts.fault !== 'clear') fail('jessica_fault_scope_invalid');
-      const identity = 'fault-' + createHash('sha256').update(JSON.stringify([facts.deviceEntity,recipient,facts.observedAt])).digest('hex');
-      const content = facts.fault === 'brush' ? 'ג׳סיקה מדווחת על תקלה במברשת. יש לבדוק את המברשת.' :
-        'ג׳סיקה מדווחת על תקלה. יש לבדוק את המכשיר באפליקציית Dreame.';
+      if (admission.authority.subject !== recipient || !facts.active && !facts.clear) fail('jessica_fault_scope_invalid');
+      const change = await deps.state.prepareFault(facts,unclaimed);
+      const conditions = change?.added ?? [];
+      const identity = 'fault-' + createHash('sha256').update(JSON.stringify(
+        [facts.deviceEntity,recipient,conditions,facts.paused,facts.observedAt])).digest('hex');
+      const content = renderJessicaWarning(conditions,facts.clear);
       const response = (status:'prepare'|'suppressed'|'confirmed'|'unknown') => {
         const sent = status === 'confirmed', unknown = status === 'unknown';
         expected = freeze({schemaVersion:1,kind:'benson.no-run',
@@ -617,27 +642,34 @@ export function createJessicaFaultEventEntry(deps: {
         return controlNotificationResponse(expected,{controller,admission,renderOutcome:()=>({schemaVersion:2,message:content})});
       };
       let status:'suppressed'|'confirmed'|'unknown' = 'suppressed';
-      if (!facts.active) {
-        const clear = response('suppressed').outcome;
-        await deps.state.transitionFault(false,facts.observedAt,identity,()=>{controller.validateOutcome(admission,clear);});
-      } else {
+      let claimed = false;
+      if (change && (facts.active || change.pauseNotice)) {
         const approved = response('prepare').outcome;
         if (!approved.notification) fail('jessica_fault_notification_unavailable');
-        let claimed = false;
         const superseded = new Error('jessica_fault_superseded');
         const current = () => {
-          if (episodeAt !== facts.observedAt) throw superseded;
+          const invalidatedAt = facts.clear ? pauseEnded : change.requiresWaterClear ? waterCleared : cleared;
+          if (Date.parse(facts.observedAt) < invalidatedAt) throw superseded;
           controller.validateOutcome(admission,approved);
         };
         try {
           if (await deps.deliver(approved.notification,current,
-              async guard => claimed = await deps.state.transitionFault(true,facts.observedAt,identity,guard),
+              async guard => claimed = await change.commit(identity,guard,true),
               deps.state.archiveFault)) status = 'confirmed';
         } catch (error) {
           if (claimed) status = 'unknown';
           else if (error !== superseded) throw error;
+          // Admission already witnessed this warning. Even if its message
+          // expired before claim, a paused clear still belongs to the episode.
+          else if (facts.active) unclaimed = change.requiresWaterClear ? 'water' : 'device';
         }
       }
+      // An intervening resume supersedes the pause message, not the clear.
+      if (change && facts.clear && !claimed) {
+        const clear = response('suppressed').outcome;
+        await change.commit(identity,()=>{controller.validateOutcome(admission,clear);},false);
+      }
+      if (change && facts.clear) unclaimed = undefined;
       return createNoRunDomainResult(response(status), {controller,admission,language:'he',normalizeFacts:()=>({
         status:status==='unknown'?'unknown':'success',domain:admission.domain,domainSchemaVersion:'1',operation:'device_fault',
         verified:status!=='unknown',verificationScope:['ha_device_error_observation'],data:facts,warnings:[],error:null,effects:[],

@@ -57,6 +57,7 @@ function roomActionFixture() {
           const at = f.clock().toISOString();
           f.evidence.status = { observedAt: at, sourceUpdatedAt: at, state: 'cleaning', activeSegments: mismatch ? [999] : step.segments, currentSegment: null };
           f.evidence.taskStatus = { observedAt: at, sourceUpdatedAt: at, state: 'room_cleaning' };
+          f.evidence.taskDevice = { value: 3, sourceReadAt: at };
         }
         afterDispatch();
         if (unknown) throw new Error('fixture transport outcome unknown');
@@ -143,7 +144,7 @@ test('source-bound room action: Tal original input to verified start and Respons
   assert.deepEqual(result.facts.verificationScope, ['room_cleaning_start']);
   assert.equal(result.effects.status, 'known'); assert.equal(result.effects.reconciliation.required, false);
   assert.equal(result.content?.state, 'usable');
-  assert(result.content?.state === 'usable'); assert.equal(result.content.text, 'התחלתי לנקות את הסלון.');
+  assert(result.content?.state === 'usable'); assert.equal(result.content.text, 'ג׳סיקה קיבלה את המשימה לנקות את הסלון.');
   assert(plain(result.facts.data) && typeof result.facts.data.operationId === 'string');
   const retained = await f.executor.state.correlation(result.facts.data.operationId); assert(retained);
   assert.equal(retained.owner.requesterId, 'tal'); assert.equal(retained.owner.requestEpoch, 'original-input');
@@ -177,24 +178,26 @@ test('Hebrew send-to-clean imperatives enter the action path with the complete o
 });
 test('cleaning start names verified targets, requested settings and only actual temporary restoration', () => {
   const registry = loadRegistry(domainFixture().registry);
-  const render = (command: string, changes: import('../../../../../agents/jessica-vacuum/lib/results.js').ActionData['profileChanges']) => {
+  const render = (command: string, changes: import('../../../../../agents/jessica-vacuum/lib/results.js').ActionData['profileChanges'], legacy=false) => {
     const { request, rooms } = resolveJessicaRoomAction(registry,command);
     const at = '2026-12-16T07:55:26.154Z';
     return renderJessicaStartText({schemaVersion:'1',domain:'jessica-vacuum',operation:'clean',status:'success',
       verified:true,warnings:[],error:null,pendingContext:null,data:{operationId:'start',rooms:rooms.map(r=>r.slug),
         outcome:'started',dispatch:'accepted',appliedSettings:{},requestedProfile:request.preferences!,
         profileChanges:changes!,observation:{state:'cleaning',observedAt:at,sourceUpdatedAt:at,
+          ...legacy ? {} : {deviceTask:{value:3,sourceReadAt:at}},
           activeSegments:rooms.map(r=>r.segmentId),currentSegment:null}}}, startRoomLabels(rooms));
   };
   const command = 'נקי את שירותי האורחים עם עוצמת שאיבה רגילה';
-  const start = 'התחלתי לנקות את שירותי האורחים בעוצמת שאיבה רגילה.';
+  const start = 'ג׳סיקה קיבלה את המשימה לנקות את שירותי האורחים בעוצמת שאיבה רגילה.';
+  assert.equal(render(command,[],true),'שלחתי לג׳סיקה בקשה לנקות את שירותי האורחים בעוצמת שאיבה רגילה.');
   assert.equal(render(command,[{key:'suction',segment:null,value:'standard',status:'verified'}]),
     start + ' בסיום אחזיר את עוצמת השאיבה להגדרה הקודמת.');
   assert.equal(render(command,[]),start);
   assert.equal(render('Clean kitchen with wash every 15 minutes and save settings',[]),
-    'התחלתי לנקות את המטבח עם שטיפת מטליות כל 15 דקות. שמרתי את ההגדרות.');
+    'ג׳סיקה קיבלה את המשימה לנקות את המטבח עם שטיפת מטליות כל 15 דקות. שמרתי את ההגדרות.');
   assert.equal(render('Clean kitchen: quiet suction then hallway: twice with strong suction',[]),
-    'התחלתי לנקות. לפי התכנון אנקה את המטבח בעוצמת שאיבה שקטה ואז את המסדרון בעוצמת שאיבה חזקה ובשני סבבים.');
+    'ג׳סיקה קיבלה את המשימה לנקות את המטבח בעוצמת שאיבה שקטה ואז את המסדרון בעוצמת שאיבה חזקה ובשני סבבים.');
 });
 test('natural cleaning requests keep exact modes, lifetimes, ranges and ordered profiles', () => {
   const registry = loadRegistry(domainFixture().registry);
@@ -307,7 +310,7 @@ test('native room action: Tal input through existing factory, executor and retai
   assert.equal(Compile(f.tool.outputSchema).Check(result), true);
   assert.equal(result.operation, 'clean'); assert.equal(result.executionMode, 'deterministic');
   assert.equal(result.outcome.status, 'success'); assert.deepEqual(result.facts.verificationScope, ['room_cleaning_start']);
-  assert.equal(result.content?.state === 'usable' ? result.content.text : '', 'התחלתי לנקות את הסלון.');
+  assert.equal(result.content?.state === 'usable' ? result.content.text : '', 'ג׳סיקה קיבלה את המשימה לנקות את הסלון.');
   assert.equal(f.state.records.length, 1); f.state.guards[0]!();
   assert.equal(f.state.reads, 0); assert.equal(f.effects(), 1);
   assert(plain(result.facts.data) && typeof result.facts.data.operationId === 'string');
@@ -442,10 +445,10 @@ test('native room action: native Response owner prepares only the verified start
   // may have no adjacent config directory at all.
   f.room.aliases = f.room.aliases.filter(alias => alias !== 'הסלון');
   const result = validateDomainResult((await f.run()).details);
-  assert.equal(result.content?.state === 'usable' && result.content.text, 'התחלתי לנקות את סלון.');
+  assert.equal(result.content?.state === 'usable' && result.content.text, 'ג׳סיקה קיבלה את המשימה לנקות את סלון.');
   const response = nativeActionResponse(f, result);
   const prepared = response.prepare({ text: 'Untrusted completion claim from Main' });
-  assert.equal(prepared.text, 'התחלתי לנקות את סלון.');
+  assert.equal(prepared.text, 'ג׳סיקה קיבלה את המשימה לנקות את סלון.');
   assert(plain(result.facts.data));
   assert.equal(renderJessicaDomainResult({ ...result, facts: { ...result.facts,
     data: { ...result.facts.data, roomLabels: [{ slug: f.room.slug, segmentId: 999, label: f.room.label }] } } },
@@ -550,6 +553,7 @@ for (const fault of ['none', 'forged-intent', 'foreign-source', 'foreign-caller'
               await guard.assertMutationCurrent(); guard.assertCurrent(); effects++; f.tick(); const at = f.clock().toISOString();
               f.evidence.status = { observedAt: at, sourceUpdatedAt: at, state: 'cleaning', activeSegments: [f.room.segmentId], currentSegment: null };
               f.evidence.taskStatus = { observedAt: at, sourceUpdatedAt: at, state: 'room_cleaning' };
+              f.evidence.taskDevice = { value: 3, sourceReadAt: at };
               if (fault === 'retired-after-effect') f.retire();
               return { accepted: true };
             } }, jsonResult: (value, verify, callId) => {
@@ -943,6 +947,31 @@ function ingressActionFixture() {
     { ...f.deps, source, assertResultCurrent() { assert(releaseLive, 'Domain release retired'); } });
   return { ...f, source, origin, run, retireRelease() { releaseLive = false; } };
 }
+test('legacy cached room replay retains the dispatch without verifying a start or issuing another command',async()=>{
+  const f=ingressActionFixture();
+  assert.equal((await f.run()).outcome.status,'success');
+  const {owner}=await f.executor.state.resource();
+  assert(owner);
+  for (const key of ['request:'+owner.requestKey,'operation:'+owner.operationId]) {
+    const row=f.store.data.get(key);
+    assert(plain(row) && plain(row.result) && plain(row.result.data) && plain(row.result.data.observation));
+    delete row.result.data.observation.deviceTask;
+  }
+  const preserved=structuredClone(f.store.data);
+  for (let second=0;second<61;second++) f.tick();
+  const replay=await f.run();
+  assert.equal(replay.outcome.status,'failure');
+  assert.deepEqual(replay.facts.verificationScope,[]);
+  assert(plain(replay.facts.data) && replay.facts.data.outcome==='accepted');
+  assert.equal(replay.effects.status,'known');
+  assert.equal(replay.effects.reconciliation.required,true);
+  const display=renderJessicaDomainResult(replay,{language:'he'});
+  assert(display.kind==='rendered' && replay.content?.state==='usable');
+  assert.equal(display.text,replay.content.text);
+  assert.match(display.text,/שלחתי לג׳סיקה בקשת ניקוי.*לא הצלחתי לאמת/);
+  assert.equal(f.effects(),1);
+  assert.deepEqual(f.store.data,preserved);
+});
 test('ingress identity: exact replay reuses result and altered exact text cannot reuse terminal history', async () => {
   const f = ingressActionFixture(), first = await f.run(); assert.equal(first.outcome.status, 'success');
   assert.deepEqual(await f.run(), first); assert.equal(f.effects(), 1);

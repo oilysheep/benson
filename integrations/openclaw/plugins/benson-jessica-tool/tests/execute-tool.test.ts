@@ -25,6 +25,7 @@ function setup() {
     const at = f.clock().toISOString();
     f.evidence.status = { observedAt: at, sourceUpdatedAt: at, state: 'cleaning', activeSegments: [f.room.segmentId], currentSegment: null };
     f.evidence.taskStatus = { observedAt: at, sourceUpdatedAt: at, state: 'room_cleaning' };
+    f.evidence.taskDevice = { value: 3, sourceReadAt: at };
     if (retireAfterPost) f.retire();
     return { accepted: true };
   } };
@@ -85,6 +86,7 @@ function haSetup(activeRooms: readonly string[] = []) {
       authority.assertCurrent(); reads.push(path);
       if (path.endsWith('vacuum.jesica_jesica')) return { entity_id: 'vacuum.jesica_jesica', state, last_updated: updatedAt,
         attributes: { has_error: false, active_segments: active, current_segment: null, suction_level: suction,
+          error:'No error',task_status_device_observation:{value:active.length ? 3 : 0,source_read_at:updatedAt},
           selected_map_id: map.mapId, selected_map: map.mapName, rooms: { [map.mapName]: map.rooms },
           shortcuts: Object.fromEntries(map.shortcuts.map(item => [String(item.id), { id: item.id, map_id: item.mapId, tasks: item.tasks }])) } };
       const entity = path.slice('/api/states/'.length);
