@@ -39,10 +39,14 @@ Use the following decisions.
   that cannot be represented completely.
 - `no_action` with null operation covers negation, quotation, hypothetical
   requests and other text that does not ask for a current device action.
-- `read` names the requested read operation. For a successful status read
-  with a version 2 facts view you may instead copy those facts unchanged.
+- `read` names the requested read operation. When a single read answers
+  the question and returns a version 2 view, copy its entire `facts` object
+  unchanged into the version 6 report instead of proposing a partial decision.
+  Keep `userResponse` unavailable for host rendering. A supporting lookup
+  for an action or ambiguity still requires a partial decision.
 
-Represent the entire current text once, in order, in `parts`. Each part has
+For partial decisions, represent the entire current text once, in order,
+in `parts`. Each part has
 exactly `role` and `text`. Each span is a verbatim quote. Only whitespace may separate
 spans. Use one `directive` span for the request. Each `room` span must be
 the exact room name or reviewed alias in the source. Separate any attached

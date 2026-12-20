@@ -10,11 +10,14 @@ import { createCompletionDomainResult, createCompletionDomainResultV3 } from '..
 import { normalizeLegacyTaskResult } from '../../../benson-routing/core/legacy-response.js';
 import { boundedCopy, synchronous, decode, object, IdentifierSchema, fail, plain, assertion, read, MAX_BYTES } from '../../../benson-routing/core/value.js';
 
-/** Preserve the accepted G2 status view and raw v1 receipts. */
+/** The model and collector share one facts view of a verified read.
+ * Native receipts keep the validated Result v1. */
 export function projectJessicaReadFacts(value: Result): Facts | null {
-  if (value.operation !== 'status' || value.status !== 'success' || !value.verified || value.pendingContext !== null) return null;
+  if (value.status !== 'success' || !value.verified || value.pendingContext !== null) return null;
+  if (value.operation !== 'status' && (value.warnings.length ||
+      !['rooms', 'capabilities', 'maintenance', 'statistics'].includes(value.operation ?? ''))) return null;
   return structuredClone({ domain: value.domain, domainSchemaVersion: value.schemaVersion, operation: value.operation,
-    status: value.status, verified: value.verified, verificationScope: ['status_read'],
+    status: value.status, verified: value.verified, verificationScope: [value.operation + '_read'],
     data: value.data, warnings: value.warnings, error: value.error, pendingContext: null, effects: [], uncertainty: [] });
 }
 
@@ -32,15 +35,17 @@ export function collectJessicaReasoning(input: Omit<NativeDomainCompletionInput,
       observations.some(item => item.tool.name !== 'jessica_read')) fail('jessica_reasoning_source');
   const reads = observations.map(item => validateResult(item.tool.value));
   const final = native.terminal.messages.at(-1);
-  let proposal: JessicaMeaning | undefined, status: Facts | undefined, witness: Result | undefined;
+  let proposal: JessicaMeaning | undefined, answer: Facts | undefined, witness: Result | undefined;
   if (reads.length && plain(final) && final.role === 'assistant' && final.stopReason === 'stop' && Array.isArray(final.content)) {
     const texts = final.content.filter(part => plain(part) && part.type === 'text');
     const text: unknown = texts.length === 1 && texts[0].text;
     if (typeof text === 'string' && Buffer.byteLength(text) <= MAX_BYTES) {
       try {
         const report: unknown = JSON.parse(text);
-        const legacy = reads.length === 1 && projectJessicaReadFacts(reads[0]!);
-        if (legacy && plain(report) && same(report.facts, legacy)) status = legacy;
+        const projected = reads.length === 1 && projectJessicaReadFacts(reads[0]!);
+        // A v2 lookup alone is never a final read decision.
+        if (projected && plain(report) && report.schemaVersion === 6 && report.kind === 'domain-task' &&
+            same(report.facts, projected)) answer = projected;
         else if (plain(report) && plain(report.userResponse) && report.userResponse.state === 'unavailable' &&
             plain(report.facts) && report.facts.status === 'partial') {
           const { operation, data } = read(JessicaMeaningSchema, { operation: report.facts.operation, data: report.facts.data }, 'jessica_meaning_invalid');
@@ -54,7 +59,7 @@ export function collectJessicaReasoning(input: Omit<NativeDomainCompletionInput,
   }
   const knownFacts: Facts = proposal ? { domain: 'jessica-vacuum', domainSchemaVersion: '1', ...proposal,
     status: 'partial', verified: false, verificationScope: [], warnings: [], error: null, effects: [], uncertainty: [], pendingContext: null }
-    : status ?? { domain: 'jessica-vacuum', domainSchemaVersion: '1', operation: null,
+    : answer ?? { domain: 'jessica-vacuum', domainSchemaVersion: '1', operation: null,
       status: 'failure', verified: false, verificationScope: [], data: null, warnings: reads.flatMap(r => r.warnings),
       error: { code: 'JESSICA_INTERPRETATION_UNAVAILABLE' }, effects: [], uncertainty: [], pendingContext: null };
   const settled = settleNativeDomainCompletion(last

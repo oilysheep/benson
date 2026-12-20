@@ -690,14 +690,16 @@ for (const mode of ['success', 'foreign-agent', 'foreign-route', 'forged-input',
   });
 }
 
-test('domain read presentation preserves raw v1 for other reads and failures', async () => {
-  for (const operation of ['capabilities', 'status'] as const) {
+test('read receipts retain v1 and only clean inventory successes expose v2 facts', async () => {
+  for (const scenario of ['inventory', 'warning', 'failure'] as const) {
+    const operation = scenario === 'failure' ? 'status' : 'capabilities';
     const f = domainFixture(), policy = loadPolicy(f.policy);
     const raw = validateResult({ schemaVersion: '1', domain: 'jessica-vacuum', operation,
       status: operation === 'status' ? 'failure' : 'success', verified: operation !== 'status',
       data: operation === 'status' ? null : { kind: 'capabilities', observedAt: f.clock().toISOString(), sourceUpdatedAt: null,
         freshness: 'fresh', capabilities: [], inventoryScope: 'accepted_registry_only', liveAvailability: 'not_checked' },
-      warnings: [], error: operation === 'status' ? { code: 'SOURCE_UNAVAILABLE', stage: 'verification', retryable: false,
+      warnings: scenario === 'warning' ? [{code:'LIMITED',message:'Incomplete inventory'}] : [],
+      error: operation === 'status' ? { code: 'SOURCE_UNAVAILABLE', stage: 'verification', retryable: false,
         retryMode: 'none', sideEffects: 'none', message: 'Synthetic read failure' } : null, pendingContext: null }, null, f.clock());
     const create = createJessicaReadToolFactory({ registryConfig: f.registry, policy, clock: f.clock,
       roster: { accountId: 'fixture-account', approvedIds: [...new Set(policy.rules.map(rule => rule.subject))],
@@ -707,7 +709,13 @@ test('domain read presentation preserves raw v1 for other reads and failures', a
       deliveryContext: { channel: 'whatsapp', accountId: 'fixture-account', to: 'fixture-private' }, assertInvocationCurrent() {} });
     assert(tool && !Array.isArray(tool)); const result = await tool.execute('read', { operation });
     const text = result.content[0]; assert(text?.type === 'text' && typeof text.text === 'string');
-    assert.deepEqual(JSON.parse(text.text), raw); assert.deepEqual(result.details, raw);
+    const view = JSON.parse(text.text);
+    assert.deepEqual(result.details, raw);
+    if (scenario === 'inventory') {
+      assert.equal(view.schemaVersion, 2);
+      assert.deepEqual(view.facts.data, raw.data);
+      assert.deepEqual(view.facts.verificationScope, ['capabilities_read']);
+    } else assert.deepEqual(view, raw);
   }
 });
 

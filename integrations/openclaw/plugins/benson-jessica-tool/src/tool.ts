@@ -151,9 +151,7 @@ export function createJessicaReadToolFactory(options: {
             !isDeepStrictEqual(boundedCopy(value), captured)) fail('jessica_read_evidence_mismatch');
         }), 'jessica_read_serialization_must_be_synchronous');
         const facts = projectJessicaReadFacts(result);
-        // Version 2 is the model-visible status view only. Preserve native
-        // details and receipt custody of the exact raw Result v1. Other reads
-        // and failures keep their existing raw v1 output and G2 restrictions.
+        // Only model-visible text changes. The native receipt holds the exact Result v1.
         const output: ToolResult = facts ? { ...serialized,
           content: [{ type: 'text', text: JSON.stringify({ schemaVersion: 2, facts }) }] } : serialized;
         // Only a validated/serialized result can produce this diagnostic. The
