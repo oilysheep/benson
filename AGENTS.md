@@ -52,7 +52,9 @@ Preserve unrelated changes, Git branch integrity and last-known-good recovery. U
 
 Define the user flow, acceptance, trusted provenance, owned invariants and smallest E2E slice. `PLANS.md` governs new stages. Inspect narrowly; use deterministic native tools for mechanics instead of agentic orchestration.
 
-Reach integrated/channel E2E after essential preflight; do not wait for unrelated hardening. Physical/irreversible effects need effect-time authority, fencing and recovery; otherwise deliver a smaller read-only/nonphysical slice.
+Before requesting operator-assisted acceptance, autonomously exercise **every planned scenario** through the deepest feasible isolated production-equivalent flow. Use existing canonical components to trace the original input through routing, delegation, domain execution, model-visible tool results, Controlled Completion, return to the caller and final response preparation and authorization, as applicable. Substitute only unavailable external dependencies and physical effects. Never mock an internal contract under test.
+
+Repair detectable failures within scope and verify the affected paths first. Reuse valid evidence. State what remains untested and why. Reserve operator-assisted testing for live channels, external integration, physical execution or human observation that genuinely require it. Proceed promptly after essential checks. Any physical or irreversible effect requires effect-time authority, fencing and recovery. If these are unavailable, deliver a smaller nonphysical slice.
 
 **Risk-based checkpoints:** Maintain recoverable baseline. Clean committed Git may cover reversible ROUTINE source changes; protect dirty/untracked files. SIGNIFICANT, destructive, config, non-Git or runtime mutations need a verified checkpoint **outside active directories**, with affected state/hashes and tested restore conditions.
 

@@ -64,13 +64,18 @@ type Grant = { authorityRef: string; authorityRevision: string; expiresAt: numbe
 type Config = { completionAuthority?: { subject: string; sourceRef: string; notify: Grant; reconcile?: Grant; family?: { subject: string; notify: Grant; reconcile: Grant }[] } };
 type Session = { correlation: Extract<OperationCorrelation,{version:'2'}>; segment: number; dispatchedAt: string; published?: boolean; startAt?: string };
 type Fields = Record<string, unknown>;
-type ChildReply = { read: string; report: unknown; extraRead?: string };
+type ReadView = { schemaVersion: number; facts: Fields };
+type ChildReply = { read: string; report: Fields | ((view: ReadView) => unknown); extraRead?: string };
+function finalReport(facts: Fields) {
+  return { schemaVersion:6, kind:'domain-task', facts,
+    userResponse:{state:'unavailable',reason:{code:'DOMAIN_RENDERING_REQUIRED',detail:'Render verified domain facts.'}} };
+}
+const readAnswer = (view: ReadView) => finalReport(view.facts);
 function proposal(read: string, operation: JessicaMeaning['operation'], decision: JessicaMeaning['data']['decision'],
   ...parts: [JessicaMeaning['data']['parts'][number]['role'],string][]): ChildReply {
-  return { read, report: { schemaVersion:6, kind:'domain-task', facts:{ domain:'jessica-vacuum', domainSchemaVersion:'1',
+  return { read, report: finalReport({ domain:'jessica-vacuum', domainSchemaVersion:'1',
     operation, status:'partial', verified:false, verificationScope:[], data:{ decision, parts:parts.map(([role,text])=>({role,text})) },
-    warnings:[], error:null, effects:[], uncertainty:[], pendingContext:null },
-    userResponse:{state:'unavailable',reason:{code:'DOMAIN_RENDERING_REQUIRED',detail:'Render verified domain facts.'}} } };
+    warnings:[], error:null, effects:[], uncertainty:[], pendingContext:null }) };
 }
 type Controls = { loseStartAck?: boolean; controlFault?: 'missing' | 'replacement' | 'expire'; lockedRoute?: boolean; resetRoute?: boolean; editBetweenWrites?: boolean; loseRestoreAck?: boolean; editDuringRestore?: boolean; ready: boolean | 'stale' | 'revoke-during-read'; proof: boolean; duringRead?: () => void; duringDock?: () => void; duringStop?: () => void; historyOffset?: number } &
   Partial<Record<'omitTaskEvents' | 'resetProgress' | 'remapRoom' | 'extraRow' | 'rewriteRow' | 'republish' | 'omitDock' | 'dockFirst' | 'sensorTimeout', boolean>> &
@@ -199,7 +204,16 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
         calls.push({tool:{callId,name},after:{value}});
       }
       evidence = unitToolEvidence({binding:child,preceding:calls},(_,index)=>({operation:operations[index]}));
-      text = JSON.stringify(childReply.report);
+      const { report } = childReply;
+      if (typeof report === 'function') {
+        const result = calls[0]!.after.value;
+        const view = JSON.parse(result.content[0].text);
+        assert.equal(result.details.schemaVersion,'1');
+        assert.equal(view.schemaVersion,2);
+        assert.equal(view.facts.operation,childReply.read);
+        assert.deepEqual(view.facts.verificationScope,[childReply.read + '_read']);
+        text = JSON.stringify(report(view));
+      } else text = JSON.stringify(report);
     };
     return { async waitForSettlement() {}, inspectIdentity(runId) { assert.equal(runId,child.runId); return child; },
       evidence() { assertCurrent(); return evidence; },
@@ -473,7 +487,7 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
           assert.equal(raw.details.operation, 'status');
           assert.equal(raw.details.effects.status, 'none');
         } else if (outcome === 'verified') {
-          if (!raw.details.facts.verified) throw new Error('unverified start: ' + raw.details.failures.domain?.code);
+          if (!raw.details.facts.verified) throw new Error('unverified task: ' + raw.details.failures.domain?.code);
         } else {
           assert.equal(raw.details.facts.verified, false);
           assert.equal(raw.details.effects.status, outcome);
@@ -1107,18 +1121,40 @@ for (const fault of ['absent', 'notify-only', 'unsubscribed', 'different-request
   });
 }
 
+test('a room lookup alone, conflicting evidence or an altered final report cannot answer a request', async t => {
+  const f = await setup(t);
+  f.controls.dockFields = profileFixture().attrs;
+  const command = 'נא לנקות את שירותי אורחים';
+  const question = 'בנסון, אילו חדרים יש לג׳סיקה במפה?';
+  const cases: [string, ChildReply][] = [
+    [command, {read:'rooms',report:view=>view}],
+    [question, {read:'rooms',extraRead:'status',report:readAnswer}],
+    [question, {read:'rooms',report:view=>finalReport({...view.facts,data:null})}],
+    [question, {read:'rooms',report:view=>finalReport({...view.facts,status:'verified',verificationScope:['rooms']})}],
+  ];
+  for (const [text, child] of cases) {
+    f.child(child);
+    const answer = await f.reply('bad-read-'+f.messages.length,text,'none');
+    assert.match(answer.text,/לא הצלחתי לאמת את פירוש הבקשה.*לא שלחתי/);
+  }
+  assert.deepEqual(f.dispatched,[]);
+  await assert.rejects(f.lookup('device:jessica-vacuum'),/missing native state row/);
+});
+
 test('private Jessica inventory reads keep map, availability and lifetime limits without dispatch', async t => {
   const f = await setup(t);
   const { attrs } = profileFixture();
-  f.controls.dockFields = attrs;
+  f.controls.dockFields = {...attrs,battery:100};
   const sensor = (entity_id:string, state:string) => ({entity_id:'sensor.jesica_' + entity_id,state,attributes:{},last_updated:iso()});
   f.controls.sensors = [{...sensor('filter_left','16'),last_updated:'2025-01-02T09:04:00Z'},
     {...sensor('filter_time_left','24'),attributes:{unit_of_measurement:'h'}},sensor('main_brush_left','unavailable'),
     sensor('detergent_status','installed'),sensor('dust_bag_status','untrusted HA field'),
     sensor('total_cleaned_area','340'),sensor('cleaning_count','45'),sensor('cleaning_time','12'),
     {...sensor('total_cleaning_time','2'),attributes:{unit_of_measurement:'h'}}];
+  assert.match((await f.reply('status','מה המצב של ג׳סיקה?', 'status')).text,/docked.*100%/);
   const rooms = await f.reply('rooms','אילו חדרים ג׳סיקה יכולה לנקות?', 'verified');
   assert.match(rooms.text,/מסדרון.*מטבח/);
+  assert.match(rooms.text,/שירותי אורחים/);
   const clarify = proposal('rooms','clean','clarify_room',['directive','נקי את'],['unresolved','החדר']);
   f.child(clarify);
   const partial = await f.reply('ambiguous','נקי את החדר','none');
@@ -1137,11 +1173,21 @@ test('private Jessica inventory reads keep map, availability and lifetime limits
   assert.doesNotMatch(life.text,/untrusted HA field/);
   const totals = await f.reply('statistics','סטטיסטיקות הניקוי של גסיקה', 'verified');
   assert.match(totals.text,/^סך הכול 45 ניקויים, 340 מ״ר, זמן הניקוי לא זמין\. לפי/);
+  for (const [read, question, expected] of [
+    ['rooms','בנסון, אילו חדרים יש לג׳סיקה במפה?',rooms],
+    ['capabilities','בנסון, מה ג׳סיקה יודעת לעשות כרגע?',capabilities],
+    ['maintenance','איך מצב הפילטר של ג׳סיקה היום?',life],
+    ['statistics','כמה ג׳סיקה ניקתה עד היום בסך הכול?',totals],
+  ] as const) {
+    f.child({read,report:readAnswer});
+    const reply = await f.reply('semantic-'+read,question,'verified');
+    assert.equal(reply.text,expected.text);
+  }
   f.controls.dockFields = {...attrs, selected_map_id:9};
   assert.match((await f.reply('stale-map','אילו חדרים ג׳סיקה יכולה לנקות?', 'none')).text,/לא הצלחתי/);
   f.child(clarify);
   assert.doesNotMatch((await f.reply('stale-room','נקי את החדר','none')).text,/חדר טל/);
-  assert.equal(f.statusReads,2);
+  assert.equal(f.statusReads,5); // Status plus direct and semantic maintenance and statistics.
   assert.deepEqual(f.dispatched,[]);
 });
 
