@@ -94,6 +94,8 @@ Fresh isolated read-only final review is mandatory for SIGNIFICANT/safety-critic
 
 Review a stable integrated candidate, not every interim patch. Give the reviewer only diff/range, canonical owners and minimum evidence; no Builder reasoning or session inheritance.
 
+Launch PR reviews from the repository root. Verify compliance with `architecture/BENSON_SUBAGENT_ARCHITECTURE.md`, citing relevant sections and evidence. Compare each PR’s base and integrated result to identify cumulative architectural drift it introduces or worsens, including interactions with existing behavior. Return BLOCKED for any architectural deviation without explicit operator approval.
+
 Review the actual whole changed scope and report PASS/BLOCKED, findings and unknowns. Builder self-review is not independent review.
 
 Fix local findings and retest autonomously, then re-review only materially changed evidence/bytes; reuse an applicable uninvalidated PASS. Reviewers never mutate/publish.
