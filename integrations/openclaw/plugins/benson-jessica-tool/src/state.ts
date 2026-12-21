@@ -13,18 +13,24 @@ export function createNativeJessicaState(native: NativeState, authority: Invocat
   const store = native.openKeyedStore<unknown>(JESSICA_STATE_OPTIONS);
   if (typeof store.withCurrent !== 'function') throw new Error('Native action-bound state is unavailable');
   const action = store.withCurrent({ assertCurrent });
-  for (const method of ['observe', 'lookup', 'compareAndApply', 'registerIfAbsent'] as const) {
+  for (const method of ['observe', 'entriesInKeyRange', 'compareAndApply', 'registerIfAbsent'] as const) {
     if (typeof action[method] !== 'function') throw new Error(`Native state ${method} is unavailable`);
   }
   const observations = new WeakMap<object, { readonly key: string; readonly comparison: string }>();
+  async function entriesInKeyRange(keyStartInclusive:string, keyEndExclusive:string, limit:number = JESSICA_STATE_OPTIONS.maxEntries) {
+    assertCurrent();
+    const entries = await action.entriesInKeyRange({keyStartInclusive,keyEndExclusive,limit,order:'asc'});
+    assertCurrent();
+    return entries;
+  }
   return {
+    entriesInKeyRange,
     async lookup(key) {
-      assertCurrent();
-      // Native lookup can retain another process's preimage. Domain decisions
-      // need the committed value, including when an idle listener sees a new start.
-      const observed = await action.observe(key);
-      assertCurrent();
-      return observed.value;
+      // After a cross-process CAS conflict, both lookup and observe can
+      // retain the losing preimage. Read the first ordered row at the key.
+      // Only the exact key qualifies. Mutations still use native observation tokens.
+      const [row] = await entriesInKeyRange(key,key+':',1);
+      return row?.key === key ? row.value : undefined;
     },
     async observe(key) {
       assertCurrent();

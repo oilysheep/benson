@@ -32,12 +32,14 @@ const { loadIdentityContract } = await import('../../../../../agents/reminder-se
 const { default: shippedEntry, createJessicaToolEntry } = await import('../src/index.js');
 const { fixture, profileFixture } = await import('./fixtures/domain-state.js');
 const { createHaDevice } = await import('../../../../../agents/jessica-vacuum/lib/adapters/ha-device.js');
-const { JESSICA_STATE_OPTIONS, planStoppedJessicaRelease } = await import('../../../../../agents/jessica-vacuum/lib/operation-state.js');
+const { createNativeJessicaState } = await import('../src/state.js');
+const { createOperationState, JESSICA_STATE_OPTIONS, planStoppedJessicaRelease, DURABLE_COMPLETION_CONTRACT } = await import('../../../../../agents/jessica-vacuum/lib/operation-state.js');
 const { createJessicaCompositeSource, COMPLETION_HISTORY_ENTITY, JessicaCompletionReadinessSchema } = await import('../../../../../agents/jessica-vacuum/lib/ha-read.js');
 const { loadRegistry } = await import('../../../../../agents/jessica-vacuum/lib/registry.js');
 
-// A text-only provider at the public channel boundary. The pinned SDK owns
-// rendering, durable intents, hook dispatch, receipts and the outbound queue.
+const { outbound } = await import('./fixtures/notification-provider.js');
+// The same text-only provider supports interactive durable delivery and
+// live-only notification attempts through the registered channel adapter.
 const provider = join(isolated, 'whatsapp-provider');
 mkdirSync(provider);
 writeFileSync(join(provider, 'package.json'), JSON.stringify({ name: 'offline-whatsapp', version: '1.0.0',
@@ -92,7 +94,7 @@ function dockState(at: string, controls: Pick<Controls,'ready'|'dockFields'>) {
 
 // Only the host I/O ports are fixtures. Register the ordinary entries, execute their
 // native callbacks, and reopen the pinned SDK store for each durable-state assertion.
-async function setup(t: TestContext, { warnings, allowRelease = true, configure, startService = true, useShippedEntry = false, pair = false, reviewedSet, room = 'guest_bathroom', stopTrial = false, profile = false, initialWetness = pair ? 25 : 14, home = false, denyNotify = false, expectedPeer = target }: { warnings?:'read'|'notify'; expectedPeer?: string; pair?: boolean; reviewedSet?: { rooms: string[]; controls: boolean }; room?: string; stopTrial?: boolean; profile?: boolean | 'suction' | { preferences: Preferences; maxDispatches: number }; initialWetness?: number; home?: boolean; denyNotify?: boolean; allowRelease?: boolean; configure?: (config: Config) => void; startService?: boolean; useShippedEntry?: boolean } = {}) {
+async function setup(t: TestContext, { warnings, allowRelease = true, configure, startService = true, useShippedEntry = false, qualified = true, pair = false, reviewedSet, room = 'guest_bathroom', stopTrial = false, profile = false, initialWetness = pair ? 25 : 14, home = false, denyNotify = false, expectedPeer = target }: { warnings?:'read'|'notify'; expectedPeer?: string; pair?: boolean; reviewedSet?: { rooms: string[]; controls: boolean }; room?: string; stopTrial?: boolean; profile?: boolean | 'suction' | { preferences: Preferences; maxDispatches: number }; initialWetness?: number; home?: boolean; denyNotify?: boolean; allowRelease?: boolean; configure?: (config: Config) => void; startService?: boolean; useShippedEntry?: boolean; qualified?:boolean } = {}) {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const dir = mkdtempSync(join(isolated, 'domain-'));
   const registered = { hooks: [], typedHooks: [] as {hookName: string; pluginId: string; handler():void}[], plugins: [] };
@@ -111,7 +113,7 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
     beforeNativeDeliver(value: unknown, info: { kind: 'final' }): { text: string } | null
   } } | undefined;
   let service: OpenClawPluginService | undefined, socket: Socket,
-    nextResult: PromiseWithResolvers<Observed> | undefined, selected: Session, terminalAt: string;
+    expectedAt:string | undefined, nextResult: PromiseWithResolvers<Observed> | undefined, selected: Session, terminalAt: string;
   const policy = f.policy as Policy;
   if (denyNotify) policy.rules = policy.rules.filter(rule => rule.subject !== 'ilana' || rule.actionClass !== 'notify');
   const segments = reviewedSet ? reviewedSet.rooms.map(slug => f.registry.rooms.find(r => r.slug === slug)!.segmentId)
@@ -176,7 +178,7 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
   let eventBinding:unknown;
   const cfg = { agents:{entries:{'jessica-vacuum':{workspace:dir,agentDir:join(dir,'agent')}}},
     plugins: { enabled: true, allow: ['whatsapp', 'benson-routing', id], load: { paths: [provider, pluginRoot] },
-    entries: { 'benson-routing':{enabled:true,config:routingConfig}, whatsapp: { enabled: true, config: { dir, expectedPeer } }, [id]: { enabled: true, config: pluginConfig } } }, channels: { whatsapp: { enabled: true } } };
+    entries: { 'benson-routing':{enabled:true,config:routingConfig}, whatsapp: { enabled: true, config: { dir, expectedPeer } }, [id]: { enabled: true, config: pluginConfig } } }, channels: { whatsapp: { enabled:true, accounts:{[accountId]:{enabled:true}}, allowFrom:[expectedPeer] } } };
   let publishedConfig = cfg;
   function publish(change: (entry: {config: Config}) => void) { const next = structuredClone(publishedConfig); change(next.plugins.entries[id]! as {config: Config}); publishedConfig = next; }
   // Stand in only for the native model and sealed observation ports. The
@@ -230,7 +232,9 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
       assert(['recipients.json', 'policy.v2.json'].includes(basename(path))); return join(dir, basename(path));
     },
     runtime: { agent:{resolveAgentTimeoutMs:()=>30_000,runEmbeddedAgent:(params:Parameters<typeof runEmbeddedAgent>[0])=>runEmbeddedAgent(params)},
-      config: { current(options?: {clone?: boolean}) { return options?.clone ? structuredClone(publishedConfig) : publishedConfig; } }, state: { openKeyedStore: open }, channel: { runtimeContexts: {
+      config: { current(options?: {clone?: boolean}) { return options?.clone ? structuredClone(publishedConfig) : publishedConfig; } }, state: { openKeyedStore: open }, channel: {
+      outbound:{ async loadAdapter(channel:string) { assert.equal(channel,'whatsapp'); return qualified ? outbound : {...outbound}; } },
+      runtimeContexts: {
       get(key:{channelId:string;accountId:string}) { return key.channelId==='ha'?(key.accountId===id?eventBinding:undefined):binding; },
       register({context,channelId}: {context: NonNullable<typeof binding>;channelId:string}) {
         if(channelId==='ha') {assert.equal(eventBinding,undefined);eventBinding=context;return {dispose(){eventBinding=undefined;}};}
@@ -282,7 +286,8 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
   const completionIO: IO = { async loadSocket() { calls.sockets++; return Socket as unknown as Awaited<ReturnType<NonNullable<IO['loadSocket']>>>; }, async readCredential() { calls.credentials++; return 'synthetic-only'; },
     observe(value) {
       if (value.operation === 'device_fault' && factData(value).observedAt === noticeAt) notice?.resolve(value);
-      if(value.operation==='clean_completion') nextResult?.resolve(value);
+      if(value.operation==='clean_completion' && (!expectedAt || value.evidence.observations[0]?.observedAt===expectedAt))
+        nextResult?.resolve(value);
     }, transport: {
     async post(path, input, guard) {
       if (!ha) { await guard.assertMutationCurrent(); guard.assertCurrent(); }
@@ -433,7 +438,8 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
   // Main decisions are scripted. The registered hooks, source, domain tools,
   // Response Controller and provider receipt are exercised on the same turn.
   async function reply(id: string, command: string, outcome: 'verified'|'none'|'possible'|'tool-error'|'chat'|'model-error'|'status'|'reminder', peer = target,
-    mainSuccess = outcome !== 'tool-error' && outcome !== 'model-error', candidate = (): unknown => ({ text:'untrusted model candidate' })) {
+    mainSuccess = outcome !== 'tool-error' && outcome !== 'model-error', candidate = (): unknown => ({ text:'untrusted model candidate' }),
+    expectDisclosure:boolean | 'lost'=false) {
     const count = messages().length;
     const message = { Provider: 'whatsapp', Surface: 'whatsapp', AccountId: accountId, SenderId: peer,
       From: peer, To: 'offline-bot', MessageSid: id, SessionKey: sessionKey, RawBody: command };
@@ -486,6 +492,7 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
         }
         if (outcome === 'status') {
           assert.equal(raw.details.operation, 'status');
+          assert.doesNotMatch(JSON.stringify(raw),/מסירת ההודעה|nativeDelivery|jessica-completion-|fault-history/);
           assert.equal(raw.details.effects.status, 'none');
         } else if (outcome === 'verified') {
           if (!raw.details.facts.verified) throw new Error('unverified task: ' + raw.details.failures.domain?.code);
@@ -498,12 +505,14 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
       for (const hook of hooks.get('agent_end')) hook({ success: mainSuccess }, ids);
       return candidate();
     }, Object.freeze({ ctx: message, abortSignal: lifetime.signal }));
+    if (expectDisclosure === 'lost') rmSync(join(dir,'lose-ack')); // independent interactive transport recovers
     const approved = turn.beforeNativeDeliver(prepared, { kind: 'final' });
     assert(approved); assert.equal(turn.beforeNativeDeliver(prepared, { kind: 'final' }), null);
     const sent = await sendDurableMessageBatch({ cfg, channel: 'whatsapp', accountId, to: peer, payloads: [approved], durability: 'required' });
     assert(sent.status === 'sent', 'offline delivery failed'); assert.equal(sent.receipt.primaryPlatformMessageId, messages().at(-1).messageId);
-    assert.equal(messages().length, count + 1);
+    assert.equal(messages().length, count + (expectDisclosure ? 2 : 1));
     assert.equal(messages().at(-1).text, approved.text);
+    assert.doesNotMatch(approved.text,/מסירת ההודעה|לא ניתן לאמת מסירה/);
     return approved;
   }
   function activeTask() {
@@ -567,7 +576,8 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
     device.taskDevice = { value: 0, sourceReadAt: terminalAt };
     device.taskStatus = { state: 'completed', observedAt: terminalAt, sourceUpdatedAt: terminalAt };
   }
-  function event() {
+  function event(requireCurrent=false) {
+    expectedAt = requireCurrent ? iso() : undefined;
     nextResult = Promise.withResolvers();
     if (controls.dockFirst) { terminalAt = iso(); stateFrame(idleState(terminalAt)); }
     if (!selected.published && controls.proof) {
@@ -591,9 +601,26 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
     t.mock.timers.tick(296);
     stateFrame({ ...dock, last_updated: iso() });
   }
-  return { start, reply, runs, child(value:ChildReply) { childReply=value; }, disableObserver() { observerUnavailable=true; },
-    activeTask, dispatched, progressMinute, terminal, event, stateFrame, repeatDock, get restores() { return restores; }, retouch() { wetAt = iso(); }, sessions, taskFrame, serviceFrame, get messages() { return messages(); }, lookup, controls, publish, calls, serviceFailures,
+  return { state:()=>createOperationState(createNativeJessicaState(api.runtime.state as unknown as OpenClawPluginApi['runtime']['state'],
+      {signal:lifetime.signal,assertCurrent(){lifetime.signal.throwIfAborted();}})),
+    start, reply, runs, child(value:ChildReply) { childReply=value; }, disableObserver() { observerUnavailable=true; },
+    async observation(fields:Fields) { nextResult=Promise.withResolvers(); progress(fields); return nextResult.promise; },
+    progress, activeTask, dispatched, progressMinute, terminal, event, stateFrame, repeatDock, get restores() { return restores; }, retouch() { wetAt = iso(); }, sessions, taskFrame, serviceFrame, get messages() { return messages(); }, lookup, controls, publish, calls, serviceFailures,
     ha, get statusReads() { return statusReads; },
+    rewriteTerminal(fields:Fields) { writeRow(Math.max(...historyRows.keys()),fields); published=iso(); },
+    historyState, registry:loadRegistry(JSON.parse(readFileSync(api.resolvePath('registry.v1.json'),'utf8'))),
+    // Reopen the exact SDK preimage of a process lost between grant and archive.
+    async seedPreimage(key:keyof StateRecords,value:unknown) {
+      const store = open(JESSICA_STATE_OPTIONS), before = await store.observe(key);
+      const result = await store.compareAndApply(key,before.comparison,{operation:'update',action:'set',value});
+      assert.equal(result.status,'applied');
+    },
+    privatePeer(peer:string) {
+      for (const draft of [cfg,publishedConfig]) {
+        draft.plugins.entries.whatsapp.config.expectedPeer = peer;
+        draft.channels.whatsapp.allowFrom = [target,peer];
+      }
+    },
     async seedLegacyFault() {
       await open(JESSICA_STATE_OPTIONS).registerIfAbsent('fault:jessica-vacuum',
         {version:'1',observedAt:iso(),active:true,identity:'legacy',receipt:null});
@@ -618,7 +645,10 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
     },
     service, startMonitoring() { return Promise.resolve(service!.start(ctx)); },
     async restart() { service!.stop?.(ctx); eventBinding = undefined; plugin.register!(api as unknown as OpenClawPluginApi); await service!.start(ctx); },
+    removeQualification() { qualified=false; },
     loseAck() { writeFileSync(join(dir, 'lose-ack'), ''); },
+    recoverAck() { rmSync(join(dir, 'lose-ack')); },
+    revokeChannel() { publishedConfig.channels.whatsapp.allowFrom = ['+12025550999']; },
     addOutboundHook() { registered.typedHooks.push({ hookName: 'message_sending', pluginId: 'synthetic', handler() {} }); },
     select(value: Session) { selected = value; },
     revokeNotify() { writePolicy({ ...policy, rules: policy.rules.filter(rule => rule.actionClass !== 'notify') }); } };
@@ -1176,7 +1206,9 @@ test('device warnings remain deterministic across distinct conditions, restart, 
   await f.restart();
   assert.equal((await warning('Water tank dry')).outcome.disposition,'suppressed');
   await warning('Filter blocked');
-  assert.equal((await f.lookup(`fault-history:${identity}`)).receipt?.messageId,f.messages[0].messageId);
+  const {receipt}=await f.lookup(`fault-history:${identity}`);
+  assert(receipt && 'messageId' in receipt);
+  assert.equal(receipt.messageId,f.messages[0].messageId);
   assert.match(f.messages[1].text,/מסנן/);
   t.mock.timers.tick(1000);
   f.stateFrame({entity_id:entity,state:'cleaning',last_updated:iso(),attributes:{has_error:false,error:'Unknown'}});
@@ -1194,6 +1226,30 @@ test('device warnings remain deterministic across distinct conditions, restart, 
   assert.deepEqual(f.serviceFailures,[]);
 });
 
+test('overlapping private disclosures consume each notice at most once across state readers',async t=>{
+  const f=await setup(t,{warnings:'notify'});
+  f.loseAck();
+  await f.faultEvent(false,true,{error:'Water tank dry'});
+  const first=await f.lookup('fault:jessica-vacuum');
+  assert(first.version==='3' && first.notification);
+  const notification=first.notification;
+  const prepare=async (count:number)=>{
+    const current=await f.state().deliverySummary(notification.route,false,true);
+    assert(current);
+    assert.equal(current.summary.count,count);
+    return current.claim({...notification,identity:current.identity,content:'private history'});
+  };
+  const earlier=await prepare(1);
+  t.mock.timers.tick(1000);
+  await f.faultEvent(false,true,{error:'Filter blocked'});
+  const overlap=await prepare(2);
+  assert(await earlier.commit(()=>{}));
+  assert.equal(await overlap.commit(()=>{}),false);
+  const remaining=await prepare(1);
+  assert(await remaining.commit(()=>{}));
+  assert.equal(await f.state().deliverySummary(notification.route,false,true),undefined);
+});
+
 test('a lost warning receipt survives restart without replay or an invented acknowledgement',async t=>{
   const f=await setup(t,{warnings:'notify'});
   f.loseAck();
@@ -1208,6 +1264,18 @@ test('a lost warning receipt survives restart without replay or an invented ackn
   await f.faultEvent(false);
   assert.deepEqual(await f.lookup(`fault-history:${prior.identity}`),prior);
   assert.equal(f.messages.length,1);
+  await f.reply('fault-recovery','מה המצב של ג׳סיקה?','status',target,true,undefined,'lost');
+  assert.match(f.messages[1].text,/מסירת ההודעה הקודמת על אזהרה מהמכשיר/);
+  assert.doesNotMatch(f.messages[1].text,/מכל המים/);
+  await f.restart();
+  await f.reply('fault-repeated','מה המצב של ג׳סיקה?','status');
+  f.loseAck();
+  t.mock.timers.tick(1000);
+  await f.faultEvent(false,true,{error:'Filter blocked'});
+  f.recoverAck();
+  await f.reply('next-fault','מה המצב של ג׳סיקה?','status',target,true,undefined,true);
+  assert.match(f.messages.at(-2).text,/מסירת ההודעה הקודמת על אזהרה מהמכשיר/);
+  assert.deepEqual(await f.lookup(`fault-history:${prior.identity}`),prior);
   assert.equal(f.runs.length,0);
   assert.deepEqual(f.dispatched,[]);
 });
@@ -1230,7 +1298,7 @@ test('legacy active fault remains held until verified clear, then re-arms under 
   assert.equal((await f.lookup('fault-history:legacy')).version,'1');
   t.mock.timers.tick(1000);
   await f.faultEvent(true);
-  assert.equal((await f.lookup('fault:jessica-vacuum')).version,'2');
+  assert.equal((await f.lookup('fault:jessica-vacuum')).version,'3');
   assert.equal(f.messages.length,1);
   assert.equal(f.runs.length,0);
 });
@@ -1274,7 +1342,8 @@ test('external Brush after unavailable with G5 enabled reaches only the device r
   assert.equal(factData(alert).taskCorrelation,'unknown');
   assert.match(alert.evidence.observations[0]!.ref ?? '',/^ha-[a-f0-9]{64}$/);
   assert.deepEqual([...alert.effects.refs],[episode.identity]);
-  assert.equal(episode.receipt?.messageId,f.messages[0].messageId);
+  assert(episode.receipt && 'messageId' in episode.receipt);
+  assert.equal(episode.receipt.messageId,f.messages[0].messageId);
   assert.equal(f.messages[0].to,target);
   assert.equal(f.messages[0].text,'ג׳סיקה מדווחת על תקלה במברשת. יש לבדוק את המברשת.');
   unavailable();
@@ -1361,10 +1430,10 @@ test('a service frame during grant replacement retires its source before later f
   assert.deepEqual(f.messages.map(m => m.text), [startText]);
 });
 
-for (const fault of ['absent', 'notify-only', 'unsubscribed', 'different-requester', 'withdrawn', 'near-expiry']) {
+for (const fault of ['absent', 'notify-only', 'unsubscribed', 'different-requester', 'withdrawn', 'near-expiry', 'no-qualified-sender']) {
   test('room admission refuses ' + fault + ' completion authority before reservation', async t => {
     const peer = fault === 'different-requester' ? '+12025550201' : target;
-    const f = await setup(t, { expectedPeer: peer, startService: !['absent', 'unsubscribed'].includes(fault), allowRelease: fault !== 'notify-only',
+    const f = await setup(t, { expectedPeer: peer, qualified:fault !== 'no-qualified-sender', startService: !['absent', 'unsubscribed'].includes(fault), allowRelease: fault !== 'notify-only',
       configure(cfg) {
         if (fault === 'absent') delete cfg.completionAuthority;
         if (fault === 'near-expiry') cfg.completionAuthority!.reconcile!.expiresAt = Date.now() + 60_000;
@@ -1504,7 +1573,7 @@ test('ordinary cleaning of the home binds reviewed exclusions, task 1 and one na
   f.terminal();
   assert.equal(factData(await f.event()).release,'released');
   const archive = await f.lookup(`operation:${run.correlation.owner.operationId}`);
-  assert(archive.version === '6');
+  assert(archive.version === '7');
   const proof = archive.ownedCompletion.notification.proof;
   assert(proof.version === '4');
   assert.equal(proof.start.geometry,run.correlation.plan.homeGeometrySha256);
@@ -1685,7 +1754,7 @@ for (const interrupted of [false,true]) test('temporary suction returns to Quiet
   assert.equal(f.messages.at(-1).text,interrupted ? 'הניקוי הופסק לבקשתך.' : 'לפי היסטוריית המכשיר, מחזור הניקוי שביקשת הסתיים.');
   assert.equal((await f.lookup('device:jessica-vacuum')).resource.owner,null);
   const archive = await f.lookup(`operation:${clean.correlation.owner.operationId}`);
-  assert(archive.version === '6' && archive.ownedCompletion.notification.proof.version === (interrupted ? '5' : '4'));
+  assert(archive.version === '7' && archive.ownedCompletion.notification.proof.version === (interrupted ? '5' : '4'));
 });
 
 for (const outcome of ['failed','interrupted','uncertain'] as const) test('terminal outcome before restoration: ' + outcome, async t => {
@@ -1726,7 +1795,7 @@ for (const outcome of ['failed','interrupted','uncertain'] as const) test('termi
   assert.equal(f.restores,0);
   assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,original.correlation.owner);
   const archive = await f.lookup(('operation:'+original.correlation.owner.operationId) as `operation:${string}`);
-  assert.equal(archive.version,'6');
+  assert.equal(archive.version,'7');
   assert.equal(archive.ownedCompletion.notification.proof.terminal.successful,false);
   f.controls.omitDock = false;
   await f.event();
@@ -1746,7 +1815,10 @@ test('terminal outcome with lost send acknowledgement retains the grant across r
   f.terminal();
   f.controls.rowFields = {completed:false,cleaned_area:'0 m²'};
   f.loseAck();
-  await assert.rejects(f.event(),/reconciliation_required/);
+  const first = await f.event();
+  assert.equal(factData(first).delivery,'unknown');
+  assert.equal(first.effects.reconciliation.required,true);
+  f.recoverAck();
   t.mock.timers.tick(1000);
   await f.faultEvent(true);
   assert.match(f.messages.at(-1).text,/מברשת/);
@@ -1814,20 +1886,21 @@ for (const conflict of ['none','interrupt','blocked','foreign']) test('dock befo
   f.terminal(); f.controls.proof = false;
   f.taskFrame('CHARGING',true,run.segment);
   await f.event();
-  assert.equal(f.messages.length,1);
+  assert.equal(f.messages.length,conflict==='foreign'?2:1);
+  if (conflict==='foreign') assert.match(f.messages[1].text,/לא ניתן לאמת/);
   t.mock.timers.tick(7_000);
   f.controls.proof=true; f.controls.omitDock=true; f.controls.omitTaskEvents=true;
   if (conflict==='interrupt') f.controls.rowFields = {completed:true,interrupt_reason:'Cancelled'};
   const report = factData(await f.event());
   assert.equal(report.completion,conflict==='none'?'inferred':conflict==='foreign'?'unknown':'uncertain');
-  assert.equal(f.messages.length,conflict==='foreign'?1:2);
+  assert.equal(f.messages.length,2);
   if (conflict!=='none') {
     if (conflict!=='foreign') assert.match(f.messages[1].text,/לא ניתן לאמת/);
     assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,run.correlation.owner);
   }
 });
 
-test('unknown result on independent task end without matching fresh history never releases', async t => {
+test('a witnessed end without history holds until a separate verified resolution', async t => {
   const f = await setup(t), run = await f.start('missing-outcome');
   f.terminal(); f.controls.proof = false;
   f.controls.ready=false;
@@ -1837,22 +1910,30 @@ test('unknown result on independent task end without matching fresh history neve
   t.mock.timers.tick(60_000);
   f.controls.ready=true;
   const report = await f.event();
-  assert.equal(factData(report).completion,'uncertain');
+  assert.equal(factData(report).advisory,'unverified');
   assert.equal(f.messages.length,2);
   assert.match(f.messages[1].text,/לא ניתן לאמת/);
   assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,run.correlation.owner);
   f.controls.proof = true;
-  await f.event();
-  assert.equal(f.messages.length,2);
+  const resolution = await f.event();
+  assert.equal(factData(resolution).completion,'inferred');
+  assert.equal(factData(resolution).release,'released');
+  assert.deepEqual(f.messages.map(m=>m.text).slice(2),[endText]);
 });
 
-test('profile restoration waits for delivery and readiness and releases once after readback', async t => {
+test('profile restoration after unconfirmed delivery still requires independent readiness and readback', async t => {
   const f = await setup(t, { profile:true });
   await f.start('quick-route');
-  f.terminal(); f.controls.ready = false;
-  assert.equal(factData(await f.event()).release, 'awaiting_readiness');
+  f.terminal(); f.controls.ready = false; f.loseAck();
+  const result = factData(await f.event());
+  assert.equal(result.delivery,'unknown');
+  assert.equal(result.release,'awaiting_readiness');
   assert.equal(f.restores,0);
   await f.restart(); f.controls.ready = true;
+  f.controls.dockFields = {active_areas:[[1,2,3,4]]};
+  assert.equal(factData(await f.event()).release,'awaiting_readiness');
+  assert.equal(f.restores,0);
+  delete f.controls.dockFields;
   assert.equal(factData(await f.event()).release,'released');
   assert.equal(f.restores,2);
   assert.equal(f.messages.length,2);
@@ -1907,7 +1988,7 @@ test('family grant binds multi-room evidence, notification and release to the or
   const result = await f.event();
   assert.equal(factData(result).release, 'released');
   const archive = await f.lookup(`operation:${run.correlation.owner.operationId}`);
-  assert(archive.version === '6');
+  assert(archive.version === '7');
   const grant = archive.ownedCompletion.notification;
   assert.equal(grant.authority.ref, 'member-notify');
   assert.equal(grant.notification.route.target, peer);
@@ -1934,18 +2015,19 @@ test('two consecutive private room requests, verified start, authorized completi
     assert.deepEqual(completed.facts.verificationScope, ['inferred_room_cleaning_completion']);
     assert.equal(factData(completed).release, 'released'); assert.equal(factData(completed).delivery, 'confirmed');
     const archive = await f.lookup(key);
-    assert(archive.version === '6'); assert.deepEqual(archive.result, original.result);
+    assert(archive.version === '7'); assert.deepEqual(archive.result, original.result);
     assert.deepEqual(archive.correlation, run.correlation); assert.deepEqual(await f.lookup(`request:${owner.requestKey}`), history);
     const grant = archive.ownedCompletion.notification!;
     assert.equal(grant.proof.version, '3'); assert.equal(grant.proof.identity.kind, 'inferred-room-history');
     assert.equal(grant.authority.subject, subject); assert.equal(grant.proof.ownerGeneration, n);
+    assert(archive.nativeDelivery && 'messageId' in archive.nativeDelivery && !('intentId' in archive.nativeDelivery));
     assert.equal(grant.notification.content, endText); assert.equal(archive.nativeDelivery.identity, grant.notification.identity);
     assert.equal(archive.nativeDelivery.messageId, f.messages.at(-1).messageId);
     assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource, { generation: n, owner: null, inFlight: null, uncertain: false });
-    archives.push({ key, archive }); assert.equal(f.messages.length, n * 2);
+    archives.push({ key, archive:{...archive,nativeDelivery:archive.nativeDelivery} }); assert.equal(f.messages.length, n * 2);
   }
   assert.equal(f.sessions.length, 2); assert.notEqual(archives[0]!.key, archives[1]!.key);
-  assert.notEqual(archives[0]!.archive.nativeDelivery.intentId, archives[1]!.archive.nativeDelivery.intentId);
+  assert.notEqual(archives[0]!.archive.nativeDelivery.messageId, archives[1]!.archive.nativeDelivery.messageId);
   assert.notEqual(archives[0]!.archive.nativeDelivery.identity, archives[1]!.archive.nativeDelivery.identity);
   for (const { key, archive } of archives) assert.deepEqual(await f.lookup(key), archive);
   assert.deepEqual(f.messages.map(m => m.text), [startText, endText, startText, endText]);
@@ -1955,7 +2037,7 @@ test('two consecutive private room requests, verified start, authorized completi
 test('reopen the archived first operation, reject missing and previous same-room proof for the second', { timeout: 20_000 }, async t => {
   const f = await setup(t), first = await f.start('first');
   f.terminal(); f.controls.ready = false; await f.event();
-  assert.equal((await f.lookup(`operation:${first.correlation.owner.operationId}`)).version, '6');
+  assert.equal((await f.lookup(`operation:${first.correlation.owner.operationId}`)).version, '7');
   assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner, first.correlation.owner);
   await f.restart(); f.controls.ready = true; const resumed = await f.event();
   assert.equal(resumed.facts.verified, true); assert.equal(factData(resumed).delivery, 'confirmed');
@@ -1970,26 +2052,303 @@ test('reopen the archived first operation, reject missing and previous same-room
   assert.equal(f.messages.length, 3);
 });
 
-for (const fault of ['lost-ack', 'revoked-notify', 'mutable-outbound', 'stale-readiness']) {
+test('a pause after conflicting activity cannot recover the original task binding',{timeout:15000},async t=>{
+  const f=await setup(t,{warnings:'notify'}), {correlation:{owner}}=await f.start('pause-wrong-task');
+  t.mock.timers.tick(1000);
+  f.progress({active_segments:[12],started:true,running:true,paused:false,docked:false});
+  const paused={started:true,running:false,paused:true,docked:true,washing_paused:true,error:'No error',low_water_warning:'No warning'};
+  t.mock.timers.tick(1000);
+  await f.faultEvent(false,false,paused);
+  t.mock.timers.tick(123000);
+  const event=await f.observation(paused);
+  assert.equal(factData(event).advisory,undefined);
+  assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,owner);
+  assert.deepEqual(f.messages.map(m=>m.text),[startText]);
+});
+
+test('a persistent unexpected pause and a conflicting terminal each produce one separate notice',async t=>{
+  const f = await setup(t,{warnings:'notify'}), run = await f.start('pause-gap');
+  const paused = {started:true,running:false,paused:true,docked:true,washing_paused:true,error:'No error',low_water_warning:'No warning'};
+  t.mock.timers.tick(1000);
+  assert.equal((await f.faultEvent(false,false,paused)).effects.status,'none');
+  t.mock.timers.tick(123000);
+  const pause = await f.observation(paused);
+  assert.equal(factData(pause).advisory,'pause');
+  assert.equal(pause.executionMode,'deterministic');
+  assert.match(f.messages[1].text,/עדיין מושהה/);
+  t.mock.timers.tick(1000);
+  assert.equal((await f.observation(paused)).outcome.disposition,'suppressed');
+  t.mock.timers.tick(1000);
+  f.progress({...paused,washing:true});
+  t.mock.timers.tick(1000);
+  f.progress(paused);
+  t.mock.timers.tick(31_000);
+  assert.equal((await f.observation(paused)).outcome.disposition,'suppressed');
+  assert.equal(f.messages.length,2);
+  f.controls.progressFields={...paused,docked:false,washing_paused:false,paused:false,running:true,cleaned_area:2};
+  t.mock.timers.tick(1000);
+  await f.faultEvent(false,false,f.controls.progressFields);
+  f.controls.extraRow=true;
+  f.terminal();
+  const gap = await f.event();
+  assert.equal(factData(gap).advisory,'unverified');
+  assert.equal(gap.facts.verified,false);
+  await f.restart();
+  await f.event();
+  assert.equal(f.messages.length,3);
+  assert.match(f.messages[2].text,/לא ניתן לאמת/);
+  assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,run.correlation.owner);
+  assert.deepEqual(f.dispatched,['clean']);
+  assert.equal(f.runs.length,0);
+});
+
+test('channel withdrawal after a committed claim denies the socket without replay',{timeout:15000},async t=>{
+  const f=await setup(t), {correlation:{owner}}=await f.start('revoke-socket');
+  f.terminal();
+  const send=outbound.sendText!;
+  let attempts=0;
+  outbound.sendText=async args=>{
+    attempts++;
+    f.revokeChannel();
+    return send(args);
+  };
+  t.after(()=>{outbound.sendText=send;});
+  await assert.rejects(f.event(),/reconciliation_required/);
+  const record=await f.lookup(`operation:${owner.operationId}`);
+  assert(record.version==='7' && record.nativeDelivery===null);
+  assert.equal(attempts,1);
+  assert.deepEqual(f.messages.map(m=>m.text),[startText]);
+  assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,owner);
+});
+
+test('a foreign destination receipt consumes the claim and blocks release across restart',{timeout:15000},async t=>{
+  const send=outbound.sendText!;
+  outbound.sendText=async args=>({...await send(args),toJid:'other@s.whatsapp.net'});
+  t.after(()=>{outbound.sendText=send;});
+  const f=await setup(t), {correlation:{owner}}=await f.start('wrong-jid');
+  f.terminal();
+  await assert.rejects(f.event(),/reconciliation_required/);
+  const key=`operation:${owner.operationId}` as const;
+  const record=await f.lookup(key);
+  assert(record.version==='7' && record.nativeDelivery && 'conflict' in record.nativeDelivery);
+  assert.equal(record.nativeDelivery.conflict,'destination');
+  await f.restart();
+  await assert.rejects(f.event(),/reconciliation_required/);
+  assert.deepEqual(await f.lookup(key),record);
+  assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,owner);
+  assert.equal(f.messages.length,2);
+});
+
+for (const restart of [false,true]) {
+  test('a rewritten terminal after a lost receipt retains custody '+(restart?'across restart':'before readiness'),async t=>{
+    const f=await setup(t,{profile:restart}), {correlation:{owner}}=await f.start('rewrite-held');
+    f.terminal(); f.controls.ready=false; f.loseAck();
+    assert.equal(factData(await f.event()).release,'awaiting_readiness');
+    const key=`operation:${owner.operationId}` as const, archived=await f.lookup(key);
+    assert(archived.version==='7' && archived.nativeDelivery===null);
+    f.recoverAck(); t.mock.timers.tick(1000);
+    f.rewriteTerminal({completed:false,interrupt_reason:'Cancelled'});
+    if (restart) await f.restart();
+    else f.controls.republish=true;
+    f.controls.ready=true;
+    assert.equal(factData(await f.event()).release,'awaiting_readiness');
+    assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,owner);
+    assert.deepEqual(await f.lookup(key),archived);
+    assert.equal(f.restores,0);
+    assert.equal(f.messages.length,2);
+  });
+}
+
+for (const kind of ['fault','advisory']) {
+  test('a private query excludes an in-flight '+kind+' until its receipt settles',{timeout:15000},async t=>{
+    const f=await setup(t,{warnings:'notify'});
+    const paused={started:true,running:false,paused:true,docked:true,washing_paused:true,error:'No error',low_water_warning:'No warning'};
+    if (kind==='advisory') {
+      await f.start('pause-pending');
+      t.mock.timers.tick(1000); await f.faultEvent(false,false,paused);
+      t.mock.timers.tick(123000);
+    }
+    const send=outbound.sendText!, entered=Promise.withResolvers<void>(), finish=Promise.withResolvers<void>();
+    outbound.sendText=async args=>{
+      const result=await send(args);
+      outbound.sendText=send;
+      entered.resolve(); await finish.promise;
+      return result;
+    };
+    t.after(()=>{outbound.sendText=send;});
+    const event=kind==='fault' ? f.faultEvent(true) : f.observation(paused);
+    await entered.promise;
+    try { await f.reply('query-during','מה המצב של ג׳סיקה?','status'); }
+    finally { finish.resolve(); await event; }
+    await f.reply('query-after','מה המצב של ג׳סיקה?','status');
+    assert.deepEqual(f.serviceFailures,[]);
+  });
+}
+
+test('a lost completion receipt is archived before independent release and never retried',async t=>{
+  const f = await setup(t), run = await f.start('lost-ack'), owner = run.correlation.owner;
+  f.terminal();
+  f.loseAck();
+  const first = await f.event();
+  assert.equal(first.facts.verified,true);
+  assert.equal(factData(first).delivery,'unknown');
+  assert.equal(factData(first).release,'released');
+  assert.equal(first.effects.reconciliation.required,true);
+  const key = `operation:${owner.operationId}` as const;
+  const archive = await f.lookup(key);
+  assert.equal(archive.version,'7');
+  assert.equal(archive.nativeDelivery,null);
+  assert.deepEqual(archive.correlation,run.correlation);
+  assert.equal((await f.lookup('device:jessica-vacuum')).resource.owner,null);
+  f.recoverAck();
+  await f.restart();
+  await f.event();
+  assert.equal(f.messages.length,2);
+  assert.deepEqual(await f.lookup(key),archive);
+  await f.reply('private-recovery','מה המצב של ג׳סיקה?','status',target,true,undefined,true);
+  assert.match(f.messages[2].text,/לא ניתן לאמת את מסירת ההודעה הקודמת על סיום ניקוי/);
+  assert(!f.messages[2].text.includes(endText));
+  assert.deepEqual(await f.lookup(key),archive);
+  await f.restart();
+  await f.reply('private-repeated','מה המצב של ג׳סיקה?','status');
+  assert.deepEqual(f.serviceFailures,[]);
+  assert.equal(f.runs.length,0);
+});
+
+test('settled uncertainty cannot release custody with an unverified archived start', async t => {
+  const f = await setup(t), {correlation:{owner}} = await f.start('invalid-start');
+  f.terminal(); f.controls.ready = false; f.loseAck();
+  assert.equal(factData(await f.event()).release,'awaiting_readiness');
+  const key = `operation:${owner.operationId}` as const;
+  const request = `request:${owner.requestKey}` as const;
+  const index = await f.lookup(key), prior = await f.lookup(request);
+  assert(index.version === '7' && index.nativeDelivery === null);
+  const result = {...index.result, verified:false};
+  await f.seedPreimage(key,{...index,result});
+  await f.seedPreimage(request,{...prior,result});
+  f.controls.ready = true;
+  await assert.rejects(f.event(),/reconciliation_required/);
+  assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,owner);
+  assert.equal(f.messages.length,2);
+});
+
+test('private uncertainty is withheld from a family peer and after grant withdrawal during the turn',async t=>{
+  const f=await setup(t,{configure(cfg) {
+    const auth=cfg.completionAuthority!;
+    auth.family=[{subject:'ilana',notify:{...auth.notify,authorityRef:'other-notify'},
+      reconcile:{...auth.reconcile!,authorityRef:'other-reconcile'}}];
+  }});
+  await f.start('private-only'); f.loseAck(); f.terminal();
+  assert.equal(factData(await f.event()).delivery,'unknown');
+  f.recoverAck();
+  const peer='+12025550201';
+  f.privatePeer(peer);
+  await f.reply('family-private','מה המצב של ג׳סיקה?','status',peer);
+  f.privatePeer(target);
+  f.revokeChannel();
+  await f.reply('withdrawn-route','מה המצב של ג׳סיקה?','status');
+  f.privatePeer(target);
+  await f.reply('expired-private','מה המצב של ג׳סיקה?','status',target,true,()=>{
+    f.publish(entry=>{ entry.config.completionAuthority!.notify.expiresAt=Date.now()-100; });
+    return {text:'untrusted'};
+  });
+  assert.equal(f.messages.length,5);
+  assert.deepEqual(f.dispatched,['clean']);
+});
+
+test('a confirmed legacy history receipt stays readable without automatic restoration or release',async t=>{
+  const f=await setup(t,{profile:true}), {correlation:{owner}}=await f.start('legacy-held');
+  f.terminal(); f.controls.ready=false;
+  assert.equal(factData(await f.event()).release,'awaiting_readiness');
+  const key=`operation:${owner.operationId}` as const, device='device:jessica-vacuum';
+  const index=await f.lookup(key), held=await f.lookup(device);
+  assert(held.version==='8' && index.version==='7' && index.nativeDelivery && 'messageId' in index.nativeDelivery);
+  held.notification.preparation={contract:DURABLE_COMPLETION_CONTRACT};
+  const archive={...index,version:'6',nativeDelivery:{...index.nativeDelivery,intentId:'native-legacy'},
+    ownedCompletion:{...index.ownedCompletion,notification:held.notification}};
+  await f.seedPreimage(device,held); await f.seedPreimage(key,archive);
+  t.mock.timers.tick(1000);
+  f.rewriteTerminal({completed:false,interrupt_reason:'Cancelled'});
+  await f.restart(); f.controls.ready=true;
+  const result=factData(await f.event());
+  assert.equal(result.delivery,'confirmed');
+  assert.equal(result.release,'awaiting_authority');
+  assert.deepEqual(await f.lookup(key),archive);
+  assert.deepEqual(await f.lookup(device),held);
+  assert.equal(f.restores,0); assert.equal(f.messages.length,2);
+});
+
+for (const legacy of [false,true]) test('interrupted archive with '+(legacy?'prior queued':'live')+' grant never replays',async t=>{
+  const f=await setup(t);
+  const {correlation:{owner}}=await f.start('crash');
+  const key=`operation:${owner.operationId}` as const, prior=await f.lookup(key);
+  assert.equal(prior.version,'3');
+  f.terminal(); f.controls.ready=false; f.loseAck();
+  assert.equal(factData(await f.event()).release,'awaiting_readiness');
+  const device='device:jessica-vacuum', held=await f.lookup(device);
+  assert(held.version==='8');
+  await f.seedPreimage(key,prior);
+  if(legacy) {
+    held.notification.preparation={contract:DURABLE_COMPLETION_CONTRACT};
+    await f.seedPreimage(device,held);
+  }
+  f.recoverAck(); await f.restart(); f.controls.ready=true;
+  const recovered=factData(await f.event());
+  assert.equal(recovered.delivery,'unknown');
+  assert.equal(recovered.release,legacy?'awaiting_receipt':'released');
+  assert.deepEqual(f.dispatched,['clean']); assert.equal(f.messages.length,2);
+  const index=await f.lookup(key);
+  if (!legacy) {
+    assert(index.version==='7');
+    assert.equal(index.nativeDelivery,null);
+    assert.deepEqual(index.ownedCompletion.notification,held.notification);
+    assert.equal((await f.lookup(device)).resource.owner,null);
+    return;
+  }
+  assert.deepEqual(await f.lookup(device),held); assert.deepEqual(index,prior);
+  const request=`request:${owner.requestKey}` as const;
+  const rows=[{key:device,value:held},{key,value:prior},{key:request,value:await f.lookup(request)}];
+  const at=iso(), readiness={deviceEntity:f.registry.mapBinding.deviceEntity,observedAt:at,sourceReadAt:at,
+    state:'docked',task:0,charging:'charging',hasError:false,pendingTask:false,stationIdle:true};
+  const recovery={kind:'delivery-unknown' as const,nativeRecovery:'retired' as const,expectedGrant:held.notification,
+    registry:f.registry,history:f.historyState(),readiness,now:Date.now()};
+  const project=planStoppedJessicaRelease;
+  assert.throws(()=>project(rows,null)); assert.throws(()=>project(rows,{},recovery));
+  for(const change of [{expectedGrant:{}},{readiness:{...readiness,pendingTask:true}},
+      {readiness:{...readiness,stationIdle:false}},{now:Date.now()+121_000},{history:{}}])
+    assert.throws(()=>project(rows,undefined,{...recovery,...change}));
+  const writes=project(rows,undefined,recovery);
+  assert.deepEqual(writes.map(w=>w.phase),['archive','release']);
+  const archive=writes[0]!.after;
+  assert(archive.version==='7' && archive.nativeDelivery===null);
+  assert.deepEqual(archive.ownedCompletion.notification,held.notification);
+  await f.seedPreimage(key,archive);
+  assert.equal(factData(await f.event()).release,'awaiting_authority');
+  assert.deepEqual(await f.lookup(device),held); assert.equal(f.messages.length,2);
+  assert.deepEqual(project(rows.map(r=>r.key===key?{key,value:archive}:r),undefined,recovery),writes.slice(1));
+  assert.deepEqual((await f.lookup(device)).resource.owner,owner);
+});
+
+for (const fault of ['revoked-channel', 'revoked-notify', 'mutable-outbound', 'unqualified-gateway', 'unqualified-direct', 'stale-readiness']) {
   test('retain exact ownership on ' + fault, { timeout: 15_000 }, async t => {
     const f = await setup(t), { correlation: { owner } } = await f.start('fault'); f.terminal();
     if (fault === 'revoked-notify') f.revokeNotify();
     if (fault === 'stale-readiness') f.controls.ready = 'stale';
-    if (fault === 'lost-ack') f.loseAck();
+    if (fault === 'revoked-channel') f.revokeChannel();
     if (fault === 'mutable-outbound') f.addOutboundHook();
+    if (fault === 'unqualified-direct' || fault === 'unqualified-gateway') f.removeQualification();
+    if (fault === 'unqualified-direct') {
+      const mode = outbound.deliveryMode;
+      outbound.deliveryMode = 'direct';
+      t.after(() => { outbound.deliveryMode = mode; });
+    }
     if (fault === 'stale-readiness') await f.event();
     else await assert.rejects(f.event(), /reconciliation_required/);
     const held = await f.lookup('device:jessica-vacuum'), index = await f.lookup(`operation:${owner.operationId}`);
     assert.deepEqual(held.resource.owner, owner);
-    assert.equal(held.version, ['lost-ack', 'stale-readiness'].includes(fault) ? '8' : '5');
-    assert.equal(index.version, fault === 'stale-readiness' ? '6' : '3');
-    assert.equal(f.sessions.length, 1); assert.equal(f.messages.length, ['lost-ack', 'stale-readiness'].includes(fault) ? 2 : 1);
-    if (fault === 'lost-ack') {
-      await f.restart(); const resumed = await f.event();
-      assert.equal(resumed.facts.verified, true); assert.equal(factData(resumed).delivery, 'unknown');
-      assert.equal(factData(resumed).release, 'awaiting_receipt'); assert.equal(resumed.effects.reconciliation.required, true);
-      assert.equal(f.messages.length, 2); assert.deepEqual(await f.lookup('device:jessica-vacuum'), held);
-    }
+    assert.equal(held.version, fault === 'stale-readiness' ? '8' : '5');
+    assert.equal(index.version, fault === 'stale-readiness' ? '7' : '3');
+    assert.equal(f.sessions.length, 1); assert.equal(f.messages.length, fault === 'stale-readiness' ? 2 : 1);
   });
 }
 
@@ -2007,7 +2366,7 @@ for (const restart of [false, true]) {
       f.controls.ready = 'revoke-during-read';
       await assert.rejects(f.event(), /reconciliation_required/);
     }
-    assert.equal((await f.lookup(`operation:${owner.operationId}`)).version, '6');
+    assert.equal((await f.lookup(`operation:${owner.operationId}`)).version, '7');
     assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner, owner); assert.equal(f.messages.length, 2);
   });
 }
@@ -2025,7 +2384,7 @@ test('an expired reconciliation grant preserves the delivered archive and owners
   const { correlation: { owner } } = await f.start('expired-release');
   t.mock.timers.tick(121_000);
   f.terminal(); await assert.rejects(f.event(), /reconciliation_required/);
-  assert.equal((await f.lookup(`operation:${owner.operationId}`)).version, '6');
+  assert.equal((await f.lookup(`operation:${owner.operationId}`)).version, '7');
   assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner, owner);
   assert.deepEqual(f.messages.map(m => m.text), [startText, endText]);
 });
@@ -2042,7 +2401,7 @@ test('a verified room start and a unique history record notify before dock readi
   assert.equal(factData(result).completion, 'inferred');
   assert.equal(factData(result).release, 'awaiting_readiness');
   const archive = await f.lookup(`operation:${run.correlation.owner.operationId}`);
-  assert(archive.version === '6' && archive.ownedCompletion.notification.proof.version === '3');
+  assert(archive.version === '7' && archive.ownedCompletion.notification.proof.version === '3');
   assert.deepEqual(archive.ownedCompletion.notification.proof.start.segments, [run.segment]);
   assert.equal(archive.ownedCompletion.notification.proof.identity.historySegment, null);
   assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner, run.correlation.owner);
@@ -2159,12 +2518,21 @@ for (const fault of ['two-new-rows', 'changed-room', 'running-other-room-without
       f.taskFrame('BACK_HOME',false,run.segment,{active_segments:undefined,active_cruise_points:{1:{x:1,y:2}}});
     if (fault === 'foreign-return') f.taskFrame('BACK_HOME', false, 12);
     const outcome = await f.event();
-    assert.equal(outcome.outcome.disposition, 'unresolved');
     if (fault === 'republished-impossible-duration') {
       t.mock.timers.tick(180_000);
       assert.equal((await f.event()).outcome.disposition, 'unresolved');
     }
-    assert.equal(outcome.facts.verified, false); assert.equal(f.messages.length, 1);
+    assert.equal(outcome.facts.verified, false);
+    if (fault === 'republished-impossible-duration') assert.equal(f.messages.length,1);
+    else {
+      // History and dock can be separate admissions. Cross a fresh event
+      // barrier before asserting the notice and duplicate suppression.
+      t.mock.timers.tick(1000);
+      const duplicate = await f.event(true);
+      assert.equal(duplicate.facts.verified,false);
+      assert.equal(f.messages.length,2);
+      assert.match(f.messages[1].text,/לא ניתן לאמת/);
+    }
     assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner, run.correlation.owner);
     assert.equal((await f.lookup(`operation:${run.correlation.owner.operationId}`)).version, '3');
   });
@@ -2175,7 +2543,7 @@ test('terminal task and history from different HA entities arrive during the pen
   const outcome = await f.event();
   assert.equal(factData(outcome).completion, 'inferred'); assert.equal(factData(outcome).release, 'released');
   assert.equal(f.messages.length, 2);
-  assert.equal((await f.lookup(`operation:${run.correlation.owner.operationId}`)).version, '6');
+  assert.equal((await f.lookup(`operation:${run.correlation.owner.operationId}`)).version, '7');
 });
 
 test('archived release after restart fences a competing command and requires fresh readiness after the new task ends', async t => {

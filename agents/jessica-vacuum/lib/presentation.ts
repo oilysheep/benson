@@ -3,6 +3,7 @@ import type { Presentation } from '../../../integrations/openclaw/benson-routing
 import type { AnyDomainResult } from '../../../integrations/openclaw/benson-routing/core/contracts.js';
 import { validateDomainResultEnvelope, readDomainFactsData } from '../../../integrations/openclaw/benson-routing/core/domain-result.js';
 import { validateResult, ResultSchema, type ActionData, type Result, type ReadItem } from './results.js';
+import type { DeliverySummary } from './operation-state.js';
 import type { JessicaWarning } from './ha-read.js';
 import type { Registry } from './registry.js';
 import type { ExecutePlan, Preferences } from './schemas.js';
@@ -86,6 +87,15 @@ export function renderJessicaReadText(facts: Result, now: Date): string {
   throw new Error('jessica_read_presentation_operation');
 }
 export const interpretationUnavailable = 'לא הצלחתי לאמת את פירוש הבקשה. לא שלחתי פקודה לג׳סיקה.';
+/** New private notice, with no room, fault detail or original content. */
+export function renderDeliverySummary(summary:DeliverySummary, now:Date) {
+  const at = formatUserDatetime(summary.observedAt,'Asia/Jerusalem',{now});
+  const kind = {completed:'סיום ניקוי לפי היסטוריית המכשיר',failed:'כשל בניקוי',interrupted:'הפסקת הניקוי',
+    pause:'השהיית הניקוי',fault:'אזהרה מהמכשיר',unverified:'תוצאת ניקוי שלא ניתן היה לאמת'}[summary.kind];
+  const note = summary.count === 1 ? 'לא ניתן לאמת את מסירת ההודעה הקודמת' :
+    'לא ניתן לאמת מסירה של ' + summary.count + ' הודעות קודמות. האחרונה הייתה';
+  return note+' על '+kind+' ('+at+').';
+}
 /** Live custody establishes provenance; domain facts establish response claims. */
 export function renderJessicaDomainResult(raw: AnyDomainResult, options: { language: 'en' | 'he'; now?: string }): Presentation {
   const value = validateDomainResultEnvelope(raw);

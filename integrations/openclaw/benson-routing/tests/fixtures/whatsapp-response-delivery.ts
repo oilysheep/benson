@@ -1,3 +1,4 @@
+import { loadNotificationSender } from '../../adapters/openclaw/completion-notification.js';
 import { readToolExecutionEvidence } from '../../core/tool-execution-evidence.js';
 import { observeOpenClawToolExecution } from '../../adapters/openclaw/tool-execution-evidence.js';
 import { acquireOriginalUserTurns, retainOriginalUserWrite } from '../../adapters/openclaw/conversation.js';
@@ -8,7 +9,7 @@ import { AsyncLocalStorage, AsyncResource } from 'node:async_hooks';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, watch, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, unlinkSync, watch, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import type { OpenClawPluginApi } from 'openclaw/plugin-sdk/plugin-entry';
 import { copyReplyPayloadMetadata } from 'openclaw/plugin-sdk/reply-payload';
@@ -46,7 +47,7 @@ type NativeModule = {
 };
 
 // Version-bound test transport seam, installed by --import before plugin loading.
-// The monitor, stock listener, identity/ingress and delivery code stay original.
+// The pinned Plugin owns the monitor, listener, identity, ingress and delivery.
 const monitorOnly = process.env.BENSON_NATIVE_WHATSAPP_MONITOR_ONLY === '1';
 const installerOnly = process.env.BENSON_NATIVE_WHATSAPP_INSTALLER_ONLY === '1';
 const reminderProductOnly = process.env.BENSON_NATIVE_REMINDER_PRODUCT_ONLY === '1';
@@ -219,7 +220,7 @@ async function monitorProof(api: OpenClawPluginApi, business: BusinessProof) {
     const phases: string[] = [], errors: string[] = [];
     const ev = new EventEmitter(), ws = Object.assign(new EventEmitter(), { isClosed: false, isClosing: false,
       close() { ws.isClosed = true; ws.emit('close'); } });
-    let sockets = 0, runId = '';
+    let sockets = 0, runId = '', noticeProbe = false, noticeAttempts = 0;
     let handoff: ReturnType<typeof readNativeHandoff> | undefined;
     let directEvidence: unknown;
     let requestDecision: unknown;
@@ -234,7 +235,8 @@ async function monitorProof(api: OpenClawPluginApi, business: BusinessProof) {
       return { ev, ws, user: { id: '15550000002:1@s.whatsapp.net', name: 'Fixture self' },
         async sendPresenceUpdate() {}, async readMessages() {}, async groupFetchAllParticipating() { return {}; },
         async sendMessage(jid: string, content: { text?: string }) {
-          assert.equal(jid, '15550000001@s.whatsapp.net'); assert.equal(typeof content.text, 'string');
+          assert.equal(jid, noticeProbe ? '55501001@lid' : '15550000001@s.whatsapp.net'); assert.equal(typeof content.text, 'string');
+          if (noticeProbe) { noticeAttempts++; throw new Error('connection reset'); }
           sends.push({ jid, text: content.text! });
           accepted.resolve();
           return { key: { id: `native-monitor-receipt-${sends.length}`, remoteJid: jid, fromMe: true }, message: { conversation: content.text } };
@@ -573,6 +575,33 @@ async function monitorProof(api: OpenClawPluginApi, business: BusinessProof) {
     try {
       await Promise.race([deadline, connected.promise, monitor.then(() => { throw new Error('Monitor stopped before connection'); })]);
       assert.equal(existsSync(`${authDir}/creds.json`), false);
+      if (name === 'success-and-duplicate' && !installerOnly) {
+        // Exercise the registered Plugin before ordinary native ingress and reply.
+        const {adapter,sendText,tag} = await loadNotificationSender(api.runtime);
+        let authorized = false, checks = 0;
+        const send = () => sendText.call(adapter,{cfg:api.config,accountId,to:'+15550000001',text:'notice',signal:abort.signal,
+          assertDirectAdapterHandoff:Object.defineProperty((jid?:string) => {
+            assert.equal(jid,'55501001@lid');
+            checks++;
+            if (!authorized) throw new Error('synthetic revocation');
+          },tag,{value:true})});
+        // Only the disposable monitor's synthetic mapping. A forward alias
+        // without an independently matching reverse must fail before admission.
+        mkdirSync(authDir,{recursive:true});
+        const forward = `${authDir}/lid-mapping-15550000001.json`, reverse = `${authDir}/lid-mapping-55501001_reverse.json`;
+        writeFileSync(forward,'"55501001"',{flag:'wx'});
+        noticeProbe = true;
+        await assert.rejects(send());
+        assert.equal(checks,0); assert.equal(noticeAttempts,0);
+        writeFileSync(reverse,'"15550000001"',{flag:'wx'});
+        await assert.rejects(send());
+        assert.equal(checks,1); assert.equal(noticeAttempts,0);
+        authorized = true;
+        await assert.rejects(send());
+        assert.equal(checks,2); assert.equal(noticeAttempts,1);
+        noticeProbe = false;
+        unlinkSync(forward); unlinkSync(reverse);
+      }
       const incoming = { type: 'notify', messages: [{ key: { remoteJid: `${name === 'disallowed-sender' ? '15550000003' : '15550000001'}@s.whatsapp.net`, id: requestId, fromMe: false },
         message: { conversation: mutation ? JESSICA_MUTATION_TEXT : reminderDelete ? REMINDER_DELETE_TEXT : reminderCreate ? REMINDER_CREATE_TEXT : directAgentic ? 'G3_DIRECT_READ_AGENTIC' : domainRead ? reminder ? 'G3_MAIN_READ_REMINDER' : agentic ? 'G3_MAIN_READ_JESSICA_AGENTIC' : 'G3_MAIN_READ_JESSICA' : name === 'model-fallback' ? 'G3_TERMINAL_NATIVE_FALLBACK' : 'G3_BOUNDED_SUCCESS' },
         messageTimestamp: Math.floor(Date.now() / 1000), pushName: 'Fixture sender' }] };
@@ -659,7 +688,7 @@ async function monitorProof(api: OpenClawPluginApi, business: BusinessProof) {
       composition: 'Existing fixture adapters and native Runs; not the complete installed production plugin topology' } } : {},
     cases, supportedTranscriptProbe, trustedReadOwner: installerOnly ? true : readAuthority?.() === true,
     ...installerOnly ? { nativeInstall, authorityRetired: readAuthority?.() === false } : {},
-    limits: 'Stock native plugin registration/monitor/listener with isolated socket only. No real server authentication or production authority.' });
+    limits: 'Native registration with the pinned WhatsApp Plugin and an isolated socket. No real server authentication or production authority.' });
 }
 
 /** Actual separately loaded product entries; only the socket and transaction
