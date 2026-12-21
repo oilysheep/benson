@@ -101,7 +101,9 @@ test('two-process native CAS and registerIfAbsent admit exactly one winner', asy
   const winners = await Promise.all([a, b].map((w, i) => w.call({ action: 'cas', key: DEVICE,
     comparison: snapshots[i]!.comparison, intent: { operation: 'update', action: 'set', value: { version: 'fixture', revision: 1, winner: i } } })));
   assert.deepEqual(winners.map(x => x.status).sort(), ['applied', 'conflict']);
-  assert.deepEqual(await a.call({ action: 'lookup', key: DEVICE }), await b.call({ action: 'lookup', key: DEVICE }));
+  const winner = winners.findIndex(x => x.status === 'applied');
+  for (const reader of [a,b]) assert.deepEqual(await reader.call({ action: 'adapterLookup', key: DEVICE }),
+    { version: 'fixture', revision: 1, winner });
   const claims = await Promise.all([a, b].map((w, i) => w.call({ action: 'claim', key: 'under-test:fixture', value: { winner: i } })));
   assert.deepEqual(claims.sort(), [false, true]);
 });
@@ -138,8 +140,8 @@ test('observe-device before history read fences concurrent finish/release and du
   const reopened = await f.open();
   assert.deepEqual(await reopened.call({ action: 'lookup', key: DEVICE }), released);
   assert.equal((await reopened.call({ action: 'candidateReserve' })).kind, 'completed');
-  // Keep the separate, historical assertion about the losing connection's immediate cached view.
-  assert.deepEqual(await b.call({ action: 'lookup', key: DEVICE }), released);
+  // Compare the losing connection's domain view with the independently reopened native row.
+  assert.deepEqual(await b.call({ action: 'adapterLookup', key: DEVICE }), released);
   assert.equal((await b.call({ action: 'candidateReserve' })).kind, 'completed');
 });
 
@@ -167,10 +169,11 @@ test('TS03 actual adapter CAS and atomic claims admit one of two processes', asy
   await a.call({ action: 'observe', key: DEVICE });
   await Promise.all([a, b].map(worker => worker.call({ action: 'adapterObserve', id: 'race', key: DEVICE })));
   const writes = await Promise.all([a, b].map((worker, winner) => worker.call({ action: 'adapterCas', id: 'race', key: DEVICE, value: { winner } })));
-  assert.deepEqual(writes.sort(), ['applied', 'conflict']);
+  assert.deepEqual([...writes].sort(), ['applied', 'conflict']);
   const claims = await Promise.all([a, b].map((worker, winner) => worker.call({ action: 'adapterClaim', key: 'under-test:race', value: { winner } })));
   assert.deepEqual(claims.sort(), [false, true]);
-  assert.deepEqual(await a.call({ action: 'adapterLookup', key: DEVICE }), await b.call({ action: 'adapterLookup', key: DEVICE }));
+  for (const reader of [a,b]) assert.deepEqual(await reader.call({ action: 'adapterLookup', key: DEVICE }),
+    {winner:writes.indexOf('applied')});
 });
 
 test('TS03 observations reject foreign keys, stores, forged tokens and stale native revisions', async t => {

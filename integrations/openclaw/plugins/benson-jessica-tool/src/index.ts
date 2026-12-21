@@ -25,8 +25,9 @@ import { createNativeJessicaState } from './state.js';
 import { eventContext, knownEventAuthority, type DomainEvents } from '../../../benson-routing/src/index.js';
 import type { createHaEventHostBinding } from '../../../benson-routing/adapters/openclaw/ha-event-host.js';
 import { HA_DREAME_TASK_EVENT, type HaEventOptions } from '../../../benson-routing/adapters/openclaw/ha-event-service.js';
-import { createNotificationDelivery, createCompletionNotificationDelivery } from '../../../benson-routing/adapters/openclaw/completion-notification.js';
-import { currentNativeTurn } from '../../../benson-routing/adapters/openclaw/response.js';
+import { createNotificationDelivery, loadNotificationSender } from '../../../benson-routing/adapters/openclaw/completion-notification.js';
+import { renderDeliverySummary } from '../../../../../agents/jessica-vacuum/lib/presentation.js';
+import { currentNativeTurn, type PrivateDisclosure } from '../../../benson-routing/adapters/openclaw/response.js';
 import { createOpenClawDomainRunCollector, observeOpenClawToolExecution } from '../../../benson-routing/adapters/openclaw/tool-execution-evidence.js';
 import { receiptDomainValue } from '../../../benson-routing/core/tool-execution-evidence.js';
 import { collectJessicaReasoning } from './completion.js';
@@ -63,6 +64,7 @@ export function createJessicaToolEntry({ deviceFor = scope => createHaDevice(cre
     const policyPath = api.resolvePath('../../../../agents/jessica-vacuum/config/policy.v2.json');
     const registryPath = api.resolvePath('../../../../agents/jessica-vacuum/config/registry.v1.json');
     let startAuthority: Required<Pick<Parameters<typeof createJessicaExecutor>[0], 'assertStartCurrent' | 'assertControlCurrent' | 'hooks'>> | undefined;
+    let privateHistory:PrivateDisclosure | undefined;
     const configured = api.registrationMode === 'full' ? completionAuthority(api.pluginConfig) : undefined;
     const routing = (plugins:ReturnType<typeof normalizePluginsConfig>) =>
       resolveEffectiveEnableState({id:'benson-routing',origin:'config',config:plugins}).enabled ?
@@ -77,6 +79,16 @@ export function createJessicaToolEntry({ deviceFor = scope => createHaDevice(cre
       const registry = loadRegistry(JSON.parse(readFileSync(registryPath, 'utf8')));
       const identities = loadCanonicalIdentityContract(identitiesPath);
       const state = createOperationState(createNativeJessicaState(api.runtime.state, { signal, assertCurrent() { signal.throwIfAborted(); } }));
+      const send = createNotificationDelivery({runtime:api.runtime,signal});
+      // This subscription owns all original handoffs. A null receipt is still
+      // provisional while its owner can archive a provider result.
+      let sending = 0, started = 0;
+      const deliver:typeof send = async (...args) => {
+        sending++; started++;
+        try { return await send(...args); }
+        finally { sending--; }
+      };
+      let assertDeviceGrant:(()=>void) | undefined, assertOperationGrant:((recipient:string)=>void) | undefined;
       const refs = new Set<string>();
       const currentPlugins = () => {
         signal.throwIfAborted();
@@ -118,13 +130,14 @@ export function createJessicaToolEntry({ deviceFor = scope => createHaDevice(cre
           const grant:HaHost['grant'] = {...readGrant,...faultNotify,scopes:['notify']};
           const assertFault = () => {
             assertRead();
-            if (!isDeepStrictEqual(routing(currentPlugins())?.faultNotify,faultNotify) ||
+            if (Date.now() >= faultNotify.expiresAt || !isDeepStrictEqual(routing(currentPlugins())?.faultNotify,faultNotify) ||
                 !isDeepStrictEqual(original,route()) || readFileSync(policyPath,'utf8') !== policyText)
               throw new Error('jessica_fault_authority_changed');
           };
+          assertDeviceGrant = assertFault;
           const fault = createJessicaFaultEventEntry({registry,state,now:Date.now,route:original,
             policyRevision:'policy-'+createHash('sha256').update(JSON.stringify(policyConfig)).digest('hex'),
-            deliver:createNotificationDelivery({cfg:api.config,signal}),
+            deliver,
             readAuthority:input=>({...grant,inputId:input.source.inputId})});
           events.definitions.push({grant,assertCurrent:assertFault,entry:{domain:'jessica-vacuum',...fault}});
         }
@@ -151,6 +164,12 @@ export function createJessicaToolEntry({ deviceFor = scope => createHaDevice(cre
           const live = completionAuthority(currentPlugins().entries[manifest.id]?.config);
           if (!live || scope === 'read' || Date.now() >= bound.notify.expiresAt || live.subject !== bound.subject || live.sourceRef !== bound.sourceRef ||
               !isDeepStrictEqual(live.family, bound.family) || !bound[scope] || !isDeepStrictEqual(live[scope], bound[scope])) throw new Error('jessica_completion_authority_changed');
+        };
+        assertOperationGrant = recipient => {
+          assertGrantCurrent('notify');
+          const terms = subjects.get(recipient);
+          if (!terms || terms.notify.expiresAt <= Date.now()) throw new Error('jessica_subject_grant_missing');
+          authorizeSubject(policyConfig,recipient,'control');
         };
         const grant = (scope: 'notify' | 'reconcile', terms: GrantTerms, subject = bound.subject): HaHost['grant'] => ({
           ...terms, sourceType: 'ha', sourceRef: bound.sourceRef, domain: 'jessica-vacuum', subject,
@@ -179,7 +198,8 @@ export function createJessicaToolEntry({ deviceFor = scope => createHaDevice(cre
           roster: { accountId: identities.accountId, approvedIds: identities.trustedRequesterIds,
             subjectForRoute: route => loadCanonicalIdentityContract(identitiesPath).requesterForPrivateRoute(route) },
           notification: {
-            deliver: createCompletionNotificationDelivery({ cfg: api.config, signal }),
+            deliver,
+            readAdvisory: source.readAdvisory,
             readReadiness: source.readReadiness,
             async restore(binding, updatedAt, assertCurrent, assertMutationCurrent) {
               await restoreProfile(transport, registry, binding.plan, () => source.restorationRevisions(binding, updatedAt), { signal, assertCurrent, assertMutationCurrent,
@@ -211,6 +231,34 @@ export function createJessicaToolEntry({ deviceFor = scope => createHaDevice(cre
         events.observeServiceCall = source.observeServiceCall;
         events.onSubscribed = (abort,guard) => source.onSubscribed(abort,()=>{guard();assertGrantCurrent('notify');});
       }
+      privateHistory = async (recipient,target,requestId,authorize) => {
+        // The interactive response is a new disclosure. No grant, historical
+        // text, device identity or receipt is returned to a model.
+        const route = {recipient,target,channel:'whatsapp',accountId:identities.accountId};
+        const permitted = (check:()=>void) => { try { check(); return true; } catch { return false; } };
+        const operations = !!assertOperationGrant && permitted(()=>assertOperationGrant!(recipient));
+        const faults = known?.faultNotify?.subject === recipient && !!assertDeviceGrant && permitted(assertDeviceGrant);
+        if (sending || !operations && !faults) return;
+        const revision = started;
+        const history = await state.deliverySummary(route,operations,faults);
+        // An overlapping original send can change a row during the async read.
+        if (!history || revision !== started) return;
+        const assertCurrent = () => {
+          const current = loadCanonicalIdentityContract(identitiesPath);
+          if (current.accountId !== route.accountId || current.requesterForPrivateRoute(target) !== recipient)
+            throw new Error('jessica_history_recipient_changed');
+          authorizeSubject(policyConfig,recipient,'read');
+          authorizeSubject(policyConfig,recipient,'notify');
+          if (operations) assertOperationGrant!(recipient);
+          if (faults) assertDeviceGrant!();
+        };
+        const notification = freeze({identity:history.identity,route,evidenceRef:requestId,
+          policyRevision:'policy-'+createHash('sha256').update(JSON.stringify(policyConfig)).digest('hex'),
+          content:renderDeliverySummary(history.summary,new Date())});
+        const claim = history.claim(notification);
+        await send(notification,
+          () => { assertCurrent(); authorize(notification); },claim.commit,claim.archive);
+      };
       const key = eventContext(manifest.id), contexts = api.runtime.channel.runtimeContexts;
       if (contexts.get(key) !== undefined) throw new Error('jessica_event_binding_already_owned');
       const lease = contexts.register({...key,context:freeze(events),abortSignal:signal});
@@ -385,15 +433,16 @@ export function createJessicaToolEntry({ deviceFor = scope => createHaDevice(cre
                 },
               } });
             }
-            return createJessicaExecutor({ registryConfig, policyConfig, store,
+            return createJessicaExecutor({ registryConfig, policyConfig, store, ...startAuthority,
+              async assertNotificationReady() { await loadNotificationSender(api.runtime); },
               driver: deviceFor({ segments: rooms.map(r => r.segmentId), home: request.target.kind === 'home',
-                  ...request.preferences ? { preferences: request.preferences, slugs: rooms.map(r => r.slug) } : {} }), ...startAuthority });
+                ...request.preferences ? { preferences:request.preferences, slugs:rooms.map(r => r.slug) } : {} }) });
           },
         },
         task,
         jsonResult(value, callId, assertCompletion) {
           const turn = currentNativeTurn(api, context);
-          turn.record(context, callId, value, () => { turn.assertCurrent(); assertCompletion?.(); });
+          turn.record(context, callId, value, () => { turn.assertCurrent(); assertCompletion?.(); },privateHistory);
           return jsonResult(value);
         },
       })(context);

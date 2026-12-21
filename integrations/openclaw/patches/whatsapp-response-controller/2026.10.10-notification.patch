@@ -1,0 +1,179 @@
+--- a/dist/.setup/channel-DaAKkqgg.mjs
++++ b/dist/.setup/channel-DaAKkqgg.mjs
+@@ -2,7 +2,7 @@
+ import { r as resolveDefaultWhatsAppAccountId, t as listAccountIds } from "./account-ids-ENToBTTq.mjs";
+ import { a as normalizeWhatsAppAllowFromEntries, c as normalizeWhatsAppTarget, i as looksLikeWhatsAppTargetId, n as isWhatsAppNewsletterJid, o as normalizeWhatsAppAllowFromEntry, s as normalizeWhatsAppMessagingTarget, t as isWhatsAppGroupJid } from "./normalize-target-DouOWumF.mjs";
+ import { t as resolveWhatsAppOutboundTarget } from "./resolve-outbound-target-xYauSux3.mjs";
+-import { i as sendTypingWhatsApp, n as sendPollWhatsApp, o as normalizeWhatsAppOutboundPayload, s as normalizeWhatsAppPayloadTextPreservingIndentation, t as sendMessageWhatsApp, v as resolveWhatsAppReactionLevel } from "./send-CwV5VOkB.mjs";
++import { bensonNotice, i as sendTypingWhatsApp, n as sendPollWhatsApp, o as normalizeWhatsAppOutboundPayload, s as normalizeWhatsAppPayloadTextPreservingIndentation, t as sendMessageWhatsApp, v as resolveWhatsAppReactionLevel } from "./send-CwV5VOkB.mjs";
+ import { i as getWhatsAppRuntime } from "./runtime-C5kM4SuW.mjs";
+ import { c as toWhatsappJid } from "./targets-runtime-DVpmDib8.mjs";
+ import { c as whatsappApprovalAuth, o as lookupInboundMessageMetaForTarget, s as getWhatsAppApprovalApprovers, t as resolveWhatsAppGroupSessionKey } from "./group-session-key-F8JW1qj5.mjs";
+@@ -161,6 +161,9 @@
+ 		replyToId: params.replyToId
+ 	});
+ 	const send = quotedMessageKey ? void 0 : resolveOutboundSendDep(params.deps, "whatsapp", { legacyKeys: WHATSAPP_LEGACY_OUTBOUND_SEND_DEP_KEYS });
++	const notice = params.assertDirectAdapterHandoff?.[bensonNotice] === true;
++	if (notice && (send || mediaOptions || quotedMessageKey || !params.signal || text !== params.text))
++		throw new Error("WhatsApp notice requires original native text");
+ 	const onDeliveryResult = params.onDeliveryResult;
+ 	return await (send ?? sendMessageWhatsApp)(params.to, text ?? normalizeWhatsAppPayloadTextPreservingIndentation(params.text), {
+ 		verbose: false,
+@@ -173,6 +176,7 @@
+ 		replyToMode: params.replyToMode,
+ 		formatting: params.formatting,
+ 		onPlatformSendDispatch: params.onPlatformSendDispatch,
++		...notice ? { [bensonNotice]: params.assertDirectAdapterHandoff, signal: params.signal } : {},
+ 		...quotedMessageKey ? { quotedMessageKey } : {},
+ 		...onDeliveryResult ? { onDeliveryResult: async (result) => {
+ 			await onDeliveryResult(attachChannelToResult("whatsapp", result));
+@@ -265,6 +269,8 @@
+ 		text: normalizeWhatsAppPayloadTextPreservingIndentation(payload.text)
+ 	})
+ };
++// Private opt-in on the registered native adapter. No config or payload flag.
++Object.defineProperty(whatsappChannelOutbound, Symbol.for("benson.whatsapp.notice.2026.10.10"), { value: bensonNotice });
+ function toWhatsAppMessageSendResult(result, replyToId) {
+ 	const source = result;
+ 	const receipt = result.receipt ?? createMessageReceiptFromOutboundResults({
+--- a/dist/.setup/send-CwV5VOkB.mjs
++++ b/dist/.setup/send-CwV5VOkB.mjs
+@@ -408,6 +408,7 @@
+ 	}
+ }
+ // extensions/whatsapp/src/send.ts
++export const bensonNotice = Symbol.for("benson.whatsapp.socket.2026.10.10");
+ const outboundLog = createSubsystemLogger$1("gateway/channels/whatsapp").child("outbound");
+ function requireOutboundActiveWebListener(params) {
+ 	const resolvedAccountId = params.accountId?.trim() || resolveDefaultWhatsAppAccountId(params.cfg);
+@@ -462,6 +463,10 @@
+ 	const textLimit = Math.min(requestedLimit > 0 ? requestedLimit : Infinity, resolveTextChunkLimit(cfg, "whatsapp", resolvedAccountId, { fallbackLimit: 4e3 }), 4096);
+ 	const textChunks = markdownToWhatsAppChunks(text, textLimit, tableMode, options.formatting?.chunkMode ?? resolveChunkMode(cfg, "whatsapp", resolvedAccountId));
+ 	text = textChunks.shift() ?? text;
++	const notice = options[bensonNotice];
++	if (notice && (typeof notice !== "function" || typeof active[bensonNotice] !== "function" ||
++		!text || text !== body || textChunks.length || hasMedia || options.accountId !== resolvedAccountId))
++		throw new Error("WhatsApp notice unavailable");
+ 	if (!text && !hasMedia) return {
+ 		messageId: "",
+ 		toJid: jid
+@@ -519,7 +524,7 @@
+ 			jid: redactedJid,
+ 			hasMedia
+ 		}, "sending message");
+-		if (!isWhatsAppNewsletterJid(jid)) {
++		if (!notice && !isWhatsAppNewsletterJid(jid)) {
+ 			await active.assertSendReady?.(to);
+ 			try {
+ 				await active.sendComposingTo(to);
+@@ -552,11 +557,16 @@
+ 			await options.onPlatformSendDispatch?.();
+ 			const replyToId = nextReplyToId();
+ 			const partOptions = replyToId ? quotedSendOptions : sendOptions;
+-			const accepted = requireWhatsAppAcceptedSendResult(partOptions ? await active.sendMessage(to, part, buffer, mime, partOptions) : await active.sendMessage(to, part, buffer, mime));
++			const accepted = requireWhatsAppAcceptedSendResult(notice ? await active[bensonNotice](to, part, partOptions, (boundJid) => {
++				options.signal.throwIfAborted();
++				if (getWhatsAppConnectionController(resolvedAccountId)?.getActiveListener() !== active)
++					throw new Error("WhatsApp notice listener changed");
++				return notice(boundJid);
++			}) : partOptions ? await active.sendMessage(to, part, buffer, mime, partOptions) : await active.sendMessage(to, part, buffer, mime));
+ 			acceptedResults.push(accepted);
+ 			const result = {
+ 				messageId: accepted.messageId,
+-				toJid: resolveActualSentRemoteJid(accepted, jid)
++				toJid: resolveActualSentRemoteJid(accepted, notice ? void 0 : jid)
+ 			};
+ 			return {
+ 				...result,
+--- a/dist/.setup/monitor-B5qdng3U.mjs
++++ b/dist/.setup/monitor-B5qdng3U.mjs
+@@ -1,6 +1,6 @@
+ import { n as __reExport, t as __exportAll } from "./rolldown-runtime-782esTHO.mjs";
+ import { a as resolveWhatsAppAccount, s as resolveWhatsAppMediaMaxBytes } from "./accounts-Cd150Eeb.mjs";
+-import { c as prepareWhatsAppOutboundMedia, d as listWhatsAppSendResultMessageIds, f as mergeWhatsAppAcceptedSendError, g as withWhatsAppLogicalDeliveryActivity, h as rememberWhatsAppPartialSend, m as rememberWhatsAppAcceptedSend, o as normalizeWhatsAppOutboundPayload, p as normalizeWhatsAppSendResult, r as sendReactionWhatsApp, s as normalizeWhatsAppPayloadTextPreservingIndentation, v as resolveWhatsAppReactionLevel } from "./send-CwV5VOkB.mjs";
++import { bensonNotice, c as prepareWhatsAppOutboundMedia, d as listWhatsAppSendResultMessageIds, f as mergeWhatsAppAcceptedSendError, g as withWhatsAppLogicalDeliveryActivity, h as rememberWhatsAppPartialSend, m as rememberWhatsAppAcceptedSend, o as normalizeWhatsAppOutboundPayload, p as normalizeWhatsAppSendResult, r as sendReactionWhatsApp, s as normalizeWhatsAppPayloadTextPreservingIndentation, v as resolveWhatsAppReactionLevel } from "./send-CwV5VOkB.mjs";
+ import { i as getWhatsAppRuntime } from "./runtime-C5kM4SuW.mjs";
+ import { r as getWhatsAppConnectionController } from "./connection-controller-runtime-context-BnT2FwBQ.mjs";
+ import { a as markdownToWhatsAppChunks, c as toWhatsappJid, l as toWhatsappJidWithLid, n as isSelfChatMode, o as resolveEquivalentWhatsAppDirectChatJids, r as jidToE164, s as resolveJidToE164 } from "./targets-runtime-DVpmDib8.mjs";
+@@ -1552,9 +1552,11 @@
+ 			rememberOutboundMessage(jid, result);
+ 		}, () => {});
+ 	};
+-	const currentSocketOperations = (currentSock) => createWhatsAppSocketOperationTimeoutAdapter(currentSock, sendOperationTimeoutMs, {
++	const currentSocketOperations = (currentSock, notice) => createWhatsAppSocketOperationTimeoutAdapter(currentSock, sendOperationTimeoutMs, {
+ 		assertCurrent: () => {
+ 			if (getCurrentSock() !== currentSock) throw new Error(RECONNECT_IN_PROGRESS_ERROR);
++			// Native serialization and effect admission have both completed here.
++			notice?.();
+ 		},
+ 		onSendMessageTimeout: ({ jid, promise }) => trackLateAcceptedSend(jid, promise)
+ 	});
+@@ -1600,7 +1602,7 @@
+ 		const jid = options.authDir ? toWhatsappJidWithLid(to, { authDir: options.authDir }) : toWhatsappJid(to);
+ 		await assertCanSendToJid(jid, currentSock, { rememberReady: true });
+ 	};
+-	const sendTrackedMessage = async (jid, content, sendOptions) => {
++	const sendTrackedMessage = async (jid, content, sendOptions, notice) => {
+ 		const trackedOptions = {
+ 			...sendOptions,
+ 			messageId: sendOptions?.messageId || generateMessageIDV2(getCurrentSock()?.user?.id)
+@@ -1610,15 +1612,15 @@
+ 			const currentSock = getCurrentSock();
+ 			if (currentSock) try {
+ 				await assertCanSendToJid(jid, currentSock, { useVerifiedReady: true });
+-				const result = await currentSocketOperations(currentSock).sendMessage(jid, content, trackedOptions);
++				const result = await currentSocketOperations(currentSock, notice).sendMessage(jid, content, trackedOptions);
+ 				rememberOutboundMessage(jid, result);
+ 				return result;
+ 			} catch (error) {
+-				if (!shouldRetryDisconnect() || !isRetryableSendDisconnectError(error)) throw error;
++				if (notice || !shouldRetryDisconnect() || !isRetryableSendDisconnectError(error)) throw error;
+ 				lastError = error;
+ 				if (shouldClearSocketRefAfterSendFailure(error) && options.socketRef?.current === currentSock) options.socketRef.current = null;
+ 			}
+-			else if (!shouldRetryDisconnect()) throw lastError;
++			else if (notice || !shouldRetryDisconnect()) throw lastError;
+ 			if (attempt >= sendRetryMaxAttempts) throw lastError;
+ 			const delayMs = computeBackoff(disconnectRetryPolicy, attempt);
+ 			options.logVerbose(`Waiting ${delayMs}ms for WhatsApp reconnect before retrying send to ${jid}: ${formatError(lastError)}`);
+@@ -1741,12 +1743,13 @@
+ 		socketSession,
+ 		groupMetadata
+ 	});
+-	const sendApi = createWebSendApi({
+-		sock: socketSession.socketOperations,
++	const createSendApi = (sock) => createWebSendApi({
++		sock,
+ 		defaultAccountId: options.accountId,
+ 		resolveOutboundMentions: ({ jid, text }) => groupMetadata.resolveOutboundMentions(jid, text),
+ 		authDir: options.authDir
+ 	});
++	const sendApi = createSendApi(socketSession.socketOperations);
+ 	delivery.start();
+ 	socketSession.start();
+ 	groupMetadata.start();
+@@ -1768,6 +1771,24 @@
+ 		assertSendReady: socketSession.assertSendReady,
+ 		sendComposingTo: sendApi.sendComposingTo,
+ 		sendMessage: sendApi.sendMessage,
++		[bensonNotice]: (to, text, sendOptions, authorize) => {
++			const sock = socketSession.getCurrentSock();
++			if (!sock || !options.accountId || sendOptions?.accountId !== options.accountId)
++				throw new Error("WhatsApp notice account unavailable");
++			// Bind only this call. Never attach authority to the socket, wire or queue.
++			let consumed = false;
++			return createSendApi({
++				sendMessage: (jid, content, opts) => socketSession.sendTrackedMessage(jid, content, opts, () => {
++					const mapping = { authDir: options.authDir, logMissing: false };
++					const current = options.authDir ? toWhatsappJidWithLid(to, mapping) : toWhatsappJid(to);
++					if (consumed || socketSession.getCurrentSock() !== sock || jid !== current || jidToE164(jid, mapping) !== to ||
++						content.text !== text || Object.keys(content).length !== 1 || opts)
++						throw new Error("WhatsApp notice binding changed");
++					consumed = true;
++					if (authorize(jid) !== void 0) throw new Error("WhatsApp notice authority must be synchronous");
++				})
++			}).sendMessage(to, text, void 0, void 0, sendOptions);
++		},
+ 		sendPoll: sendApi.sendPoll,
+ 		sendReaction: sendApi.sendReaction
+ 	};

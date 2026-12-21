@@ -8,8 +8,8 @@ import type { ReplyPayload } from 'openclaw/plugin-sdk/reply-runtime';
 import { createMainResponseDelivery } from '../../core/response-control.js';
 import { createResponseEnvelope, createResponseV4Envelope } from '../../core/legacy-response.js';
 import { validateDomainResultEnvelope } from '../../core/domain-result.js';
-import { MAX_RESPONSE_RESULTS, plain, synchronous, fail } from '../../core/value.js';
-import type { AnyDomainResult } from '../../core/contracts.js';
+import { decode, MAX_RESPONSE_RESULTS, plain, synchronous, fail } from '../../core/value.js';
+import { DomainNotificationSchema, type DomainNotification, type AnyDomainResult } from '../../core/contracts.js';
 import type { CurrentRequestEvidence, NativeCurrentInputEvidence } from '../../core/conversation-context.js';
 import type { Binding6 } from '../../core/completion-contracts.js';
 import type { IdentityContract } from '../../../../../agents/reminder-service/lib/identity.js';
@@ -30,6 +30,10 @@ export type ResponseHost = {
   runtime: { channel: { runtimeContexts: Pick<Registry, 'get' | 'register'> } };
   on: OpenClawPluginApi['on'];
 };
+// An eligible domain may report an earlier unconfirmed notice privately.
+// The ordinary reply may enter native recovery, so it never carries that data.
+export type PrivateDisclosure = (recipient:string, target:string, requestId:string,
+  authorize:(notification:DomainNotification)=>void) => Promise<void>;
 /** Private cross-plugin view of the original native resolver invocation. It is
  * never serialized, retained for restart, or obtained from model arguments.
  */
@@ -39,7 +43,7 @@ export interface NativeTurn {
   originalUserTurns(context: ToolContext): Promise<NativeOriginalUserTurns>;
   caller(context: ToolContext, callId: string): Caller;
   recordUnverified?(context: ToolContext, callId: string, toolName: string): void;
-  record(context: ToolContext, callId: string, result: unknown, assertCurrent: () => void): void;
+  record(context: ToolContext, callId: string, result: unknown, assertCurrent: () => void, disclose?:PrivateDisclosure): void;
   assertCurrent(): void;
 }
 function nativeTurn(value: unknown): value is NativeTurn {
@@ -152,7 +156,7 @@ export function registerResponseController(api: ResponseHost, identities: Identi
       let executionLive = true, started = false, main: Caller | undefined, terminal: boolean | undefined;
       const calls = new Map<string, string>();
       const unverified = new Set<string>();
-      const results = new Map<string, { value: AnyDomainResult; current(): void }>();
+      const results = new Map<string, { value: AnyDomainResult; current(): void; disclose?:PrivateDisclosure }>();
       const nativeCurrent = () => {
         signal.throwIfAborted(); handoff?.abortSignal.throwIfAborted();
         if (!live || !handoff || api.runtime.channel.runtimeContexts.get(key) !== binding) fail('native_response_authority_retired');
@@ -225,13 +229,14 @@ export function registerResponseController(api: ResponseHost, identities: Identi
           if (calls.get(callId) !== toolName || terminal !== undefined || results.has(callId) || unverified.has(callId)) fail('native_task_result_unbound');
           unverified.add(callId);
         },
-        record(context: ToolContext, callId: string, raw: unknown, assertCurrent: () => void) {
+        record(context: ToolContext, callId: string, raw: unknown, assertCurrent: () => void, disclose?:PrivateDisclosure) {
           invocation(context); assertCurrent();
           if (!calls.has(callId) || unverified.has(callId) || results.has(callId) || results.size >= MAX_RESPONSE_RESULTS) fail('native_task_result_unbound');
           const value = validateDomainResultEnvelope(raw);
           const expected = calls.get(callId) === 'jessica_task' ? 'jessica-vacuum' : 'reminder';
           if (value.domain !== expected) fail('native_task_domain_mismatch');
-          results.set(callId, { value, current: assertCurrent });
+          if (disclose && expected !== 'jessica-vacuum') fail('native_history_domain_mismatch');
+          results.set(callId, { value, current: assertCurrent, ...(disclose ? {disclose} : {}) });
         },
       });
       let originalWrite: ReturnType<typeof retainOriginalUserWrite> | undefined, writeUnavailable = false;
@@ -293,8 +298,29 @@ export function registerResponseController(api: ResponseHost, identities: Identi
           try {
             request.admit(raw.ctx); current();
             registryDiagnostics(api, 'before_main', diagnosticRegistrationOwner);
-            return await scope.run(turn, () => response.resolveNativeCandidate({ resolve, signal: nativeSignal,
-              copyMetadata: (source, approved) => copyReplyPayloadMetadata(source as ReplyPayload, approved) }));
+            return await scope.run(turn, async () => {
+              const prepared = await response.resolveNativeCandidate({ resolve, signal: nativeSignal,
+                copyMetadata: (source, approved) => copyReplyPayloadMetadata(source as ReplyPayload, approved) });
+              const item = [...results.values()].find(result => result.disclose);
+              if (item?.disclose && !unverified.size && terminal && route.sourceType === 'private' && route.sourceId === route.senderId) {
+                let approved:DomainNotification | undefined;
+                const authorize = (candidate:DomainNotification) => {
+                  request.assertCurrent(); item.current();
+                  const notice = decode(DomainNotificationSchema,candidate,'native_history_invalid');
+                  if (notice.route.recipient !== route.requesterId || notice.route.channel !== 'whatsapp' ||
+                      notice.route.accountId !== identities.accountId || notice.route.target !== route.sourceId ||
+                      approved && !isDeepStrictEqual(approved,notice)) fail('native_history_recipient_mismatch');
+                  approved ??= structuredClone(notice);
+                };
+                try { await item.disclose(route.requesterId,route.sourceId,request.origin.inputId,authorize); }
+                catch {
+                  // Fail closed for this independent notice. Preserve the original
+                  // reply and its own mandatory, still-current native gate.
+                  api.logger?.warn('benson.jessica private_disclosure_unverified');
+                }
+              }
+              return prepared;
+            });
           } finally { executionLive = false; request.retire(); binders.delete(turn); terminals.delete(turn); writes.delete(turn); }
         },
       });

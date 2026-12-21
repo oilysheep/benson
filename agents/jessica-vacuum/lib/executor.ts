@@ -25,6 +25,7 @@ interface Dependencies {
   clock?: () => Date; wait?: (ms: number) => Promise<void>;
   pollCounts?: Partial<Record<Operation | 'setting', number>>;
   assertControlCurrent?: (active: Active, phase: 'prepare'|'verified') => void;
+  assertNotificationReady?: () => Promise<void>;
   assertStartCurrent?: (requesterId: string, marked?: Active) => void;
   hooks?: Partial<Record<'afterIntent' | 'afterDispatchMarker' | 'afterPost' | 'afterAcceptedState', (value: Active) => void>>;
 }
@@ -60,7 +61,7 @@ function success(active: Active, outcome: string | null, observed: Observation, 
     warnings: [], error: null, pendingContext: null }, active.plan, now);
 }
 export function createJessicaExecutor({ registryConfig, policyConfig, store, driver, clock = () => new Date(),
-  wait = ms => new Promise(resolve => setTimeout(resolve, ms)), pollCounts = {}, hooks = {}, assertStartCurrent, assertControlCurrent }: Dependencies) {
+  wait = ms => new Promise(resolve => setTimeout(resolve, ms)), pollCounts = {}, hooks = {}, assertStartCurrent, assertControlCurrent, assertNotificationReady }: Dependencies) {
   const core = createDomainCore(registryConfig, policyConfig), registry = loadRegistry(registryConfig), policy = loadPolicy(policyConfig);
   const state = createOperationState(store);
   const checkStart = (requester: string, marked?: Active) =>
@@ -310,6 +311,9 @@ export function createJessicaExecutor({ registryConfig, policyConfig, store, dri
       const owned = control ? await state.controlTarget() : undefined;
       if (control && !owned) return failure(op,'NO_ACTIVE_TASK','precondition','No controllable cleaning',clock());
       if (!active && !owned && (await state.resource()).owner) return await recover(state, key, hash, op) ?? failure(op, 'RESOURCE_BUSY', 'precondition', 'Jessica physical ownership has not been verifiably released; try later', clock());
+      // Sender qualification gates new cleaning only. It must never suppress
+      // read-only reconciliation or verification of an earlier physical effect.
+      if (op === 'clean') await assertNotificationReady?.();
       const evidence = await read(context.authority), plan = core.prepareExecute(derived.request, context.identity, evidence, clock(), owned ?? undefined);
       const before = preconditions(plan, evidence, clock(), registry), planHash = digest(ordered(plan));
       if (active && active.planHash !== planHash) return failure(op, 'PRECONDITION_CHANGED', 'precondition', 'Prepared operation no longer matches current evidence', clock(), { active });

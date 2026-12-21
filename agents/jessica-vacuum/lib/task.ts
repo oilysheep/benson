@@ -21,7 +21,7 @@ import { IdentitySchema, parseExecuteRequest, type Preferences, type RoomProfile
 import type { InvocationAuthority } from './ports.js';
 import { loadPolicy, authorize } from './policy.js';
 import { assertRosterPolicyAgreement, resolveTrustedIdentity, type FamilyRoutes } from './identity.js';
-import { DURABLE_COMPLETION_CONTRACT, completionNotificationIdentity, type NotificationGrant, type CompletionReceipt, OperationOriginSchema, operationInputId, type OperationOrigin, type OperationState, type OperationCorrelation } from './operation-state.js';
+import { LIVE_NOTIFICATION_CONTRACT, advisoryIdentity, completionNotificationIdentity, type NotificationGrant, type DeliveryEvidence, type DeliveryStatus, OperationOriginSchema, operationInputId, type OperationOrigin, type OperationState, type OperationCorrelation } from './operation-state.js';
 import type { createJessicaExecutor } from './executor.js';
 import { deny, DomainError } from './errors.js';
 function sourceOrigin(source: (CurrentRequestEvidence & { readonly cutoff: ConversationCutoff }) | NativeCurrentInputEvidence): OperationOrigin {
@@ -574,13 +574,14 @@ export function createJessicaWarningEventEntry(deps: {
         effects: [], uncertainty: [], pendingContext: null }) });
     } });
 }
+type NotificationDelivery = (notification:DomainNotification, guard:()=>void, commit:(guard:()=>void)=>Promise<boolean>,
+  archive:(receipt:DeliveryEvidence | null,guard:()=>void)=>Promise<void>)=>Promise<DeliveryStatus>;
 /** A device alert makes no claim about the origin or outcome of a task. */
 export function createJessicaFaultEventEntry(deps: {
   registry: Registry; now():number; readAuthority: GrantedSourceDependencies['readAuthority'];
   route: DomainNotification['route']; policyRevision:string;
   state: Pick<OperationState,'prepareFault'|'archiveFault'>;
-  deliver(notification:DomainNotification, guard:()=>void, commit:(guard:()=>void)=>Promise<boolean>,
-    archive:(receipt:CompletionReceipt,guard:()=>void)=>Promise<void>):Promise<boolean>;
+  deliver:NotificationDelivery;
 }) {
   // Pre-subscription frames cannot establish a new edge after restart.
   const activatedAt = deps.now();
@@ -623,7 +624,8 @@ export function createJessicaFaultEventEntry(deps: {
         }});
       const admission = controller.admit(input), facts = project(), recipient = deps.route.recipient;
       if (admission.authority.subject !== recipient || !facts.active && !facts.clear) fail('jessica_fault_scope_invalid');
-      const change = await deps.state.prepareFault(facts,unclaimed);
+      const {ref,revision,subject} = admission.authority;
+      const change = await deps.state.prepareFault(facts,{ref,revision,subject},unclaimed);
       const conditions = change?.added ?? [];
       const identity = 'fault-' + createHash('sha256').update(JSON.stringify(
         [facts.deviceEntity,recipient,conditions,facts.paused,facts.observedAt])).digest('hex');
@@ -653,12 +655,12 @@ export function createJessicaFaultEventEntry(deps: {
           controller.validateOutcome(admission,approved);
         };
         try {
-          if (await deps.deliver(approved.notification,current,
-              async guard => claimed = await change.commit(identity,guard,true),
-              deps.state.archiveFault)) status = 'confirmed';
+          const notification = approved.notification;
+          status = await deps.deliver(notification,current,
+            async guard => claimed = await change.commit(identity,guard,notification), deps.state.archiveFault);
         } catch (error) {
+          if (error !== superseded) throw error;
           if (claimed) status = 'unknown';
-          else if (error !== superseded) throw error;
           // Admission already witnessed this warning. Even if its message
           // expired before claim, a paused clear still belongs to the episode.
           else if (facts.active) unclaimed = change.requiresWaterClear ? 'water' : 'device';
@@ -667,7 +669,7 @@ export function createJessicaFaultEventEntry(deps: {
       // An intervening resume supersedes the pause message, not the clear.
       if (change && facts.clear && !claimed) {
         const clear = response('suppressed').outcome;
-        await change.commit(identity,()=>{controller.validateOutcome(admission,clear);},false);
+        await change.commit(identity,()=>{controller.validateOutcome(admission,clear);},null);
       }
       if (change && facts.clear) unclaimed = undefined;
       return createNoRunDomainResult(response(status), {controller,admission,language:'he',normalizeFacts:()=>({
@@ -683,9 +685,10 @@ export function createJessicaFaultEventEntry(deps: {
 export interface JessicaCompletionSource {
   readEvidence(input: SourceInput, operation: OperationCorrelation, observed: Observation | null | undefined,
     control?: {id:string; at:string} | null): Promise<null | {
-    proof: unknown; assertCurrent(proof: unknown): unknown;
+    proof: unknown; historySha256?: string; assertCurrent(proof: unknown): unknown;
   }>;
-  readReadiness: Parameters<OperationState['releaseDelivered']>[2];
+  readAdvisory: ReturnType<typeof import('./ha-read.js').createJessicaCompositeSource>['readAdvisory'];
+  readReadiness: Parameters<OperationState['releaseSettled']>[2];
 }
 type JessicaCompletionEntryDeps = {
   registry: Registry; policyConfig: unknown; roster: FamilyRoutes;
@@ -696,11 +699,11 @@ type JessicaCompletionEntryMode =
   | { source: (CurrentRequestEvidence & { readonly cutoff: ConversationCutoff }) | NativeCurrentInputEvidence;
       state: Pick<OperationState, 'completionCandidate' | 'claimCompletion' | 'completionCurrent'>; notification?: never }
   | { source?: never; state: OperationState; notification: {
-      deliver(state: OperationState, binding: OperationCorrelation, claim: Parameters<OperationState['commitNotification']>[1],
-        grant: NotificationGrant, assertAuthorized: () => void): Promise<boolean>;
+      deliver: NotificationDelivery;
+      readAdvisory: JessicaCompletionSource['readAdvisory'];
       assertPolicyCurrent(policy: ReturnType<typeof loadPolicy>): void;
       readReadiness: JessicaCompletionSource['readReadiness'];
-      restore?: NonNullable<Parameters<OperationState['releaseDelivered']>[4]>;
+      restore?: NonNullable<Parameters<OperationState['releaseSettled']>[4]>;
       requesterGrant?(owner: string, scope: 'notify' | 'reconcile', inputId: string): ReturnType<GrantedSourceDependencies['readAuthority']>;
       readReconciliationAuthority?: GrantedSourceDependencies['readAuthority'];
     } };
@@ -753,7 +756,8 @@ export function createJessicaCompletionEventEntry(deps: JessicaCompletionEntryDe
       const project = () => projectJessicaCompletionEvent(JSON.parse(input.request), deps.registry, deps.now());
       // Select grants using the durable owner. A change during admission must
       // fail the existing owner/authority checks before delivery or release.
-      const owner = deps.notification?.requesterGrant ? (await deps.state.resource()).owner?.requesterId : undefined;
+      const observedOwner = deps.notification ? (await deps.state.resource()).owner : undefined;
+      const owner = observedOwner?.requesterId;
       current();
       const controller = createSourceAdmissionController({ now: deps.now, readAuthority: input => {
         if (owner && deps.notification?.requesterGrant && (input.scope === 'notify' || input.scope === 'reconcile'))
@@ -768,6 +772,7 @@ export function createJessicaCompletionEventEntry(deps: JessicaCompletionEntryDe
         } });
       const admission = controller.admit(input), event = project();
       const candidate = await deps.state.completionCandidate(); current();
+      let advisory: ReturnType<JessicaCompletionSource['readAdvisory']> = null;
       let disposition: NoRunOutcome['disposition'] = 'unresolved';
       let reason = 'JESSICA_COMPLETION_NOT_PROVEN';
       let level: string | null = null;
@@ -781,7 +786,17 @@ export function createJessicaCompletionEventEntry(deps: JessicaCompletionEntryDe
           if (witness && observed) verifiedProof = verifyJessicaCompletionProof(witness.proof, event, operation, input.source, observed, deps.registry);
           current();
           if ((verifiedProof?.version === '3' || verifiedProof?.version === '4' || verifiedProof?.version === '5') && !deps.notification) verifiedProof = null;
-          if (verifiedProof) {
+          const exhausted = verifiedProof?.version === '5' && verifiedProof.outcome === 'uncertain' &&
+            verifiedProof.identity.kind === 'observed-end';
+          if (deps.notification && !candidate.control && observed && (!verifiedProof || exhausted)) {
+            advisory = deps.notification.readAdvisory(event,operation,observed,exhausted);
+            if (exhausted) verifiedProof = null;
+          }
+          if (advisory) {
+            if (operation.version !== '2' || admission.authority.subject !== operation.owner.requesterId)
+              fail('notification_authority_mismatch');
+            disposition = 'handled';
+          } else if (verifiedProof) {
             if (deps.notification) {
               if (verifiedProof.level !== 'authenticated' || operation.version !== '2' ||
                   admission.authority.subject !== operation.owner.requesterId) fail('notification_authority_mismatch');
@@ -798,35 +813,40 @@ export function createJessicaCompletionEventEntry(deps: JessicaCompletionEntryDe
         }
       }
       current();
-      const notification = disposition === 'handled' && deps.notification && operation && verifiedProof ? freeze({
-        identity: completionNotificationIdentity(operation), policyRevision, evidenceRef: admission.source.inputId,
+      const notification = disposition === 'handled' && deps.notification && operation && (advisory || verifiedProof) ? freeze({
+        identity: advisory ? advisoryIdentity(operation,advisory.kind,advisory.episode) : completionNotificationIdentity(operation),
+        policyRevision, evidenceRef: admission.source.inputId,
         route: { recipient: operation.owner.requesterId, channel: 'whatsapp', accountId: operation.origin.binding.accountId,
-          target: operation.origin.binding.peerId }, content: verifiedProof.version === '5' ? {
+          target: operation.origin.binding.peerId }, content: !verifiedProof ? advisory?.kind === 'pause'
+          ? 'ג׳סיקה דיווחה שהניקוי שביקשת עדיין מושהה. כדאי לבדוק את המכשיר.'
+          : 'לא ניתן לאמת אם הניקוי שביקשת הושלם. כדאי לבדוק את המכשיר לפני בקשה נוספת.'
+          : verifiedProof.version === '5' ? {
             failed: 'הניקוי שביקשת נכשל. ג׳סיקה דיווחה על תקלה והמשימה לא הושלמה.',
             interrupted: candidate?.controlByRequester ? 'הניקוי הופסק לבקשתך.' : 'הניקוי שביקשת הופסק לפני שהושלם.',
             uncertain: 'לא ניתן לאמת אם הניקוי שביקשת הושלם.',
           }[verifiedProof.outcome] : verifiedProof.version === '4' ? 'לפי היסטוריית המכשיר, מחזור הניקוי שביקשת הסתיים.' : renderJessicaCompletionText(deps.registry, operation.plan.rooms[0]!,
           verifiedProof.version === '3' ? 'inferred' : verifiedProof.level),
       }) : null;
-      function responseFor(settlement: Awaited<ReturnType<OperationState['releaseDelivered']>>) {
+      function responseFor(settlement: Awaited<ReturnType<OperationState['releaseSettled']>>, advisoryStatus?:DeliveryStatus) {
         const restored = settlement?.binding;
         const binding = restored ?? operation;
-        const negative = settlement?.outcome ?? (verifiedProof?.version === '5' ? verifiedProof.outcome : null);
+        const negative = advisory ? 'uncertain' : settlement?.outcome ?? (verifiedProof?.version === '5' ? verifiedProof.outcome : null);
         const known = !negative && (!!restored || disposition === 'handled');
         const proofLevel = restored ? 'authenticated' : level;
         const inferred = settlement ? settlement.inferred : verifiedProof?.version === '3' || verifiedProof?.version === '4';
-        const reconcile = settlement?.delivery === 'unknown' ? 'JESSICA_DELIVERY_UNKNOWN' :
+        const reconcile = (settlement?.delivery ?? advisoryStatus) === 'unknown' ? 'JESSICA_DELIVERY_UNKNOWN' :
           settlement?.release === 'conflict' ? 'JESSICA_CUSTODY_CHANGED' : null;
         // The observer can report settlement; its result never issues a second grant.
-        const eligible = settlement ? null : notification;
-        const outcome = restored && (!notification || reconcile) ? 'suppressed' : disposition;
+        const eligible = settlement || advisoryStatus ? null : notification;
+        const outcome = advisoryStatus && advisoryStatus !== 'confirmed' || restored && (!notification || reconcile) ? 'suppressed' : disposition;
         const failed = negative === 'failed';
         const facts = freeze({ status: failed ? 'failure' : negative ? 'unknown' : known ? 'success' : outcome === 'suppressed' ? 'not_applicable' : 'unknown',
           domain: admission.domain, domainSchemaVersion: '1', operation: 'clean_completion',
           verified: negative ? false : known ? true : outcome === 'suppressed' ? 'not_applicable' : false,
           verificationScope: known ? [inferred ? binding?.plan.targetKind === 'home' ? 'inferred_home_cleaning_completion' : 'inferred_room_cleaning_completion' : proofLevel === 'simulated' ? 'simulated_room_cleaning_completion' : 'room_cleaning_completion'] : [],
           data: { operationId: binding?.owner.operationId ?? null, room: binding?.plan.rooms.length === 1 ? binding.plan.rooms[0]!.slug : null,
-            completion: negative ?? (known ? (inferred ? 'inferred' : 'verified') : 'unknown'), proofLevel,
+            ...(advisory ? { advisory:advisory.kind, delivery:advisoryStatus ?? null,physicalCustodyReleased:false } : {}),
+            completion: advisory ? 'unknown' : negative ?? (known ? (inferred ? 'inferred' : 'verified') : 'unknown'), proofLevel,
             ...(known && inferred ? { successDependentActions: false } : {}), originalReturnRoute: known ? binding!.origin.binding : null,
             ...(settlement ? { delivery: settlement.delivery, release: settlement.release, physicalCustodyReleased: settlement.release === 'released' } :
               !deps.notification ? { physicalCustodyReleased: false } : {}) },
@@ -841,26 +861,52 @@ export function createJessicaCompletionEventEntry(deps: JessicaCompletionEntryDe
             authorityRef: admission.authority.ref, authorityRevision: admission.authority.revision,
             domain: admission.domain, subject: admission.authority.subject }, disposition: outcome,
           evidence: { ref: admission.source.inputId, observedAt: event.timeFired, freshness: 'fresh', facts },
-          effects: settlement ? { status: settlement.delivery === 'unknown' ? 'possible' : 'known',
+          effects: advisoryStatus && advisoryStatus !== 'suppressed' && notification ?
+            {status:advisoryStatus === 'unknown' ? 'possible' : 'known', refs:[notification.identity]} :
+            settlement ? { status: settlement.delivery === 'unknown' ? 'possible' : 'known',
             refs: [completionNotificationIdentity(settlement.binding)] } : { status: 'none', refs: [] },
           reconciliation: { required: reconcile !== null, reason: reconcile }, notification: eligible,
           error: known || negative || outcome === 'suppressed' ? null : { code: reason, message: 'Available evidence does not establish a unique room-cleaning completion.', retryable: false } });
         return (deps.notification ? controlNotificationResponse : controlReadResponse)(expected, { controller, admission,
           renderOutcome: () => ({ schemaVersion: 2, message: content }) });
       }
+      if (notification && deps.notification && operation && advisory) {
+        const approved = responseFor(null).outcome, observed = advisory;
+        if (!approved.notification) fail('notification_response_unavailable');
+        const {ref,revision,subject} = admission.authority;
+        const notice = deps.state.advisory(operation,{kind:observed.kind,episode:observed.episode,
+          observedAt:event.timeFired,authority:{ref,revision,subject},notification:approved.notification});
+        let claimed = false, status:DeliveryStatus = 'suppressed';
+        const superseded = new Error('jessica_advisory_superseded');
+        try {
+          status = await deps.notification.deliver(approved.notification, () => {
+            controller.validateOutcome(admission, approved);
+            if (!observed.current()) throw superseded;
+          }, async guard => claimed = await notice.commit(guard), notice.archive);
+        } catch (error) {
+          if (error !== superseded) throw error;
+          if (claimed) status = 'unknown';
+        }
+        return createNoRunDomainResult(responseFor(null,status),{controller,admission,language:'he',normalizeFacts:facts=>facts});
+      }
       if (notification && deps.notification && operation && verifiedProof) {
         const approved = responseFor(null).outcome;
         if (!approved.notification) fail('notification_response_unavailable');
-        const grant: NotificationGrant = { version: '1', notification: approved.notification, preparation: { contract: DURABLE_COMPLETION_CONTRACT },
+        const grant: NotificationGrant = freeze(structuredClone({ version: '1' as const, notification: approved.notification, preparation: { contract: LIVE_NOTIFICATION_CONTRACT,
+            historySha256:witness?.historySha256 ?? null },
           proof: verifiedProof, authority: { ref: admission.authority.ref, revision: admission.authority.revision, subject: admission.authority.subject },
-          grantedAt: new Date(deps.now()).toISOString() };
+          grantedAt: new Date(deps.now()).toISOString() }));
         const claim = { evidenceRef: admission.source.inputId, observedAt: verifiedProof.terminal.observedAt, sourceRef: admission.source.ref };
-        if (!await deps.notification.deliver(deps.state, operation, claim, grant, () => { controller.validateOutcome(admission, approved); }))
+        const binding = operation;
+        if (await deps.notification.deliver(approved.notification, () => { controller.validateOutcome(admission, approved); },
+            guard => deps.state.commitNotification(binding,claim,grant,guard),
+            (receipt,guard) => deps.state.archiveDelivery(grant,receipt,guard)) === 'suppressed')
           fail('notification_already_claimed');
       }
-      const settlement = deps.notification ? await deps.state.releaseDelivered(deps.registry.mapBinding.deviceEntity, deps.now,
+      const settlement = deps.notification ? await deps.state.releaseSettled(deps.registry.mapBinding.deviceEntity, deps.now,
         deps.notification.readReadiness, binding => {
-          if (!deps.notification?.readReconciliationAuthority) return null;
+          if (!deps.notification?.readReconciliationAuthority || !isDeepStrictEqual(binding.owner,observedOwner) ||
+              operation && !isDeepStrictEqual(binding,operation)) return null;
           const permit = controller.admit({ ...input, scope: 'reconcile', source: { ...input.source,
             inputId: 'release-' + completionNotificationIdentity(binding) }, request: JSON.stringify(binding.owner) });
           if (permit.authority.subject !== binding.owner.requesterId || admission.authority.subject !== binding.owner.requesterId)

@@ -48,7 +48,9 @@ export function runIsolatedFixture(target: 'native-correlation' | 'main-intercep
   if (completionV6Only && (target !== 'native-correlation' || codeModeOnly)) throw new TypeError('Completion v6 requires its isolated correlation fixture');
   if (mainHookSurfaceOnly && (target !== 'main-interception' || codeModeOnly || completionV6Only)) throw new TypeError('Main hook surface requires its isolated Main fixture');
   if (supportedNativeOnly && (target !== 'main-interception' || codeModeOnly || completionV6Only || mainHookSurfaceOnly)) throw new TypeError('Supported native proof requires its isolated Main profile');
-  const receiptPatch = target === 'tool-execution-receipts' || !!completionV6Only || target === 'whatsapp-response-delivery' && !reminderProduct;
+  // The plain channel monitor proof has no Domain Run or receipt dependency.
+  const receiptPatch = target === 'tool-execution-receipts' || !!completionV6Only ||
+    target === 'whatsapp-response-delivery' && whatsappMonitorOnly !== true && !reminderProduct;
   const repo = realpathSync(process.cwd());
   // Test the artifact that contains this fixture, including isolated candidate
   // builds. Never silently substitute the active production output directory.
@@ -77,6 +79,26 @@ export function runIsolatedFixture(target: 'native-correlation' | 'main-intercep
       execFileSync('/usr/bin/patch', ['--batch', '--fuzz=0', '--forward', '-p1', '-d', root,
         '--input', join(owner, '2026.10.10.patch')], { stdio: 'pipe' });
       assert.equal(hash(), manifest.afterSha256);
+      if (whatsappMonitorOnly === true) {
+        // Only the disposable monitor proof composes the notice overlay with K14.
+        const digest = (file:string) => createHash('sha256').update(readFileSync(file)).digest('hex');
+        const pin = JSON.parse(readFileSync(join(owner,'notification.manifest.json'),'utf8')) as {
+          version:string; hostVersion:string; integrity:string; artifactSha256:string;
+          requires:{sha256:string;manifestSha256:string}; unchanged:Record<string,string>;
+          files:Array<{target:string;beforeSha256:string;afterSha256:string}>;
+        };
+        assert.equal(pin.version,manifest.version);
+        assert.equal(pin.hostVersion,host.version);
+        assert.equal(pin.integrity,manifest.integrity);
+        assert.equal(digest(join(owner,'2026.10.10.patch')),pin.requires.sha256);
+        assert.equal(digest(join(owner,'manifest.json')),pin.requires.manifestSha256);
+        const overlay = join(owner,'2026.10.10-notification.patch');
+        assert.equal(digest(overlay),pin.artifactSha256);
+        for (const [file,expected] of Object.entries(pin.unchanged)) assert.equal(digest(join(root,file)),expected);
+        for (const file of pin.files) assert.equal(digest(join(root,file.target)),file.beforeSha256);
+        execFileSync('/usr/bin/patch',['--batch','--fuzz=0','--forward','-p1','-d',root,'--input',overlay],{stdio:'pipe'});
+        for (const file of pin.files) assert.equal(digest(join(root,file.target)),file.afterSha256);
+      }
     } catch (error) { rmSync(whatsappDirectory, { recursive: true }); throw error; }
   }
   try {

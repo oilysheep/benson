@@ -1,0 +1,45 @@
+{
+  "id": "K19",
+  "package": "@openclaw/whatsapp",
+  "version": "2026.10.10",
+  "hostVersion": "2026.10.10",
+  "integrity": "sha512-IaIUJKULPB+s0CFbAkQh9xQz988+sU9cs6geoO4YWytgI7hqmPy3ASJAq/nCkjH916k7nmgmh31N8aS1aQCPXA==",
+  "requires": {
+    "id": "K14",
+    "sha256": "41b33921a0ed6b05c32dcd6804581ea4a1c25d897272820219ebd29f59ad5c2a",
+    "manifestSha256": "be8bd96fb3cf2319b80fc4327101dbc29a395b3bce8bf663e07f1cb1482d7de3"
+  },
+  "artifactSha256": "8d4dd66e22db978bd42071051991659cabc45cd8dd907bb33eb7c1143af0bc81",
+  "files": [
+    {
+      "target": "dist/.setup/channel-DaAKkqgg.mjs",
+      "beforeSha256": "c02f5592343fadac2a5c6118506d7aaa7a61b34c290c16ccb128127ec2e58415",
+      "afterSha256": "057e28eb1021bd22ae4535e2dae8b1e5b96781af29f60f17a595c8d4909efffb"
+    },
+    {
+      "target": "dist/.setup/send-CwV5VOkB.mjs",
+      "beforeSha256": "e7e9c7d5915a26d85961d79d7b0b27ba8717c2f5106d62c70f2c911320228007",
+      "afterSha256": "8f2a5a7e1f0ea7528f56fd6812dc1ef85ca9c4eb2aec16ad41ae7b3f6edcb88a"
+    },
+    {
+      "target": "dist/.setup/monitor-B5qdng3U.mjs",
+      "beforeSha256": "5797e2a84d386affb41236963b31aee7f37691a26042e66f215a87f8115f88f3",
+      "afterSha256": "04ef24a7f518f36ed206f057db2765ea8b6c7d76855351d11413842bbefe0530"
+    }
+  ],
+  "unchanged": {
+    "dist/.setup/socket-close-BvdLXlbQ.mjs": "cbaf38b5c0329b5696564950a5caeaecd4eed86666c29fc6aaaca85805cdaafd",
+    "dist/.setup/send-api-DKvRSr-3.mjs": "501801d19d6bfd618181c0f20c1561a32d175377cf2013e8f33c06c12dd2cf95",
+    "dist/.setup/connection-controller-g_8-U3na.mjs": "a8ce247c908cc2a39edc36857a89df3beca0bc4f1be0e6131ae12a73e833d2a6",
+    "dist/.setup/targets-runtime-DVpmDib8.mjs": "b6d1f1edb4e5ccf2bee2bd16499c0c6b929d04d7c5ea60b27503de16c8c19397"
+  },
+  "scope": "Source and isolation only. Existing WhatsApp outbound, deterministic Jessica notices and private disclosures. Reject unknown bytes. No installation or automatic reapplication.",
+  "resolverProfile": {
+    "upstreamCommit": "b6794d03e3d0a7165b168988ed5128491c9092e5",
+    "files": {
+      "dist/.setup/session.runtime-B9asd-5r.mjs": "35507e210c0cb761cf73d1c720a633796f5608db112c8b274e4f8d6bbcba38b6",
+      "dist/.setup/socket-close-BvdLXlbQ.mjs": "8fbe77715c6edf13ca1f36994084febf8ea93bd55043f60c30cc70874f5f262c"
+    },
+    "scope": "For the G5 profile require both existing resolver files together. They supersede only the archive socket resolver pin in unchanged. No diagnostics overlay."
+  }
+}

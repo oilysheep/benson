@@ -10,6 +10,8 @@ export interface StateObservation<T> { readonly value: T | undefined; readonly t
 export type StateWrite = 'applied' | 'unchanged' | 'conflict';
 /** The native adapter must fence every write using the live invocation authority. */
 export interface AtomicKeyedState<Records extends object> {
+  /** Read-only projection in the existing operation namespace. */
+  entriesInKeyRange?(keyStartInclusive:string, keyEndExclusive:string):Promise<readonly {key:string;value:unknown}[]>;
   observe<Key extends keyof Records & string>(key: Key): Promise<StateObservation<unknown>>;
   lookup<Key extends keyof Records & string>(key: Key): Promise<unknown>;
   compareAndSet<Key extends keyof Records & string>(key: Key, observed: StateObservation<unknown>, value: Records[Key]): Promise<StateWrite>;

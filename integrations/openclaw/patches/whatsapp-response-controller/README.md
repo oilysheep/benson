@@ -1,15 +1,13 @@
 # WhatsApp Response Controller exception
 
-This is an upstream WhatsApp Plugin patch, not an OpenClaw core/SDK patch or an
-unchanged supported extension. The pinned2026.10.10 adaptation is approved for
-the bounded TS05 deployment. Jessica status and Reminder list passed real WhatsApp E2E on2026-11-09; the Gateway is stopped and any new activation needs approval (Plan §11.64).
+These exceptions modify only the upstream WhatsApp Plugin. K14 is the bounded TS05 integration. The separately approved K19 overlay is limited to source and isolation. Neither authorizes a Gateway action or a Core change.
 
 ## Scoped plugin patch inventory
 
 The canonical cross-version Core/Plugin registry and current installation status
 are in [Plan §8](../../../../BENSON_DECISION_ROUTING_IMPLEMENTATION_PLAN.md#8-core-modification-inventory-and-legacy-disposition). This README owns only the plugin contracts below.
 
-| Surface | Exact inventory / responsibility |
+| K14 surface | Exact inventory / responsibility |
 | --- | --- |
 | Official package / host | `@openclaw/whatsapp@2026.10.10` / `openclaw@2026.10.10`; archive integrity and both artifact hashes are authoritative in `manifest.json`. The exact host combination is qualified for TS05's two no-Run reads; it does not extend the separate Core/SDK receipt patch. |
 | Modified upstream artifact | Only `dist/.setup/monitor-B5qdng3U.mjs`; two hunks: add `createBensonResponseDispatch` and wrap the existing monitor's `dispatchReplyFromConfig` assembly. |
@@ -24,6 +22,18 @@ Existing historical OpenClaw core patches in the parent directory are separate
 inventoried drift, not dependencies or authorization for this plugin candidate.
 The Phase 2 replacement item owns migration to an official extension/upstream
 integration; this inventory introduces no deployment or universal-enforcement claim.
+
+### Jessica notices · K19
+
+[Notification overlay](2026.10.10-notification.patch) and [pins](notification.manifest.json) target the **K14 afterimage** on `@openclaw/whatsapp` and OpenClaw `2026.10.10`. This is a narrowly scoped exception under Architecture §6.5 and ED04. It adds no channel registration, public tool or persistent transport state.
+
+- The registered adapter identifies the supported contract on the adapter object, since the native host binds methods. The version tag selects the private handoff. It grants no authority. The Controller supplies a synchronous `assertDirectAdapterHandoff` for the exact live notification. The approved class includes private delivery-history disclosures.
+- The Plugin preserves its text sender and listener. Refuse transformed, split, quoted or media payloads and exclude composing presence. Check the same live account, listener, signal, socket, destination and payload, then invoke the assertion inside the existing timeout adapter's `assertCurrent`, after socket serialization and effect admission. Failures terminate this notice. No reconnect wait or retry. Ordinary sends retain their native path.
+- At socket admission, repeat the account's native resolution. For an LID require the reverse mapping to the exact authorized phone number as well. Pass the admitted JID to the Controller's private assertion for exact receipt comparison. Keep only the original provider destination as receipt evidence. Never substitute a requested destination for a missing returned JID. The domain owns the consumed claim, uncertainty and any identity conflict.
+
+**Qualification.** The channel-only monitor fixture applies K14 and K19 to the integrity-checked archive with zero fuzz and verifies their exact hashes. It uses the native registered monitor and a simulated socket without the separate Core receipt trial. Gateway and serialized socket checks also use the accepted G5 resolver pair in isolation. Operator approval, stopped state, verified installed bytes and a compatible rollback reader remain required before any installation.
+
+**Recovery.** Preserve K14, the qualified resolver pair, channel state and all later operation and delivery history. Reverse only the three K19 afterimages together while stopped and verify their exact preimages. Never combine with the temporary K15 monitor overlay, auto-reapply on upgrade, replay stored claims or enable cleaning against an unqualified sender. A rollback cannot undo a socket attempt.
 
 ### Connection diagnostics dependency — temporary, NOT currently installed
 
