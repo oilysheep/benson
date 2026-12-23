@@ -264,7 +264,13 @@ const unsuccessfulHistory = object({ ...scopedHistory.properties, version: Type.
 const observedEnd = object({ ...unsuccessfulHistory.properties, outcome:Type.Enum(['interrupted','uncertain']),
   terminal:object({ ...unsuccessfulHistory.properties.terminal.properties, historyRef: Type.Null() }),
   identity:object({ kind:Type.Literal('observed-end'), control:Type.Union([Type.Null(),object({id:Nonempty,at:Nonempty})]) }) });
-export const JessicaCompletionProofSchema = Type.Union([exclusiveProof, inferredProof, historyProof, scopedHistory, unsuccessfulHistory, observedEnd]);
+// A witnessed room end can settle custody while coverage remains uncertain.
+const verifiedRoomEnd = object({ ...observedEnd.properties, outcome: Type.Literal('uncertain'), segments: observedRoom,
+  start: object({observedAt: Nonempty, segments: observedRoom, geometry: Type.Null()}),
+  terminal: object({...observedEnd.properties.terminal.properties, segments: observedRoom, interrupted: Type.Literal(false)}),
+  identity: object({kind: Type.Literal('verified-room-end'), dispatchedAt: Nonempty, serviceAt: Nonempty, nativeStartAt: Nonempty,
+    returnAt: Nonempty, chargingAt: Nonempty, corroboration: Type.Enum(['segment-docking-paused','station-work']), corroboratedAt: Nonempty}) });
+export const JessicaCompletionProofSchema = Type.Union([exclusiveProof, inferredProof, historyProof, scopedHistory, unsuccessfulHistory, observedEnd, verifiedRoomEnd]);
 export type JessicaCompletionProof = Static<typeof JessicaCompletionProofSchema>;
 function historyWindow(dispatchedAt: string, historyStart: number, publishedAt: string, minutes: number | null) {
   const rowStart = historyStart * 1000, published = Date.parse(publishedAt);
@@ -282,6 +288,17 @@ export function completionIdentityValid(proof: JessicaCompletionProof, createdAt
         !isDeepStrictEqual(proof.segments, terminal.segments) ||
         (proof.segments.length === 0) !== (proof.start.geometry !== null))) return false;
     const { identity, start } = proof;
+    if (identity.kind === 'verified-room-end') {
+      const {dispatchedAt,serviceAt,nativeStartAt,returnAt,chargingAt,corroboratedAt} = identity;
+      const times = [createdAt,dispatchedAt,serviceAt,nativeStartAt,returnAt,chargingAt,terminal.sourceReadAt,terminal.observedAt];
+      const paused = identity.corroboration === 'segment-docking-paused';
+      return times.every((at,i)=>timestamp(at) && (!i || Date.parse(times[i-1]!) <= Date.parse(at))) &&
+        Date.parse(nativeStartAt) <= Date.parse(dispatchedAt) + CLEAN_START_WINDOW_MS &&
+        timestamp(start.observedAt) && Date.parse(serviceAt) <= Date.parse(start.observedAt) && Date.parse(start.observedAt) < Date.parse(returnAt) &&
+        timestamp(corroboratedAt) && Date.parse(paused ? returnAt : chargingAt) < Date.parse(corroboratedAt) &&
+        Date.parse(corroboratedAt) < Date.parse(paused ? chargingAt : terminal.sourceReadAt) &&
+        Date.parse(chargingAt) < Date.parse(terminal.sourceReadAt);
+    }
     if (identity.kind === 'observed-end') {
       const control = identity.control;
       return proof.version === '5' && terminal.historyRef === null && !!control === terminal.interrupted &&
@@ -316,6 +333,10 @@ export function completionIdentityValid(proof: JessicaCompletionProof, createdAt
 }
 export function historyStartMatches(proof: Extract<JessicaCompletionProof, {version: '3' | '4' | '5'}>, observation: Observation | null | undefined) {
   return observation?.state === 'cleaning' && observation.observedAt === proof.start.observedAt &&
+    (proof.identity.kind !== 'verified-room-end' || observation.deviceTask?.value === 3 &&
+      Date.parse(observation.deviceTask.sourceReadAt) > Date.parse(proof.identity.dispatchedAt) &&
+      Date.parse(observation.deviceTask.sourceReadAt) >= Date.parse(proof.identity.serviceAt) &&
+      Date.parse(observation.deviceTask.sourceReadAt) <= Date.parse(observation.observedAt)) &&
     (proof.version !== '3' && proof.start.geometry !== null ?
       observation.homeTask?.geometrySha256 === proof.start.geometry && emptyScope(observation.activeSegments) :
       matchesSegments(observation.activeSegments, proof.start.segments));
@@ -336,8 +357,8 @@ export function verifyJessicaCompletionProof(raw: unknown, event: ReturnType<typ
     (proof.version === '4' || proof.version === '5' ? proof.start.geometry !== (binding.plan.homeGeometrySha256 ?? null) : !!binding.plan.profile)) return null;
   if (proof.version === '3' || proof.version === '4' || proof.version === '5') {
     if (!historyStartMatches(proof, observed) || Date.parse(terminal.observedAt) > Date.parse(event.timeFired)) return null;
-    if (proof.identity.kind === 'observed-end' && (event.timeFired !== terminal.observedAt ||
-        (proof.identity.control ? terminal.sourceReadAt !== proof.identity.control.at :
+    if ((proof.identity.kind === 'observed-end' || proof.identity.kind === 'verified-room-end') && (event.timeFired !== terminal.observedAt ||
+        (proof.identity.kind === 'observed-end' && proof.identity.control ? terminal.sourceReadAt !== proof.identity.control.at :
           event.kind !== 'jessica.completion-event' || event.hasError || event.task.value !== 0 ||
           event.task.sourceReadAt !== terminal.sourceReadAt))) return null;
   } else {
@@ -387,6 +408,8 @@ interface ObservedCleaning {
   candidate?: { key: number; row: Readonly<Record<string, unknown>>; publishedAt: number; observedAt: string };
   control?: Dispatch; controlSeen?: string; stopClearedAt?: number;
   ended?: boolean;
+  // Ephemeral. Only the original subscribed launch can open this interval.
+  room?: { device: string; lastEvent: number; sample?: {at:string;value:number}; returnAt?: string; pausedAt?: string; chargingAt?: string };
   pause?: { episode:string; since:string; latest?:string };
   intervened?: boolean;
   faultPause?: { at: string; area: number; resumed: boolean; nativeResume: boolean; water: boolean };
@@ -476,7 +499,7 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
   let historyUnavailableAt = 0;
   let idle: Static<typeof CompletionEventSchema> | undefined, readinessRevision = 0;
   let readyAttributes: Record<string, unknown> | undefined;
-  let dockedEnd = false;
+  let dockedEnd: symbol | undefined;
   const device = registry.mapBinding.deviceEntity;
   let readinessAfter = 0, activityPending = false, activeSeen = false;
   function activityBarrier(at: number) {
@@ -502,15 +525,82 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
         ['started','paused','running','returning','washing','washing_paused','drying','returning_to_wash','returning_to_wash_paused','returning_paused','scheduled_clean'].some(k => a[k] !== false)) return null;
     return t.source_read_at;
   }
+  function sameMap(data: Record<string,unknown>) {
+    return (data.map_id === undefined || data.map_id === registry.mapBinding.mapId) &&
+      (data.saved_map_id === undefined || data.saved_map_id === registry.mapBinding.mapId) &&
+      (data.selected_map_id === undefined || data.selected_map_id === registry.mapBinding.mapId) &&
+      (data.selected_map === undefined || data.selected_map === registry.mapBinding.mapName);
+  }
+  function roomsMatch(state: unknown, attributes: Record<string,unknown>, at:string) {
+    if (attributes.rooms === undefined) return true;
+    try { assertFreshMap(registry,projectMap(state,at),new Date(at)); return true; }
+    catch { return false; }
+  }
+  // Direct TASK_STATUS 17 is a segment docking pause. It can preserve
+  // physical continuity only after a scoped return, never prove success.
+  function observeReturn(active: ObservedCleaning, state: unknown, a: Record<string,unknown>,
+    sample: unknown, fired: number, fresh: boolean, signal: ReturnType<typeof deviceWarningsAt>) {
+    const room = active.room;
+    if (!room) return false;
+    const discard = () => {
+      if (room.pausedAt) active.invalid = 'conflict';
+      delete active.room;
+      return false;
+    };
+    if (active.invalid || active.control || active.blocked || active.interruption || active.intervened ||
+        fired < room.lastEvent || !plain(sample) || !timestamp(sample.source_read_at) || typeof sample.value !== 'number' ||
+        a.selected_map_id !== registry.mapBinding.mapId || !sameMap(a) ||
+        otherScope(a) || a.scheduled_clean === true) return discard();
+    const at = sample.source_read_at, previous = room.sample;
+    room.lastEvent = fired;
+    // The launch can still carry the preceding idle sample. It precedes
+    // this operation and cannot establish any part of its end.
+    if (!previous && sample.value === 0 && Date.parse(at) < Date.parse(active.dispatchedAt) &&
+        state === 'cleaning' && matchesSegments(a.active_segments,active.segments)) return false;
+    // A repeated old value may accompany a fault clear. Only new, fresh
+    // observations can establish a transition.
+    const samePause = !!room.pausedAt && sample.value === 17 && at === previous?.at;
+    const elapsed = Date.parse(at) - Date.parse(previous?.at ?? active.dispatchedAt);
+    if (!fresh && !samePause || elapsed < 0 || elapsed === 0 && previous && sample.value !== previous.value) return discard();
+    room.sample = {at, value:sample.value};
+    if (sample.value === 0) {
+      if (!room.returnAt || !emptyScope(a.active_segments) || a.started !== false || a.running !== false ||
+          a.paused !== false || signal.paused || a.returning === true || a.returning_to_wash === true || !signal.clear ||
+          state === 'docked' && room.pausedAt && (!room.chargingAt || Date.parse(at) <= Date.parse(room.chargingAt))) return discard();
+      // During the transition the entity label can still read paused.
+      return !!room.pausedAt && state === 'paused';
+    }
+    if (previous?.value === 0 || room.chargingAt || a.started !== true || !matchesSegments(a.active_segments,active.segments)) return discard();
+    // Charging clears returning_paused before the next direct task read.
+    // Retain the same pause only. It cannot supply a terminal or readiness.
+    if (samePause && a.docked === true && a.returning_paused === false && state === 'paused' &&
+        a.paused === true && signal.paused && signal.clear) return true;
+    if (a.docked !== false) return discard();
+    if (sample.value === 3 && !room.pausedAt) {
+      if (state === 'returning' && a.returning === true && a.returning_to_wash !== true && a.paused === false && signal.clear && !active.faultAt)
+        room.returnAt ??= at;
+      else if (room.returnAt && !(signal.conditions.length && signal.paused && a.returning_paused === true))
+        return discard();
+      return false;
+    }
+    if (sample.value !== 17 || !room.returnAt || !signal.paused || a.paused !== true || a.returning_paused !== true ||
+        typeof a.has_error !== 'boolean' || !signal.clear && !signal.conditions.length ||
+        !room.pausedAt && (!signal.conditions.length ||
+          Date.parse(at) <= Date.parse(room.returnAt))) return discard();
+    room.pausedAt ??= at;
+    active.faultAt ??= at;
+    return true;
+  }
   function observeVacuum(frame: unknown, at: string, state: Record<string, unknown>, a: Record<string, unknown>) {
     const task = a.task_status_device_observation;
     const sourceAt = plain(task) ? task.source_read_at : undefined;
     const updated = state.last_updated;
-    const fresh = plain(task) && timestamp(sourceAt) && timestamp(updated) &&
-      Date.parse(sourceAt) <= Date.parse(updated) && Date.parse(updated) <= Date.parse(at) &&
-      now() - Date.parse(sourceAt) <= WARNING_EVENT_MAX_AGE_MS;
+    const orderedTask = plain(task) && timestamp(sourceAt) && timestamp(updated) &&
+      Date.parse(sourceAt) <= Date.parse(updated) && Date.parse(updated) <= Date.parse(at);
+    const fresh = orderedTask && now() - Date.parse(sourceAt) <= WARNING_EVENT_MAX_AGE_MS;
     if (run && Date.parse(at) >= Date.parse(run.dispatchedAt)) {
       const signal = deviceWarningsAt(state.state,a);
+      const returnPause = observeReturn(run,state.state,a,orderedTask ? task : null,Date.parse(at),fresh,signal);
       const warning = signal.conditions.length > 0;
       const taskMatches = fresh && Date.parse(sourceAt) >= Date.parse(run.dispatchedAt) &&
         task.value === (run.segments.length ? 3 : 1) && a.started === true &&
@@ -536,7 +626,7 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
           delete run.pause;
         else delete run.pause.latest;
       }
-      if (state.state === 'error' || warning) {
+      if (!returnPause && (state.state === 'error' || warning)) {
         if (fresh && Date.parse(sourceAt) >= Date.parse(run.dispatchedAt) && warning && typeof a.has_error === 'boolean' &&
             (task.value === 0 || task.value === (run.segments.length ? 3 : 1))) {
           run.faultAt ??= sourceAt;
@@ -558,8 +648,6 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
         }
       }
       if (interrupted(a)) run.interruption = true;
-      if (!run.control && (state.state === 'paused' && !faultPause || run.faultPause?.resumed && signal.paused))
-        run.invalid ||= 'pause';
       if (['unavailable','unknown'].includes(String(state.state)) || a.scheduled_clean === true || (a.selected_map_id != null && a.selected_map_id !== registry.mapBinding.mapId) ||
           (a.selected_map != null && a.selected_map !== registry.mapBinding.mapName)) run.invalid = 'conflict';
       const currentSample = fresh && Date.parse(sourceAt) >= Date.parse(run.dispatchedAt);
@@ -586,7 +674,8 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
         if (v !== undefined && (typeof v !== 'string' || v.toLowerCase().replaceAll(' ', '_') !== field.value))
           run.unlocks.set(lockedSelectors[field.key], null);
       }
-      if (currentTask && a.paused === true && !run.control && !faultPause) run.invalid ||= 'pause';
+      if (!run.control && !returnPause && (!faultPause && (state.state === 'paused' || currentTask && a.paused === true) ||
+          run.faultPause?.resumed && signal.paused)) run.invalid ||= 'pause';
       // A fault clear alone proves no continuity. Require fresh positive progress
       // in the original scope and a history start preceding the fault.
       if (run.faultPause && !run.candidate && taskMatches && a.docked === false && running && a.paused === false &&
@@ -595,19 +684,20 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
           typeof a.cleaned_area === 'number' && a.cleaned_area > run.faultPause.area)
         run.faultPause.resumed = true;
       if (currentSample || running) observeScope(run,a,registry);
-      if (a.rooms !== undefined) {
-        try { assertFreshMap(registry, projectMap(state, at), new Date(at)); } catch { run.invalid = 'conflict'; }
-      }
+      if (!roomsMatch(state,a,at)) run.invalid = 'conflict';
     }
-    // HA can republish a task sample with unrelated telemetry during a guarded claim.
-    // Keep processing every frame. Only consecutive, fully ready observations can agree.
-    // A fresh post-start dock corroborates a gap notice. Readiness still
-    // requires the stronger, independent read and activity barrier below.
-    dockedEnd = fresh && state.state === 'docked' && a.docked === true && a.started === false &&
+    // A fresh dock corroborates an unresolved outcome. During handoff only
+    // consecutive, ordered, clear dock readings can preserve that observation.
+    const docked = fresh && state.state === 'docked' && a.docked === true && a.started === false &&
       a.running === false && a.paused === false && a.washing === false && a.drying === false && task.value === 0;
-    const ready = fresh && !run?.invalid && !interrupted(a) && readySample(state, a);
-    if (!ready || !readyAttributes || !idle || ready !== idle.task.sourceReadAt ||
-        Date.parse(updated) < Date.parse(idle.lastUpdated) || Date.parse(at) < Date.parse(idle.timeFired)) readinessRevision++;
+    const sample = fresh && !interrupted(a) && readySample(state, a);
+    const ordered = idle && fresh && Date.parse(sourceAt) >= Date.parse(idle.task.sourceReadAt) &&
+      Date.parse(updated) >= Date.parse(idle.lastUpdated) && Date.parse(at) >= Date.parse(idle.timeFired);
+    if (!docked) dockedEnd = undefined;
+    else if (!dockedEnd || !ordered || !sample) dockedEnd = Symbol();
+    // Physical readiness still requires the same direct sample and an intact run.
+    const ready = !run?.invalid && sample;
+    if (!ready || !readyAttributes || !idle || ready !== idle.task.sourceReadAt || !ordered) readinessRevision++;
     // A physical settings write also depends on attributes outside the idle predicate.
     if (!ready) readyAttributes = undefined;
     else if (!isDeepStrictEqual(readyAttributes, a)) readyAttributes = a;
@@ -773,6 +863,16 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
           activityPending = false; activeSeen = false;
         } else if (d.completed !== true) { activityPending = true; activeSeen = false; }
         if (run && fired >= Date.parse(run.dispatchedAt)) {
+          if (run.room) {
+            if (fired < run.room.lastEvent || d.did !== run.room.device || !sameMap(d) || d.status !== 'CHARGING' || !returned ||
+                !matchesSegments(d.active_segments,run.segments) || !run.room.returnAt) {
+              if (run.room.pausedAt) run.invalid = 'conflict';
+              delete run.room;
+            } else {
+              run.room.chargingAt ??= at;
+              run.room.lastEvent = fired;
+            }
+          }
           if (returned || run.controlSeen && run.control?.plan.operation === 'stop' && d.completed === true) run.ended = true;
           if (run.faultPause && run.ended && d.completed === false) run.invalid = 'conflict';
           const faultPaused = !run.ended && run.faultPause && !run.faultPause.resumed && !run.candidate &&
@@ -795,7 +895,12 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
             } else if (run.nativeStartAt && run.nativeStartAt !== at) {
               if (run.faultPause && faultPaused && !run.faultPause.nativeResume) run.faultPause.nativeResume = true;
               else run.invalid = 'conflict';
-            } else run.nativeStartAt = at;
+            } else {
+              if (!run.nativeStartAt && run.serviceAt && run.segments.length === 1 && run.dispatch.plan.roomTaskSignal &&
+                  !run.dispatch.plan.profile && sameMap(d) && matchesSegments(d.active_segments,run.segments) && typeof d.did === 'string' && d.did)
+                run.room = {device:d.did,lastEvent:fired};
+              run.nativeStartAt = at;
+            }
           } else if (d.completed === false && /CLEANING/u.test(String(d.status)) && !/PAUSED/u.test(String(d.status))) run.invalid = 'conflict';
         }
       } else if (event.event_type === 'state_changed' && Object.values(lockedSelectors).includes(d.entity_id)) {
@@ -861,6 +966,32 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
       const start = { observedAt: observed.observedAt, segments };
       const scopedStart = { ...start, geometry: binding.plan.homeGeometrySha256 ?? null };
       const endedAt = control?.at ?? idle?.task.sourceReadAt;
+      const room = active?.room;
+      // A normal dock can precede history. Only a witnessed return pause
+      // or the end of actual station work justifies settling without it.
+      const corroboratedAt = room?.pausedAt ?? (active?.settledAt === endedAt ? active?.maintenanceAt : undefined);
+      if (!control && active && room?.returnAt && room.chargingAt && corroboratedAt && endedAt &&
+          active.serviceAt && active.nativeStartAt && dockedEnd && isDeepStrictEqual(event,idle) &&
+          !first && !active.invalid && !active.control && !activityPending && !active.interruption && !active.blocked &&
+          active.dispatch.operationId === binding.owner.operationId && active.dispatch.resourceGeneration === binding.owner.generation &&
+          active.dispatch.planHash === binding.planHash && active.dispatch.requestHash === binding.requestHash) {
+        const proof: Static<typeof verifiedRoomEnd> = { ...common, version:'5', start:{...start,geometry:null}, outcome:'uncertain',
+          terminal:{observedAt:event.timeFired,sourceReadAt:endedAt,successful:false,interrupted:false,historyRef:null,mapId,segments},
+          identity:{kind:'verified-room-end',dispatchedAt:active.dispatchedAt,serviceAt:active.serviceAt,
+            nativeStartAt:active.nativeStartAt,returnAt:room.returnAt,chargingAt:room.chargingAt,
+            corroboration:room.pausedAt ? 'segment-docking-paused' : 'station-work',corroboratedAt} };
+        if (!completionIdentityValid(proof,binding.createdAt) || !historyStartMatches(proof,observed)) return null;
+        const end = dockedEnd;
+        const current = () => run === active && active.room === room && !active.control && !active.invalid &&
+          !active.interruption && !active.blocked && !activityPending && !!idle && dockedEnd === end &&
+          !active.candidate && !!history && isDeepStrictEqual(history.rows,active.baseline.rows);
+        const snapshot = projectCompletionHistory(await readEntity(COMPLETION_HISTORY_ENTITY,bound),now());
+        if (!current() || snapshot.updatedAt < history!.updatedAt || !isDeepStrictEqual(snapshot.rows,active.baseline.rows)) return null;
+        return {proof:freeze(proof),historySha256:historyDigest(snapshot.rows),assertCurrent(value:unknown) {
+          bound.signal.throwIfAborted(); bound.assertCurrent();
+          if (!current() || !isDeepStrictEqual(value,proof)) fail('jessica_completion_witness_changed');
+        }};
+      }
       if (endedAt && Date.parse(endedAt) > Date.parse(observed.observedAt) && Date.parse(endedAt) <= Date.parse(event.timeFired) &&
           (control || isDeepStrictEqual(event,idle) && active && !first && !active.control && !active.invalid &&
             active.serviceAt && active.settledAt === endedAt && !activityPending &&
@@ -949,17 +1080,22 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
           !!pause.latest && !active.candidate && !active.ended && !active.interruption && !active.intervened};
       // A dock alone can precede publication. Require loss of continuity,
       // conflicting evidence or a witnessed end of station work without history.
-      const candidate = active?.candidate;
-      const unresolved = () => dockedEnd && isDeepStrictEqual(idle,event) && active?.candidate === candidate &&
-        (!active || active.invalid || !!active.candidate || exhausted);
+      if (!dockedEnd || !isDeepStrictEqual(idle,event)) return null;
+      const end = dockedEnd, candidate = active?.candidate;
+      const unresolved = () => !!idle && dockedEnd === end && active?.candidate === candidate &&
+        (!active || active.invalid || !!active.candidate || !!active.room?.pausedAt || exhausted);
       return unresolved() ? {kind:'unverified' as const,episode:binding.createdAt,current:()=>current() && unresolved()} : null;
     },
     async readReadiness(_binding?:OwnedRoom, grant?:import('./operation-state.js').NotificationGrant) {
       if (!authority || activityPending || run?.control && (!run.controlSeen || run.invalid)) return null;
       const revision = readinessRevision;
       const expected = grant && 'historySha256' in grant.preparation ? grant.preparation.historySha256 : null;
-      const unchanged = () => !expected || (!run?.invalid && history && history.updatedAt >= Date.parse(grant!.proof.terminal.sourceReadAt) &&
-        historyDigest(history.rows) === expected);
+      const end = grant?.proof.identity.kind === 'verified-room-end' ? grant.proof.identity : null;
+      const unchanged = () => !expected || (!run?.invalid && history && historyDigest(history.rows) === expected &&
+        (end ? grant!.proof.mapFingerprint === registry.mapFingerprint && grant!.proof.mapGeneration === registry.mapBinding.generation &&
+          grant!.proof.mapId === registry.mapBinding.mapId && (!run || run.dispatch.operationId === grant!.proof.operationId &&
+            run.room?.chargingAt === end.chargingAt && !run.interruption && !run.blocked && !run.candidate && !run.control)
+          : history.updatedAt >= Date.parse(grant!.proof.terminal.sourceReadAt)));
       if (expected) {
         if (!unchanged()) return null;
         const fresh = projectCompletionHistory(await readEntity(COMPLETION_HISTORY_ENTITY,authority),now());
@@ -970,7 +1106,8 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
       if (activityPending || revision !== readinessRevision || !plain(vacuum) || vacuum.entity_id !== device || !plain(vacuum.attributes) ||
           !plain(charge) || charge.entity_id !== SENSOR_FIELDS.chargingStatus || !timestamp(charge.last_updated) || Date.parse(charge.last_updated) > now() || !['charging', 'charging_completed'].includes(String(charge.state))) return null;
       const sourceReadAt = readySample(vacuum, vacuum.attributes);
-      if (!sourceReadAt || !unchanged()) return null;
+      if (!sourceReadAt || !unchanged() || end && (Date.parse(charge.last_updated) <= Date.parse(end.returnAt) ||
+          interrupted(vacuum.attributes) || !sameMap(vacuum.attributes) || !roomsMatch(vacuum,vacuum.attributes,observedAt))) return null;
       const observation = { deviceEntity: device, observedAt, sourceReadAt, state: 'docked', task: 0,
         charging: charge.state, hasError: false, pendingTask: false, stationIdle: true };
       return { observation, assertCurrent(value: JessicaCompletionReadiness) {

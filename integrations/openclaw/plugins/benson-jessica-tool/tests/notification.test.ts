@@ -80,7 +80,7 @@ function proposal(read: string, operation: JessicaMeaning['operation'], decision
     warnings:[], error:null, effects:[], uncertainty:[], pendingContext:null }) };
 }
 type Controls = { loseStartAck?: boolean; controlFault?: 'missing' | 'replacement' | 'expire'; lockedRoute?: boolean; resetRoute?: boolean; editBetweenWrites?: boolean; loseRestoreAck?: boolean; editDuringRestore?: boolean; ready: boolean | 'stale' | 'revoke-during-read'; proof: boolean; duringRead?: () => void; duringDock?: () => void; duringStop?: () => void; historyOffset?: number } &
-  Partial<Record<'omitTaskEvents' | 'resetProgress' | 'remapRoom' | 'extraRow' | 'rewriteRow' | 'republish' | 'omitDock' | 'dockFirst' | 'sensorTimeout', boolean>> &
+  Partial<Record<'omitTaskEvents' | 'preServiceTask' | 'resetProgress' | 'remapRoom' | 'extraRow' | 'rewriteRow' | 'republish' | 'omitDock' | 'dockFirst' | 'sensorTimeout', boolean>> &
   Partial<Record<'progressFields' | 'returningFields' | 'dockFields' | 'terminalFields' | 'rowFields',Fields>> &
   { sensors?: Fields[] };
 
@@ -421,7 +421,7 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
         task_status_device_observation: { value: 0, source_read_at: new Date(Date.now() - 1000).toISOString() } } });
       device.status = { observedAt: iso(), sourceUpdatedAt: iso(), state: 'cleaning', activeSegments: segments, currentSegment: null };
       device.taskStatus = { state: 'room_cleaning', observedAt: iso(), sourceUpdatedAt: iso() };
-      device.taskDevice = { value: 3, sourceReadAt: iso() };
+      device.taskDevice = { value: 3, sourceReadAt: controls.preServiceTask ? new Date(Date.now()-1).toISOString() : iso() };
       if (controls.loseStartAck) throw Error('lost start acknowledgement');
       return { accepted: true };
     } };
@@ -632,10 +632,10 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
         new_state:{ entity_id:historyEntity, state:'unavailable', attributes:{}, last_updated:at } }, at);
     },
     withdrawInPlace() { delete pluginConfig.completionAuthority!.reconcile; },
-    faultEvent(active:boolean,repeated=false,fields:Fields={}) {
+    faultEvent(active:boolean,repeated=false,fields:Fields={},state=active?'error':'cleaning') {
       noticeAt = iso();
       notice = Promise.withResolvers();
-      const emit=()=>stateFrame({entity_id:entity,state:active?'error':'cleaning',last_updated:iso(),
+      const emit=()=>stateFrame({entity_id:entity,state,last_updated:iso(),
         attributes:{has_error:active,error:active?'Brush':'No error',started:true,running:!active,paused:active,
           active_segments:segments,cleaned_area:7,selected_map_id:1,docked:false,
           task_status_device_observation:{value:3,source_read_at:iso()},...fields}});
@@ -2100,6 +2100,243 @@ test('a persistent unexpected pause and a conflicting terminal each produce one 
   assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,run.correlation.owner);
   assert.deepEqual(f.dispatched,['clean']);
   assert.equal(f.runs.length,0);
+});
+
+test('verified room end releases independently of unknown coverage and delivery', {timeout:25000}, async t=>{
+  const f=await setup(t,{warnings:'notify'});
+  f.controls.dockFields={...profileFixture().attrs,battery:100};
+  f.child(proposal('rooms','clean','request',['directive',"שלח את ג'סיקה למקות"],['room','שירותי אורחים']));
+  assert.equal((await f.reply('room-end',"שלח את ג'סיקה למקות שירותי אורחים",'verified')).text,startText);
+  const run=f.sessions.at(-1)!;
+  f.select(run);
+  const key=`operation:${run.correlation.owner.operationId}` as const;
+  const start=await f.lookup(key);
+  assert.equal(start.version,'3');
+  assert.equal(f.runs.length,1);
+  await returnWithFault(t,f,run.segment);
+  f.loseAck();
+  const send=outbound.sendText!;
+  outbound.sendText=async args=>{
+    t.mock.timers.tick(1056);
+    f.stateFrame(dockState(iso(),f.controls));
+    return send(args);
+  };
+  t.after(()=>{outbound.sendText=send;});
+  const result=await f.event();
+  outbound.sendText=send;
+  assert.equal(factData(result).release,'released');
+  assert.equal(factData(result).completion,'uncertain');
+  assert.equal(factData(result).delivery,'unknown');
+  assert.equal(factData(result).physicalCustodyReleased,true);
+  assert.notEqual(result.outcome.status,'success');
+  assert.equal(result.facts.verified,false);
+  assert.equal(result.effects.reconciliation.required,true);
+  assert.deepEqual(result.facts.verificationScope,[]);
+  const archive=await f.lookup(key);
+  assert.equal(archive.version,'7');
+  assert.deepEqual(archive.result,start.result);
+  assert.equal(archive.nativeDelivery,null);
+  const proof=archive.ownedCompletion.notification.proof;
+  assert.equal(proof.identity.kind,'verified-room-end');
+  assert.equal(proof.identity.corroboration,'segment-docking-paused');
+  assert.equal(proof.terminal.successful,false);
+  assert.equal(proof.terminal.historyRef,null);
+  assert.equal(proof.ownerGeneration,run.correlation.owner.generation);
+  assert.equal((await f.lookup('device:jessica-vacuum')).resource.owner,null);
+  assert.equal(f.messages.length,4);
+  assert.match(f.messages[3]!.text,/המשימה של ג׳סיקה הסתיימה\. לא ניתן לאמת/);
+  assert.notEqual(f.messages[3]!.text,endText);
+  f.recoverAck();
+  await f.restart(); await f.event();
+  assert.equal(f.messages.length,4);
+  assert.equal(f.runs.length,1);
+  assert.deepEqual(f.dispatched,['clean']);
+  assert.equal(f.restores,0);
+  await f.reply('room-end-recovery','מה המצב של ג׳סיקה?','status',target,true,undefined,true);
+  assert.match(f.messages[4]!.text,/לא ניתן לאמת את מסירת ההודעה הקודמת/);
+  assert.doesNotMatch(f.messages[4]!.text,/סיום ניקוי לפי היסטוריית/);
+  assert.deepEqual(await f.lookup(key),archive);
+  assert.deepEqual(f.serviceFailures,[]);
+});
+
+async function roomReturn(t:TestContext,f:Awaited<ReturnType<typeof setup>>) {
+  const scope={started:true,docked:false,cleaned_area:1,cleaning_time:4,low_water_warning:'No warning'};
+  t.mock.timers.tick(240_000);
+  await f.faultEvent(false,false,{...scope,running:true,returning:true,paused:false},'returning');
+  f.controls.proof=false;
+  return scope;
+}
+
+async function returnWithFault(t:TestContext,f:Awaited<ReturnType<typeof setup>>,segment:number,gap?:string) {
+  const scope=await roomReturn(t,f);
+  t.mock.timers.tick(56_000);
+  const fault={...scope,running:false,paused:true,returning_paused:true,error:'Mop removed'};
+  const faultAt=iso();
+  await f.faultEvent(true,false,fault);
+  t.mock.timers.tick(1700);
+  const task={value:17,source_read_at:gap==='conflicting-sample'?faultAt:iso()};
+  f.stateFrame({entity_id:entity,state:'error',last_updated:iso(),attributes:{...fault,has_error:true,
+    active_segments:[segment],selected_map_id:1,task_status_device_observation:task}});
+  t.mock.timers.tick(38_000);
+  await f.faultEvent(false,false,{...fault,error:'No error',task_status_device_observation:task},'paused');
+  assert.match(f.messages[1]!.text,/מטלית/);
+  assert.match(f.messages[2]!.text,/מושהית/);
+  // At the dock the return flag cleared while HA still carried the
+  // previous 17. Two native charging events then bracketed a direct zero.
+  t.mock.timers.tick(6000);
+  f.stateFrame({entity_id:entity,state:'paused',last_updated:iso(),attributes:{...fault,has_error:false,
+    error:'No error',docked:true,returning_paused:false,active_segments:[segment],selected_map_id:1,task_status_device_observation:task}});
+  t.mock.timers.tick(2200);
+  f.stateFrame({...dockState(iso(),f.controls),state:'paused'});
+  const terminal=gap==='foreign-device'?{did:'other'}:gap==='changed-map'?{map_id:2}:{};
+  t.mock.timers.tick(2000);
+  f.taskFrame('CHARGING',true,segment,{cleaned_area:1,cleaning_time:4,...terminal});
+  t.mock.timers.tick(2);
+  f.stateFrame({...dockState(iso(),f.controls),state:'paused'});
+  t.mock.timers.tick(1970);
+  f.taskFrame('CHARGING',true,segment,{cleaned_area:1,cleaning_time:4,...terminal});
+  t.mock.timers.tick(1180);
+}
+
+test('verified room end waits for observed station work to finish when ordinary history is absent',async t=>{
+  const f=await setup(t,{warnings:'notify'}), run=await f.start('station-end');
+  await roomReturn(t,f);
+  t.mock.timers.tick(2000);
+  f.taskFrame('CHARGING',true,run.segment);
+  t.mock.timers.tick(3000);
+  await f.event();
+  f.controls.ready=false;
+  t.mock.timers.tick(1000);
+  await f.event();
+  assert.equal(f.messages.length,1);
+  assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,run.correlation.owner);
+  t.mock.timers.tick(60000);
+  f.controls.ready=true;
+  const result=factData(await f.event());
+  assert.equal(result.release,'released');
+  assert.equal(result.completion,'uncertain');
+  const archive=await f.lookup(`operation:${run.correlation.owner.operationId}`);
+  assert(archive.version==='7' && archive.nativeDelivery && 'messageId' in archive.nativeDelivery);
+  const {identity}=archive.ownedCompletion.notification.proof;
+  assert.equal(identity.kind,'verified-room-end');
+  assert.equal(identity.corroboration,'station-work');
+  assert.equal(archive.nativeDelivery.messageId,f.messages[1]!.messageId);
+  assert.equal(f.messages.length,2);
+  assert.deepEqual(f.dispatched,['clean']);
+  assert.equal(f.runs.length,0);
+});
+
+for (const gap of ['foreign-device','changed-map','conflicting-sample','pre-service-task','history-gap','restart','replacement'])
+test('verified room end requires uninterrupted launch identity, '+gap,async t=>{
+  const f=await setup(t,{warnings:'notify'});
+  f.controls.preServiceTask=gap==='pre-service-task';
+  const run=await f.start('identity');
+  await returnWithFault(t,f,run.segment,gap);
+  if (gap==='restart') await f.restart();
+  if (gap==='replacement') f.serviceFrame('vacuum_clean_segment',{entity_id:entity,segments:run.segment});
+  if (gap==='history-gap') {
+    f.historyAvailability(false);
+    t.mock.timers.tick(1000);
+    f.historyAvailability(true);
+  }
+  await f.event();
+  t.mock.timers.tick(1000);
+  await f.event(true);
+  assert.equal((await f.lookup(`operation:${run.correlation.owner.operationId}`)).version,'3');
+  assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,run.correlation.owner);
+  assert.equal(f.messages.length,4);
+  assert.match(f.messages[3]!.text,/לא ניתן לאמת/);
+  assert.doesNotMatch(f.messages[3]!.text,/המשימה של ג׳סיקה הסתיימה/);
+  assert.deepEqual(f.dispatched,['clean']);
+  assert.equal(f.runs.length,0);
+});
+
+for (const gate of ['authority','stale','changed-history','command-at-read','map-at-read'])
+test('verified room end archive retains custody across release gate, '+gate,async t=>{
+  const f=await setup(t,{warnings:'notify'}), run=await f.start('guard');
+  await returnWithFault(t,f,run.segment);
+  if (gate==='command-at-read') f.controls.duringRead=()=>f.serviceFrame('vacuum_clean_segment',{entity_id:entity,segments:run.segment});
+  else if (gate==='map-at-read') f.controls.duringRead=()=>{f.controls.dockFields={selected_map:'different'};};
+  else f.controls.ready='stale';
+  if (gate==='command-at-read') await assert.rejects(f.event(),/reconciliation_required/);
+  else {
+    const result=factData(await f.event());
+    assert.equal(result.release,'awaiting_readiness');
+    assert.equal(result.delivery,'confirmed');
+    assert.equal(result.completion,'uncertain');
+  }
+  const key=`operation:${run.correlation.owner.operationId}` as const;
+  const archive=await f.lookup(key);
+  assert.equal(archive.version,'7');
+  assert.equal(archive.ownedCompletion.notification.proof.identity.kind,'verified-room-end');
+  assert(archive.nativeDelivery && 'messageId' in archive.nativeDelivery);
+  assert.equal(archive.nativeDelivery.messageId,f.messages[3]!.messageId);
+  assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,run.correlation.owner);
+  if (gate!=='command-at-read') {
+    t.mock.timers.tick(1000);
+    if (gate==='changed-history') f.rewriteTerminal({completed:false,interrupt_reason:'Cancelled'});
+    if (gate==='authority') f.publish(entry=>{delete entry.config.completionAuthority!.reconcile;});
+    await f.restart();
+    f.controls.ready=true;
+    const recovered=factData(await f.event());
+    assert.equal(recovered.release,gate==='authority'?'awaiting_authority':gate==='stale'?'released':'awaiting_readiness');
+    assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,gate==='stale'?null:run.correlation.owner);
+    assert.deepEqual(await f.lookup(key),archive);
+  }
+  assert.equal(f.messages.length,4);
+  assert.deepEqual(f.dispatched,['clean']);
+  assert.equal(f.restores,0);
+  assert.equal(f.runs.length,0);
+});
+
+for (const interrupted of [false,true])
+test('unverified outcome during a dock refresh, intervening pause '+interrupted, {timeout:15000}, async t=>{
+  const f=await setup(t,{warnings:'notify'}), run=await f.start('return-fault');
+  const progress={started:true,docked:false,cleaned_area:1,cleaning_time:4,low_water_warning:'No warning'};
+  t.mock.timers.tick(240_000);
+  f.progress({...progress,running:false,returning:true,paused:false,error:'No error'});
+  t.mock.timers.tick(1000);
+  const fault={...progress,running:false,paused:true,returning_paused:true,error:'Mop removed'};
+  await f.faultEvent(true,false,fault);
+  t.mock.timers.tick(1000);
+  const task={value:17,source_read_at:iso()};
+  f.stateFrame({entity_id:entity,state:'error',last_updated:iso(),attributes:{...fault,has_error:true,
+    active_segments:[run.segment],selected_map_id:1,task_status_device_observation:task}});
+  t.mock.timers.tick(30_000);
+  await f.faultEvent(false,false,{...fault,error:'No error',task_status_device_observation:task},'paused');
+  assert.equal(f.messages.length,3);
+  assert.match(f.messages[1]!.text,/מטלית/);
+  assert.match(f.messages[2]!.text,/מושהית/);
+  f.controls.proof=false;
+  t.mock.timers.tick(8000);
+  f.taskFrame('CHARGING',true,run.segment,{cleaned_area:1,cleaning_time:4});
+  t.mock.timers.tick(3000);
+  const send=outbound.sendText!;
+  let attempts=0;
+  outbound.sendText=async args=>{
+    attempts++;
+    t.mock.timers.tick(1056);
+    if (interrupted) {
+      f.stateFrame({...dockState(iso(),f.controls),state:'paused'});
+      t.mock.timers.tick(1000);
+    }
+    f.stateFrame(dockState(iso(),f.controls));
+    return send(args);
+  };
+  t.after(()=>{outbound.sendText=send;});
+  const report=await f.event();
+  assert.equal(factData(report).advisory,'unverified');
+  assert.equal(factData(report).delivery,interrupted?'unknown':'confirmed');
+  assert.equal(report.facts.verified,false);
+  t.mock.timers.tick(1000);
+  await f.event(true);
+  assert.equal(attempts,1);
+  assert.equal(f.messages.length,interrupted?3:4);
+  if (!interrupted) assert.match(f.messages[3]!.text,/לא ניתן לאמת/);
+  assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,run.correlation.owner);
+  assert.deepEqual(f.dispatched,['clean']);
+  assert.equal(f.runs.length,0);
+  assert.deepEqual(f.serviceFailures,[]);
 });
 
 test('channel withdrawal after a committed claim denies the socket without replay',{timeout:15000},async t=>{

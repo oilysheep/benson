@@ -820,6 +820,7 @@ export function createJessicaCompletionEventEntry(deps: JessicaCompletionEntryDe
           target: operation.origin.binding.peerId }, content: !verifiedProof ? advisory?.kind === 'pause'
           ? 'ג׳סיקה דיווחה שהניקוי שביקשת עדיין מושהה. כדאי לבדוק את המכשיר.'
           : 'לא ניתן לאמת אם הניקוי שביקשת הושלם. כדאי לבדוק את המכשיר לפני בקשה נוספת.'
+          : verifiedProof.identity.kind === 'verified-room-end' ? 'המשימה של ג׳סיקה הסתיימה. לא ניתן לאמת אם הניקוי שביקשת הושלם.'
           : verifiedProof.version === '5' ? {
             failed: 'הניקוי שביקשת נכשל. ג׳סיקה דיווחה על תקלה והמשימה לא הושלמה.',
             interrupted: candidate?.controlByRequester ? 'הניקוי הופסק לבקשתך.' : 'הניקוי שביקשת הופסק לפני שהושלם.',
