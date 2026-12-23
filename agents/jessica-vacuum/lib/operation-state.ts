@@ -215,8 +215,11 @@ function device(raw: unknown): Device {
   if (value.version === '8' && (!resource.owner || value.correlation.version !== '2')) throw new Error('Jessica retained completion custody invalid');
   if (value.version === '8') {
     const { correlation, completion, notification: grant } = value;
+    const roomEnd = grant.proof.identity.kind === 'verified-room-end';
     if (!correlation || !completion || active || resource.inFlight || resource.uncertain ||
-      grant.preparation.contract === LIVE_NOTIFICATION_CONTRACT && (grant.preparation.historySha256 === null) !== (grant.proof.terminal.historyRef === null) ||
+      roomEnd && (grant.preparation.contract !== LIVE_NOTIFICATION_CONTRACT || correlation.plan.targetKind !== 'rooms' ||
+        !correlation.plan.roomTaskSignal || correlation.plan.profile || correlation.plan.settings || value.restoration) ||
+      grant.preparation.contract === LIVE_NOTIFICATION_CONTRACT && (grant.preparation.historySha256 === null) !== (!roomEnd && grant.proof.terminal.historyRef === null) ||
       grant.notification.identity !== completionNotificationIdentity(correlation) ||
       grant.notification.route.recipient !== correlation.owner.requesterId || grant.notification.route.channel !== 'whatsapp' ||
       grant.notification.route.accountId !== correlation.origin.binding.accountId || grant.notification.route.target !== correlation.origin.binding.peerId ||
@@ -737,7 +740,7 @@ export function createOperationState(store: AtomicKeyedState<StateRecords>, { ve
       return status(delivery,'awaiting_authority');
     const terminalAt = proof.version === '2' && Date.parse(proof.identity.nativeTerminalAt) > Date.parse(held.completion.observedAt)
       ? proof.identity.nativeTerminalAt : held.completion.observedAt;
-    if (outcome === 'uncertain') return status(delivery,'conflict');
+    if (outcome === 'uncertain' && proof.identity.kind !== 'verified-room-end') return status(delivery,'conflict');
     if (!store.compareAndSetAuthorized) throw new Error('Jessica guarded state write unavailable');
     const guard = acquireRelease(binding);
     if (!guard) return status(delivery, 'awaiting_authority');
