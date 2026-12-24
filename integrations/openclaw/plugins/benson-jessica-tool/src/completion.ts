@@ -64,7 +64,8 @@ export function collectJessicaReasoning(input: Omit<NativeDomainCompletionInput,
       error: { code: 'JESSICA_INTERPRETATION_UNAVAILABLE' }, effects: [], uncertainty: [], pendingContext: null };
   const settled = settleNativeDomainCompletion(last
     ? { ...native, ...last, preceding: observations.slice(0, -1), knownFacts }
-    : { ...native, noTools: true, knownFacts });
+    : { ...native, noTools: true, knownFacts },
+    proposal && witness ? projectJessicaReadFacts(witness)?.verificationScope : undefined);
   const result = createCompletionDomainResultV3(settled.record, settled.authority, { expectedRunId: input.binding.runId });
   return { completion: settled.record, authority: settled.authority, effects: result.effects,
     ...proposal && witness && settled.record.completion.outcome === 'NORMAL' &&

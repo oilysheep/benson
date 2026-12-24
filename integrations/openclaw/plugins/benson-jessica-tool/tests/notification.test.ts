@@ -74,7 +74,7 @@ function finalReport(facts: Fields) {
 }
 const readAnswer = (view: ReadView) => finalReport(view.facts);
 function proposal(read: string, operation: JessicaMeaning['operation'], decision: JessicaMeaning['data']['decision'],
-  ...parts: [JessicaMeaning['data']['parts'][number]['role'],string][]): ChildReply {
+  ...parts: [JessicaMeaning['data']['parts'][number]['role'],string][]) {
   return { read, report: finalReport({ domain:'jessica-vacuum', domainSchemaVersion:'1',
     operation, status:'partial', verified:false, verificationScope:[], data:{ decision, parts:parts.map(([role,text])=>({role,text})) },
     warnings:[], error:null, effects:[], uncertainty:[], pendingContext:null }) };
@@ -488,6 +488,8 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
         const raw = await execute();
         if (childReply) {
           assert.equal(raw.details.executionMode,observerUnavailable ? 'deterministic' : 'agentic');
+          if (raw.details.operation === 'clean')
+            assert.deepEqual(raw.details.facts.verificationScope, outcome === 'verified' ? ['room_cleaning_start'] : []);
           childReply = undefined;
         }
         if (outcome === 'status') {
@@ -673,7 +675,8 @@ test('semantic recovery of a misspelled WhatsApp directive respects an existing 
   f.controls.dockFields = profileFixture().attrs;
   const command = "שלח את ג'סיקה למקות שירותי אורחים";
   const clean = proposal('rooms','clean','request',['directive',"שלח את ג'סיקה למקות"],['room','שירותי אורחים']);
-  f.child(clean);
+  // PR #95 incident. The child copied the supporting lookup's scope into its partial decision.
+  f.child({...clean,report:view=>finalReport({...clean.report.facts,verificationScope:view.facts.verificationScope})});
   assert.equal((await f.reply('guest-input',command,'verified')).text,startText);
   const owner = (await f.lookup('device:jessica-vacuum')).resource.owner;
   assert(owner); assert.equal(f.sessions[0]?.segment,10);
@@ -761,9 +764,16 @@ test('semantic recovery never promotes an invalid report, a partial quote or an 
   f.controls.dockFields = profileFixture().attrs;
   const original = 'נא לנקות את שירותי אורחים';
   const valid = proposal('rooms','clean','request',['directive','נא לנקות את'],['room','שירותי אורחים']);
+  const withFacts = (fields: Fields) => ({...valid,report:finalReport({...valid.report.facts,...fields})});
   for (const [command,reply] of [
     [original,{read:'rooms',report:{status:'success',verified:true}}],
-    [original,{...valid,report:{...valid.report as Fields,authority:'forged'}}],
+    [original,{...valid,report:{...valid.report,authority:'forged'}}],
+    [original,withFacts({verificationScope:['room_cleaning_start']})],
+    [original,withFacts({verificationScope:['capabilities_read']})],
+    [original,{...withFacts({verificationScope:['capabilities_read']}),extraRead:'capabilities'}],
+    [original,withFacts({verificationScope:['rooms_read','rooms_read']})],
+    [original,withFacts({verificationScope:['rooms_read'],verified:true})],
+    [original,withFacts({verificationScope:['rooms_read'],effects:['forged']})],
     [original,{...valid,read:'status'}],
     [original,proposal('rooms','clean','request',['directive','נא לנקות את'],['room','המטבח'])],
     [original+' וגם את המטבח',valid],
@@ -812,8 +822,9 @@ for (const [room,command,directive,label,segment] of [
 test('semantic recovery distinguishes negation, ambiguity, repeats and a battery question', async t => {
   const f = await setup(t);
   f.controls.dockFields = {...profileFixture().attrs,battery:95};
-  f.child(proposal('capabilities',null,'no_action',['directive','אל תבקש מג׳סיקה לנקות את ה'],['room','מטבח']));
-  assert.match((await f.reply('negated','אל תבקש מג׳סיקה לנקות את המטבח','none')).text,/לא שלחתי/);
+  const negated = proposal('capabilities',null,'no_action',['directive','אל תבקש מג׳סיקה לנקות את ה'],['room','מטבח']);
+  f.child({...negated,report:view=>finalReport({...negated.report.facts,verificationScope:view.facts.verificationScope})});
+  assert.equal((await f.reply('negated','אל תבקש מג׳סיקה לנקות את המטבח','none')).text,'לא שלחתי פקודה לג׳סיקה.');
   f.child(proposal('rooms','clean','clarify_room',['directive','בבקשה לנקות את'],['unresolved','השירותים']));
   assert.match((await f.reply('ambiguous','בבקשה לנקות את השירותים','none')).text,/בקשה מלאה.*שירותי אורחים/);
   f.child(proposal('rooms','clean','request',['directive','תוכלי בבקשה לנקות את ה'],['room','מטבח'],['constraint','פעמיים']));

@@ -434,7 +434,8 @@ export interface NativeDomainCompletionInput extends NativeToolObservation {
 export interface NativeDomainNoToolCompletionInput extends Omit<NativeDomainCompletionInput, 'tool' | 'after' | 'preceding'> {
   noTools: true;
 }
-export function settleNativeDomainCompletion(input: NativeDomainCompletionInput | NativeDomainNoToolCompletionInput) {
+export function settleNativeDomainCompletion(input: NativeDomainCompletionInput | NativeDomainNoToolCompletionInput,
+  supportingReadScope?: readonly string[]) {
   const b = structuredClone(input.binding);
   // Capture the typed observation fields, not arbitrary native/host wrappers.
   // SDK metadata and retained guard callbacks are neither business JSON nor
@@ -548,7 +549,16 @@ export function settleNativeDomainCompletion(input: NativeDomainCompletionInput 
     stage = 'bounds';
     if (Buffer.byteLength(reportText, 'utf8') > MAX_BYTES) fail('json_bytes_exceeded');
     stage = 'json'; proposal = JSON.parse(reportText);
-    stage = 'proposal'; record = acceptAgentCompletion(proposal, authority);
+    // A verified supporting read can be echoed in a decision that has no
+    // effects yet. Compare with the decision's scope, retaining the original
+    // carrier for diagnostics. All other facts still require exact equality.
+    stage = 'proposal';
+    const submitted = observations.length && supportingReadScope?.length && facts.status === 'partial' &&
+      facts.verified === false && !facts.verificationScope.length && !facts.effects.length &&
+      plain(proposal) && plain(proposal.facts) && same(proposal.facts.verificationScope, supportingReadScope)
+      ? { ...proposal, facts: { ...proposal.facts, verificationScope: facts.verificationScope } }
+      : proposal;
+    record = acceptAgentCompletion(submitted, authority);
   } catch (error) {
     // A broken reporting step cannot erase a verified transaction or restart it.
     // Recovery changes Run disposition, retaining all domain data/effect facts.
