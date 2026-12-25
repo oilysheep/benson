@@ -305,19 +305,22 @@ export function createJessicaTaskToolFactory(options: {
           if (options.task.history) {
             const history = await options.task.history(context, callId); assertSource();
             pending = bindJessicaTaskPending(task, history, source, options.clock ?? (() => new Date()), () => history.assertRetainedCurrent());
-          } else if (task.version === 2) fail('jessica_pending_history_unavailable');
+          }
           assertCurrent();
           const { reasoning, unavailableBeforeLaunch } = jessicaReasoningRequired(callId, identity.senderId, task, assertCurrent, options.clock ?? (() => new Date()));
-          const handoff = await options.task.run(task, { callId, source, reasoning, ...pending ? { pending } : {},
-            execution: { identity, requestEpoch: source.context.current.entryId, authority: { signal: taskSignal, assertCurrent } } });
+          // A continuation without an original-history reader stops before any Run or effect.
+          const handoff = task.version === 2 && !options.task.history ? { started: false as const } :
+            await options.task.run(task, { callId, source, reasoning, ...pending ? { pending } : {},
+              execution: { identity, requestEpoch: source.context.current.entryId, authority: { signal: taskSignal, assertCurrent } } });
           assertCurrent();
           if ('started' in handoff) {
-            if (handoff.started !== false || pending) fail('jessica_run_outcome_unverified');
+            if (handoff.started !== false || pending || (task.version === 2 && !options.roomAction))
+              fail('jessica_run_outcome_unverified');
             assertCompletionCurrent = () => {
               evidence.drainSignal?.throwIfAborted(); options.roomAction?.assertResultCurrent?.();
             };
             const unavailable = unavailableBeforeLaunch();
-            return serialize(options.roomAction && task.version === 1 ?
+            return serialize(options.roomAction ?
               await executeBound(task, { inputId: source.context.current.entryId, result: unavailable }) : unavailable);
           }
           if (released.has(handoff.authority)) throw new Error('jessica_completion_already_released');

@@ -82,7 +82,7 @@ function proposal(read: string, operation: JessicaMeaning['operation'], decision
 type Controls = { loseStartAck?: boolean; controlFault?: 'missing' | 'replacement' | 'expire'; lockedRoute?: boolean; resetRoute?: boolean; editBetweenWrites?: boolean; loseRestoreAck?: boolean; editDuringRestore?: boolean; ready: boolean | 'stale' | 'revoke-during-read'; proof: boolean; duringRead?: () => void; duringDock?: () => void; duringStop?: () => void; historyOffset?: number } &
   Partial<Record<'omitTaskEvents' | 'preServiceTask' | 'resetProgress' | 'remapRoom' | 'extraRow' | 'rewriteRow' | 'republish' | 'omitDock' | 'dockFirst' | 'sensorTimeout', boolean>> &
   Partial<Record<'progressFields' | 'returningFields' | 'dockFields' | 'terminalFields' | 'rowFields',Fields>> &
-  { sensors?: Fields[] };
+  { sensors?: Fields[]; pending?: Fields | null };
 
 function dockState(at: string, controls: Pick<Controls,'ready'|'dockFields'>) {
   return { entity_id: entity, state: controls.ready === false ? 'cleaning' : 'docked', last_updated: at, attributes: { selected_map_id: 1, has_error: false,
@@ -482,7 +482,8 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
       }
       const tool = tools.get(toolName).create(context);
       const execute = () => tool.execute(ids.toolCallId, outcome === 'status' ? { operation: 'status' } :
-        { kind: 'benson.self-contained-request', version: 1, request: command }, lifetime.signal);
+        { kind: 'benson.self-contained-request', request: command, ...controls.pending === undefined ?
+          { version: 1 } : { version: 2, pending: controls.pending } }, lifetime.signal);
       if (outcome === 'tool-error') await assert.rejects(execute(), /offline state unavailable/);
       else {
         const raw = await execute();
@@ -703,9 +704,17 @@ test('semantic recovery retains the prior effect when the same input returns a d
   }
   f.disableObserver();
   assert.equal((await f.reply('same-input',command,'verified')).text,startText);
-  assert.equal(f.runs.length,3);
+  f.controls.pending = { schemaVersion: 1, domain: 'jessica-vacuum',
+    binding: { requesterId: target, conversationId: sessionKey }, clarificationId: 'question' };
+  assert.match((await f.reply('answer','שירותי אורחים','none')).text,/לא שלחתי פקודה/);
+  assert.equal((await f.reply('same-input',command,'verified')).text,startText);
+  f.controls.pending = null;
+  assert.equal((await f.reply('same-input',command,'verified')).text,startText);
   f.loseState();
   assert.match((await f.reply('same-input',command,'tool-error')).text,/ייתכן/);
+  delete f.controls.pending;
+  assert.match((await f.reply('same-input',command,'tool-error')).text,/ייתכן/);
+  assert.equal(f.runs.length,3);
   assert.deepEqual(f.dispatched,['clean']);
 });
 

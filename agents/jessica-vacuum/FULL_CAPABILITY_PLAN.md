@@ -625,6 +625,12 @@ Household V1 is **PASS** at the scope in §1. The following statuses describe th
 | FC9 | Native scheduling, delivery and unresolved-feature disposition | Accepted capability per scheduled action; root ED01 G1/G11/G12 and ED02 for T01; FC7/ED04 for R08; FC1/G5 for T03; native D5/G3 as applicable | NOT_STARTED | R08 evidence is tracked under FC7 and ED04. Scheduled actions remain open. |
 | FC10 | Full capability acceptance and closure | FC0–FC9 | NOT_STARTED | None. |
 
+#### December 25, 2026 · N01 clarification follow-up in isolation
+
+Main returned the exact pending reference with a short room answer. Without authorized conversation history, Jessica threw before launch. The generic reply warned that the action might have run. Route this refusal through the existing no-Run and prior-action checks. A failed launch alone cannot prove no dispatch. Preserve an earlier result for the same input even if the proposed envelope changes. An unavailable operation record keeps the outcome uncertain. History-dependent execution remains disabled under [Architecture §5](../../architecture/BENSON_SUBAGENT_ARCHITECTURE.md#5-delegation-and-conversation-context). The clarification asks for a complete new instruction.
+
+The registered WhatsApp monitor delivered one clarification and one no-command reply in isolation. No second Jessica Run or dispatch. The model, socket and device were simulated. The replay regression and 17 related cases passed. Include the actual short answer and same-input replay when testing this boundary. No live acceptance or new grant. Evidence in `.checkpoints/jessica-followup-cff8bbe-qk9D6Cts/replay/`.
+
 #### December 24, 2026 · action verification
 
 **First failure.** On deployed PR #95, Main delegated the identical original typo at 14:04 Israel time on December 23. Both Jessica Runs resolved the same directive and room. The second child copied `rooms_read` from the verified lookup into a partial cleaning decision. Completion v6 rejected the proposal with `completion_evidence_mismatch`. No service call or new generation followed. The 14:05 interpretation failure and the separate generation 31 disclosure both reached the handset.
