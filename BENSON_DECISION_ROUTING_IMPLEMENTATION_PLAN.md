@@ -1,12 +1,12 @@
 # Benson event-driven architecture implementation plan
 
-**Canonical implementation plan in English. Updated December 21, 2026.** [Jessica generation 7 closure](#jessica-generation-7-closure)
+**Canonical implementation plan in English. Updated December 24, 2026.** [Jessica generation 7 closure](#jessica-generation-7-closure)
 
 **Scope and prior approvals.** The initial DOC rewrite and Active-Run Progress correction passed validation/review and merged in PR #27. Oren subsequently approved the documentation-only Exclusive Domain Tool Ownership refinement; its scope and acceptance are in §§1.3 and 10.1. The earlier unified-entry refinement is recorded in §§1.4/10.2; the current approved Main/Domain documentation refinement and its acceptance boundary are in §§1.6/11.14. D5's proposed hours remain unapproved for runtime implementation. P01–P04 retain their bounded accepted evidence; P05 remains archived and unaccepted. The old P05–P11 prospective sequence is superseded by the ED stages below.
 
 Authority: [Architecture](architecture/BENSON_SUBAGENT_ARCHITECTURE.md). Engineering procedure: [AGENTS.md](AGENTS.md), [PLANS.md](PLANS.md). Physical predicates and device capability acceptance: [Jessica Full Capability Plan](agents/jessica-vacuum/FULL_CAPABILITY_PLAN.md).
 
-**Current Jessica gate, December 23, 2026.** PR #94 and K19 are deployed. Generation 30 was reconciled. [Generation 31](agents/jessica-vacuum/FULL_CAPABILITY_PLAN.md#december-23-2026--interrupted-room-cleaning) remains held after an interrupted cleaning. The [ED04 advisory correction and verified-end rule](#ed04--shared-ingress-verification-and-proactive-alerts) are confined to source and isolation. Further production exposure and reconciliation require fresh authorization.
+**Current Jessica gate, December 24, 2026.** PR #95 and K19 are deployed. Generations 30 and 31 were reconciled with the original uncertainty preserved. The [Jessica action verification correction](agents/jessica-vacuum/FULL_CAPABILITY_PLAN.md#december-24-2026--action-verification) is isolated. Publication, production exposure and a fresh supervised acceptance remain gated.
 
 **Household baseline, December 17, 2026.** [Jessica household V1](agents/jessica-vacuum/FULL_CAPABILITY_PLAN.md#household-v1-acceptance-and-production-freeze) is accepted for five authenticated private requesters. That acceptance covered the V1 freeze. See the [current Jessica scope](agents/jessica-vacuum/FULL_CAPABILITY_PLAN.md#household-v1-acceptance-and-production-freeze) for subsequent work. [Combined operation](#combined-continuous-production-accepted--2026-12-13) and the [Reminder renderer](#reminder-confirmation-wording--2026-12-13) remain in service with startup enabled. See §1.5 for the closed Foundation scope. Oren owns merge. Synchronize main and capture the accepted snapshot after merge.
 
