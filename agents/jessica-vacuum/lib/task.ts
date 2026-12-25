@@ -342,7 +342,12 @@ export async function executeJessicaRoomTask(raw: unknown, deps: {
   assertResultCurrent?: () => void;
 }) {
   const clock = deps.clock ?? (() => new Date()), task = validateTaskEnvelope(raw);
-  if (task.version === 2 && task.pending !== null) fail('jessica_action_pending_unsupported');
+  // A no-Run refusal can check the same input's prior effects without consuming pending context.
+  if (task.version === 2 && (task.pending !== null || deps.interpretation)) {
+    const refusal = deps.interpretation?.result;
+    if (refusal?.executionMode !== 'deterministic' || refusal.outcome.status !== 'failure' || refusal.effects.status !== 'none')
+      fail('jessica_action_pending_unsupported');
+  }
   const context = createCurrentRequestContext(deps.source), projected = context.projectCurrentRequest({ signal: deps.authority.signal });
   if (projected.status !== 'available') fail('jessica_action_source_unavailable');
   if (task.request !== projected.context.current.text) fail('jessica_action_original_request_mismatch');
@@ -358,7 +363,7 @@ export async function executeJessicaRoomTask(raw: unknown, deps: {
     to: origin.binding.peerId, senderId: origin.binding.requesterId }, deps.roster);
   const readOperation = task.version === 1 ? jessicaCurrentRead(task.request) : null;
   const interpretation = deps.interpretation;
-  if (interpretation && (readOperation || task.version !== 1 || interpretation.inputId !== operationInputId(origin)))
+  if (interpretation && (readOperation || interpretation.inputId !== operationInputId(origin)))
     fail('jessica_action_original_request_mismatch');
   let access: 'read'|'control' = readOperation || interpretation ? 'read' : 'control';
   const checkRequester = () => {
