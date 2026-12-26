@@ -3,6 +3,7 @@ import type { StateRecords, OperationCorrelation } from '../../../../../agents/j
 import type { Policy, Preferences } from '../../../../../agents/jessica-vacuum/lib/schemas.js';
 import type { JessicaMeaning } from '../../../../../agents/jessica-vacuum/lib/task.js';
 import { decode, plain } from '../../../benson-routing/core/value.js';
+import { Check } from 'typebox/value';
 import assert from 'node:assert/strict';
 import test, { after, type TestContext } from 'node:test';
 import { EventEmitter } from 'node:events';
@@ -186,11 +187,14 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
   type Child = {agentId:string;runId:string;sessionKey:string;sessionId:string};
   const runs: string[] = [];
   let childReply: ChildReply | undefined, original: string, observerUnavailable = false;
-  let runEmbeddedAgent: (params: Child & {prompt:string; requesterDelegation:Fields;sessionPersistence:string}) => Promise<void>;
+  let format: unknown;
+  let runEmbeddedAgent: (params: Child & {prompt:string; requesterDelegation:Fields;sessionPersistence:string;
+    streamParams?: { responseFormat?: unknown }}) => Promise<void>;
   const observeExecution: NonNullable<Host['observeExecution']> = async (key, assertCurrent) => {
     if (observerUnavailable) throw Error('offline observer unavailable');
     let child: Child, evidence: ReturnType<typeof unitToolEvidence>, text:string;
-    runEmbeddedAgent = async ({prompt, requesterDelegation, sessionPersistence, agentId, runId, sessionKey, sessionId}) => {
+    runEmbeddedAgent = async ({prompt, requesterDelegation, sessionPersistence, agentId, runId, sessionKey, sessionId, streamParams}) => {
+      format = streamParams?.responseFormat;
       assert(childReply); assertCurrent();
       assert.equal(JSON.parse(prompt).request, original);
       assert.equal(sessionPersistence,'detached'); assert.equal(key,sessionKey); assert(!runs.includes(runId));
@@ -606,7 +610,7 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
   }
   return { state:()=>createOperationState(createNativeJessicaState(api.runtime.state as unknown as OpenClawPluginApi['runtime']['state'],
       {signal:lifetime.signal,assertCurrent(){lifetime.signal.throwIfAborted();}})),
-    start, reply, runs, child(value:ChildReply) { childReply=value; }, disableObserver() { observerUnavailable=true; },
+    start, reply, runs, get format() { return format; }, child(value:ChildReply) { childReply=value; }, disableObserver() { observerUnavailable=true; },
     async observation(fields:Fields) { nextResult=Promise.withResolvers(); progress(fields); return nextResult.promise; },
     progress, activeTask, dispatched, progressMinute, terminal, event, stateFrame, repeatDock, get restores() { return restores; }, retouch() { wetAt = iso(); }, sessions, taskFrame, serviceFrame, get messages() { return messages(); }, lookup, controls, publish, calls, serviceFailures,
     ha, get statusReads() { return statusReads; },
@@ -689,6 +693,29 @@ test('semantic recovery of a misspelled WhatsApp directive respects an existing 
   assert.match(busy.text,/לא פנויה.*הניקוי הקודם/);
   assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,owner);
   assert.deepEqual(f.dispatched,['clean']); assert.equal(f.runs.length,3);
+});
+
+test('semantic recovery constrains the child proposal and still rejects conflicting evidence', async t => {
+  const f = await setup(t);
+  f.controls.dockFields = profileFixture().attrs;
+  const command = "שלח את ג'סיקה למקות שירותי אורחים";
+  const clean = proposal('rooms','clean','request',['directive',"שלח את ג'סיקה למקות"],['room','שירותי אורחים']);
+  // The detached Run retained the type and UTF-8 length only.
+  const conflict = finalReport({...clean.report.facts,uncertainty:['x'.repeat(57)]});
+  f.child({...clean,report:conflict});
+  assert.match((await f.reply('invalid-report',command,'none')).text,/לא הצלחתי לאמת.*לא שלחתי/);
+  assert.deepEqual(f.dispatched,[]);
+  const format = f.format;
+  assert(plain(format) && format.type === 'json_schema' && plain(format.json_schema));
+  const { strict, schema } = format.json_schema;
+  assert(strict === true && plain(schema));
+  assert(!Check(schema,conflict));
+  assert(!Check(schema,finalReport({...clean.report.facts,verificationScope:['rooms_read']})));
+  assert(Check(schema,proposal('rooms','clean','clarify_room',['directive','נא לנקות'],['unresolved','שירותים']).report));
+  assert(Check(schema,clean.report));
+  f.child(clean);
+  assert.equal((await f.reply('new-request',command,'verified')).text,startText);
+  assert.deepEqual(f.dispatched,['clean']);
 });
 
 test('semantic recovery retains the prior effect when the same input returns a different report or cannot launch', async t => {
@@ -1474,6 +1501,7 @@ test('a room lookup alone, conflicting evidence or an altered final report canno
   const cases: [string, ChildReply][] = [
     [command, {read:'rooms',report:view=>view}],
     [question, {read:'rooms',extraRead:'status',report:readAnswer}],
+    [question, {...proposal('rooms','rooms','read',['directive',question]),extraRead:'status'}],
     [question, {read:'rooms',report:view=>finalReport({...view.facts,data:null})}],
     [question, {read:'rooms',report:view=>finalReport({...view.facts,status:'verified',verificationScope:['rooms']})}],
   ];
@@ -1527,12 +1555,14 @@ test('private Jessica inventory reads keep map, availability and lifetime limits
     f.child({read,report:readAnswer});
     const reply = await f.reply('semantic-'+read,question,'verified');
     assert.equal(reply.text,expected.text);
+    f.child(proposal(read,read,'read',['directive',question]));
+    assert.equal((await f.reply('proposal-'+read,question,'verified')).text,expected.text);
   }
   f.controls.dockFields = {...attrs, selected_map_id:9};
   assert.match((await f.reply('stale-map','אילו חדרים ג׳סיקה יכולה לנקות?', 'none')).text,/לא הצלחתי/);
   f.child(clarify);
   assert.doesNotMatch((await f.reply('stale-room','נקי את החדר','none')).text,/חדר טל/);
-  assert.equal(f.statusReads,5); // Status plus direct and semantic maintenance and statistics.
+  assert.equal(f.statusReads,7); // Status plus direct and both semantic forms of maintenance and statistics.
   assert.deepEqual(f.dispatched,[]);
 });
 

@@ -10,7 +10,7 @@ This is the sole domain execution plan for capability completion of Oren's **Dre
 
 Oren closed family production acceptance on December 17, 2026. The [standing capability matrix](#v1-production-scope) defines V1. The [deployment and acceptance record](#household-v1-deployment-december-17-2026) covers private status for all five family members and a complete household cleaning by a newly admitted requester. No further physical trials are required for this scope.
 
-Oren reopened household reliability and isolated FC development on December 19. PR #94 deployed [notification recovery](#december-21-2026--notification-recovery) and K19. PR #95 deployed the [verified-end rule](#december-23-2026--interrupted-room-cleaning). Generation 31 was reconciled with coverage and original delivery still unknown. The [December 24 assessment](#december-24-2026--action-verification) governs the next acceptance. Supervised windows are closed.
+Oren reopened household reliability and isolated FC development on December 19. PR #94 deployed [notification recovery](#december-21-2026--notification-recovery) and K19. PR #95 deployed the [verified-end rule](#december-23-2026--interrupted-room-cleaning). Generation 31 was reconciled with coverage and original delivery still unknown. PRs #96–97 are deployed. The [December 26 assessment](#december-26-2026--semantic-reports) governs the next acceptance. Supervised windows are closed.
 
 ### Long-term capability inventory
 
@@ -624,6 +624,14 @@ Household V1 is **PASS** at the scope in §1. The following statuses describe th
 | FC8 | Map and administrative capability completion | FC0–FC3, FC6 binding contract; D3 | NOT_STARTED | None. |
 | FC9 | Native scheduling, delivery and unresolved-feature disposition | Accepted capability per scheduled action; root ED01 G1/G11/G12 and ED02 for T01; FC7/ED04 for R08; FC1/G5 for T03; native D5/G3 as applicable | NOT_STARTED | R08 evidence is tracked under FC7 and ED04. Scheduled actions remain open. |
 | FC10 | Full capability acceptance and closure | FC0–FC9 | NOT_STARTED | None. |
+
+#### December 26, 2026 · semantic reports
+
+**First failure.** On `ba0949f` the 08:35 Israel WhatsApp request reached Main and Jessica verbatim. The child looked up rooms and resolved the intended guest bathroom cleaning. The action scope was correctly empty. The partial report also supplied one string in `facts.uncertainty` where sealed evidence required an empty list. Only its type and 57-byte length survive. Completion v6 correctly rejected the mismatch. The handset received the failure reply. No device command, new generation or retry followed. See `.checkpoints/jessica-activation-pr97-ZzePqfDZ/window/{completion-report,whatsapp-closed}.json`.
+
+**Correction in isolation.** A valid scripted report had concealed the model's ability to change host facts. Constrain the same [native Run](https://docs.openclaw.ai/plugins/sdk-runtime/agent) using [structured output](https://developers.openai.com/api/docs/guides/structured-outputs/). Jessica proposes only the existing operation, decision and quoted parts. Ambiguity remains expressible. A read uses the single matching verified observation. Keep exact legacy read reports, independent receipt checks and rejection of contradictory reports even if a provider ignores the format. No additional tool, inference, retry, grant or Core change.
+
+**Acceptance.** Check the actual provider payload and the malformed report alongside the valid proposal. The isolated WhatsApp monitor exercised Main, Jessica, Controlled Completion, one simulated segment 10 start, two deliveries, history-qualified completion and guarded release. The installed ChatGPT Responses adapter preserved the strict format alongside the read tool before transport. Evidence is in `.checkpoints/jessica-semantic-ba0949f-PsjzmzKA/`. Fresh provider acceptance, a supervised original WhatsApp turn, physical progress, completion, handset delivery and release remain open. Deploy or restore the matching child instructions and compiled Jessica files together. Never replay the failed turn.
 
 #### December 25, 2026 · N01 clarification follow-up in isolation
 

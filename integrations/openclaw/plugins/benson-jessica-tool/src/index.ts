@@ -30,7 +30,7 @@ import { renderDeliverySummary } from '../../../../../agents/jessica-vacuum/lib/
 import { currentNativeTurn, type PrivateDisclosure } from '../../../benson-routing/adapters/openclaw/response.js';
 import { createOpenClawDomainRunCollector, observeOpenClawToolExecution } from '../../../benson-routing/adapters/openclaw/tool-execution-evidence.js';
 import { receiptDomainValue } from '../../../benson-routing/core/tool-execution-evidence.js';
-import { collectJessicaReasoning } from './completion.js';
+import { collectJessicaReasoning, jessicaReasoningFormat } from './completion.js';
 import { loadCanonicalIdentityContract } from '../../benson-reminder-tool/src/identity.js';
 import { captureJessicaRequesterDelegation, createJessicaTaskToolFactory, createJessicaReadToolFactory, resolveJessicaRequesterDelegation } from './tool.js';
 
@@ -335,6 +335,7 @@ export function createJessicaToolEntry({ deviceFor = scope => createHaDevice(cre
               return { started:false };
             const requesterDelegation = captureJessicaRequesterDelegation(context, authority);
             const params = { agentId, config, requesterDelegation,
+              streamParams: { responseFormat: jessicaReasoningFormat },
               sessionPersistence: 'detached' as const, sessionId: randomUUID(), runId: randomUUID(),
               sessionKey: `agent:${agentId}:subagent:${randomUUID()}`, lane: 'subagent',
               workspaceDir: resolveAgentWorkspaceDir(config, agentId), agentDir: resolveAgentDir(config, agentId),
