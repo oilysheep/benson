@@ -1,4 +1,5 @@
 import { JessicaMeaningSchema, type JessicaMeaning } from '../../../../../agents/jessica-vacuum/lib/task.js';
+import Type from 'typebox';
 import { parseReadRequest, parseExecuteRequest, EXECUTE_OPERATIONS } from '../../../../../agents/jessica-vacuum/lib/schemas.js';
 import { validateResult, type Result } from '../../../../../agents/jessica-vacuum/lib/results.js';
 import type { Facts } from '../../../benson-routing/core/contracts.js';
@@ -9,6 +10,20 @@ import { settleNativeDomainCompletion, type NativeDomainCompletionInput } from '
 import { createCompletionDomainResult, createCompletionDomainResultV3 } from '../../../benson-routing/core/domain-result.js';
 import { normalizeLegacyTaskResult } from '../../../benson-routing/core/legacy-response.js';
 import { boundedCopy, synchronous, decode, object, IdentifierSchema, fail, plain, assertion, read, MAX_BYTES } from '../../../benson-routing/core/value.js';
+
+// Only meaning is model-owned. Constrain the existing partial v6 envelope
+// at generation time. Native evidence and Completion remain authoritative.
+const empty = Type.Array(Type.Null(), { maxItems: 0 });
+export const jessicaReasoningFormat = { type: 'json_schema', json_schema: {
+  name: 'jessica_meaning', strict: true, schema: object({
+    schemaVersion: Type.Literal(6), kind: Type.Literal('domain-task'),
+    facts: object({ domain: Type.Literal('jessica-vacuum'), domainSchemaVersion: Type.Literal('1'),
+      ...JessicaMeaningSchema.properties, status: Type.Literal('partial'), verified: Type.Literal(false),
+      verificationScope: empty, warnings: empty, error: Type.Null(), effects: empty, uncertainty: empty, pendingContext: Type.Null() }),
+    userResponse: object({ state: Type.Literal('unavailable'), reason: object({
+      code: Type.Literal('DOMAIN_RENDERING_REQUIRED'), detail: Type.Literal('Render verified domain facts.') }) }),
+  }),
+} };
 
 /** The model and collector share one facts view of a verified read.
  * Native receipts keep the validated Result v1. */
@@ -51,7 +66,8 @@ export function collectJessicaReasoning(input: Omit<NativeDomainCompletionInput,
           const { operation, data } = read(JessicaMeaningSchema, { operation: report.facts.operation, data: report.facts.data }, 'jessica_meaning_invalid');
           const needed = data.decision === 'read' ? operation : operation === 'clean' ? 'rooms' : 'capabilities';
           witness = reads.findLast(value => value.operation === needed);
-          if (witness && reads.every(value => value.status === 'success' && value.verified && !value.warnings.length))
+          if (witness && (data.decision !== 'read' || reads.length === 1) &&
+              reads.every(value => value.status === 'success' && value.verified && !value.warnings.length))
             proposal = { operation, data };
         }
       } catch { /* The sealed read-only Run still needs truthful settlement. */ }

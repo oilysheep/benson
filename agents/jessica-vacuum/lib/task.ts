@@ -165,10 +165,10 @@ export type JessicaAction = ReturnType<typeof resolveAction>;
 // A partial v6 report describes meaning only. Closed fields and complete
 // source coverage keep target, constraints and unresolved text distinguishable.
 export const JessicaMeaningSchema = object({
-  operation: nullable(Type.Enum(['clean','pause','dock','status','rooms','capabilities','maintenance','statistics'])),
+  operation: nullable(Type.Enum(['clean','pause','dock','status','rooms','capabilities','maintenance','statistics'], { type: 'string' })),
   data: object({
-    decision: Type.Enum(['request','read','clarify_room','unsupported','no_action']),
-    parts: Type.Array(object({ role: Type.Enum(['directive','room','constraint','unresolved','join']), text: TextSchema }),
+    decision: Type.Enum(['request','read','clarify_room','unsupported','no_action'], { type: 'string' }),
+    parts: Type.Array(object({ role: Type.Enum(['directive','room','constraint','unresolved','join'], { type: 'string' }), text: TextSchema }),
       { minItems: 1, maxItems: 32 }),
   }),
 });
