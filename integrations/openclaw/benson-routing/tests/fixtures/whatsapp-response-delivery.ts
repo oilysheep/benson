@@ -88,6 +88,7 @@ if (monitorOnly && process.env.BENSON_NATIVE_CONNECTION_DIAGNOSTIC_ONLY !== '1' 
            const request = actual(...args);
            return Object.freeze({...request, admit(ctx) {
              const admitted = request.admit(ctx);
+             if (admitted === null) return null;
              const events = globalThis.__bensonIsolatedRequestEvents ??= [];
              events.push({phase:'admitted-main',requestId:admitted.requestId,sessionKey:admitted.sessionKey,destination:admitted.destination});
              return admitted;
@@ -776,6 +777,10 @@ async function reminderProductProof(api: OpenClawPluginApi, observed: ReturnType
       ['G3_MAIN_READ_REMINDER', PRODUCT_REMINDER_PENDING_TEXT, PRODUCT_REMINDER_ANSWER_TEXT, 'G3_MAIN_READ_JESSICA'];
     for (const [index, text] of inputs.entries()) {
       accepted = Promise.withResolvers<void>(); assert(emitSocket);
+      // A captionless photo in the same chat must neither start Main nor block the list request.
+      if (!restored && index === 0) emitSocket('messages.upsert', { type: 'notify', messages: [{
+        key: { remoteJid: '15550000001@s.whatsapp.net', id: 'product-image', fromMe: false },
+        message: { imageMessage: { mimetype: 'image/jpeg' }, messageContextInfo: {} }, messageTimestamp: Math.floor(Date.now()/1000) }] });
       emitSocket('messages.upsert', { type: 'notify', messages: [{ key: { remoteJid: '15550000001@s.whatsapp.net', id: restored ? 'product-restored' : `product-reminder-${index}`, fromMe: false },
         message: { conversation: text }, messageTimestamp: Math.floor(Date.now()/1000), pushName: 'Fixture sender' }] });
       await Promise.race([deadline, observed.failed, accepted.promise, monitor.then(() => { throw new Error('Monitor stopped before delivery'); })]);
@@ -837,8 +842,10 @@ async function reminderProductProof(api: OpenClawPluginApi, observed: ReturnType
     assert(plain(retiredTurn) && typeof retiredTurn.resolve === 'function');
     const resolveRetired = retiredTurn.resolve;
     for (const operation of ['disable', 'enable']) {
-      await promisify(execFile)('/usr/bin/node', ['/repo/node_modules/openclaw/openclaw.mjs', 'plugins', operation, 'benson-routing'],
-        { encoding: 'utf8', timeout: 30_000, maxBuffer: 1024 * 1024 });
+      // Bound CLI startup and hot reload together with the rest of the proof.
+      await Promise.race([deadline, promisify(execFile)('/usr/bin/node',
+        ['/repo/node_modules/openclaw/openclaw.mjs', 'plugins', operation, 'benson-routing'],
+        { encoding: 'utf8', signal: abort.signal, maxBuffer: 1024 * 1024 })]);
       const current = channel.runtimeContexts.get(responseKey);
       if (operation === 'disable') assert.equal(current, undefined);
     }

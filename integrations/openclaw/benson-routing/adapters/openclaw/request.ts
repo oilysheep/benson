@@ -4,6 +4,15 @@ import { createMainRequestAdmissionController, MAX_CLASSIFIER_REQUEST_BYTES } fr
 import { fail, plain, identifier } from '../../core/value.js';
 import { ingressInputId, ingressTextHash, type ConversationBinding, type IngressOrigin } from '../../core/conversation-context.js';
 
+// WhatsApp retains the original media kind even when no file was materialized.
+// This metadata may only suppress a blank turn. It never grants admission.
+function isWhatsAppImage(ctx: Record<string, unknown>): boolean {
+  const entries = ctx.ChannelStructuredContext;
+  if (!Array.isArray(entries)) return false;
+  const media = entries.filter(entry => plain(entry) && entry.type === 'media');
+  return media.length === 1 && media[0].source === 'whatsapp' && plain(media[0].payload) && media[0].payload.kind === 'image';
+}
+
 /** The existing WhatsApp bridge supplies native contexts, never model arguments.
  * Entry admission retires with execution; delivery independently rechecks the
  * retained source and canonical identity through assertSourceCurrent. */
@@ -14,9 +23,11 @@ export function createNativeMainRequestAdmission(identities: IdentityContract, o
     const descriptor = Object.getOwnPropertyDescriptor(original, name);
     if (!descriptor || !Object.hasOwn(descriptor, 'value')) fail('native_request_context_invalid');
     const value: unknown = descriptor.value;
-    if (name === 'RawBody' ? typeof value !== 'string' || Buffer.byteLength(value, 'utf8') > MAX_CLASSIFIER_REQUEST_BYTES || !value.trim() : !identifier(value)) fail('native_request_context_invalid');
+    if (name !== 'RawBody' && !identifier(value)) fail('native_request_context_invalid');
   }
   const captured = Object.freeze(Object.fromEntries(fields.map(name => [name, original[name]])));
+  const body = captured.RawBody;
+  if (typeof body !== 'string' || Buffer.byteLength(body, 'utf8') > MAX_CLASSIFIER_REQUEST_BYTES) fail('native_request_context_invalid');
   const text = (name: string) => {
     const value = captured[name];
     if (typeof value !== 'string' || !value.trim()) fail('native_request_context_invalid');
@@ -34,11 +45,13 @@ export function createNativeMainRequestAdmission(identities: IdentityContract, o
     return route;
   };
   const route = Object.freeze(authorize()), requestId = text('MessageSid'), sessionKey = text('SessionKey');
+  const captionless = !body.trim();
+  if (captionless && (route.sourceType !== 'private' || !isWhatsAppImage(original))) fail('native_request_context_invalid');
   const sourceBinding: ConversationBinding = Object.freeze({ conversationRef: sessionKey, channel: 'whatsapp',
     accountId: identities.accountId, kind: route.sourceType === 'group' ? 'group' : 'direct',
     peerId: route.sourceId, threadId: null, requesterId: route.senderId });
   const origin: IngressOrigin = Object.freeze({ version: '2', kind: 'native-ingress', binding: sourceBinding,
-    messageId: requestId, inputId: ingressInputId(sourceBinding, requestId), textHash: ingressTextHash(text('RawBody')) });
+    messageId: requestId, inputId: ingressInputId(sourceBinding, requestId), textHash: ingressTextHash(body) });
   let finalContext: Record<string, unknown> | undefined;
   const assertSourceCurrent = () => {
     nativeCurrent();
@@ -53,12 +66,17 @@ export function createNativeMainRequestAdmission(identities: IdentityContract, o
     authorize: () => ({ requesterId: authorize().requesterId, targetAgentId: 'main' }) });
   let admission: ReturnType<typeof controller.admit> | undefined;
   return Object.freeze({
-    requestId, sessionKey, route, origin, request: text('RawBody'),
+    requestId, sessionKey, route, origin, request: body,
     admit(context: unknown) {
       if (finalContext || !plain(context)) fail('native_request_handoff_invalid');
       finalContext = context;
+      if (captionless) {
+        assertSourceCurrent();
+        if (!isWhatsAppImage(original) || !isWhatsAppImage(context)) fail('native_request_source_changed');
+        return null;
+      }
       admission = controller.admit({ schemaVersion: 1, kind: 'candidate', reason: null,
-        requestId, sessionKey, request: text('RawBody') });
+        requestId, sessionKey, request: body });
       return admission;
     },
     assertCurrent() { controller.assertCurrent(admission); },
