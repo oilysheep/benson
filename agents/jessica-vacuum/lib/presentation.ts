@@ -87,6 +87,7 @@ export function renderJessicaReadText(facts: Result, now: Date): string {
   throw new Error('jessica_read_presentation_operation');
 }
 export const interpretationUnavailable = 'לא הצלחתי לאמת את פירוש הבקשה. לא שלחתי פקודה לג׳סיקה.';
+export const previousRequestUnavailable = 'לא הצלחתי לאמת את פרטי הבקשה הקודמת. לא שלחתי פקודה לג׳סיקה. אפשר לשלוח בקשה מלאה חדשה עם הפעולה, שם החדר וכל התנאים?';
 /** New private notice, with no room, fault detail or original content. */
 export function renderDeliverySummary(summary:DeliverySummary, now:Date) {
   const at = formatUserDatetime(summary.observedAt,'Asia/Jerusalem',{now});
@@ -102,13 +103,16 @@ export function renderJessicaDomainResult(raw: AnyDomainResult, options: { langu
   if (value.domain === 'jessica-vacuum' && value.effects.status === 'none' &&
       value.facts.verified === false && options.language === 'he' && !value.facts.verificationScope.length) {
     const code = value.failures.domain?.code;
+    if (value.executionMode === 'deterministic' && code === 'ACTION_SCOPE_UNCONFIRMED' &&
+        value.outcome.status === 'failure' && value.failures.domain?.sideEffects === 'none')
+      return rendered(previousRequestUnavailable);
     if (code === 'JESSICA_INTERPRETATION_UNAVAILABLE' || (value.executionMode === 'agentic' &&
         value.outcome.status === 'unknown' && !value.uncertainty.length && value.evidence.gaps.length === 1 &&
         value.evidence.gaps[0]?.code === 'REPORT')) return rendered(interpretationUnavailable);
     if (value.executionMode === 'agentic' && value.outcome.status === 'failure' && value.failures.domain?.sideEffects === 'none') {
       if (code === 'NO_ACTION_REQUESTED') return rendered('לא שלחתי פקודה לג׳סיקה.');
       if (code === 'ACTION_SCOPE_UNCONFIRMED') return rendered('לא שלחתי פקודה לג׳סיקה. אפשר לשלוח הוראה מפורשת עם הפעולה, היעד וכל התנאים?');
-      if (code === 'CONSTRAINT_UNSUPPORTED') return rendered('לא ניתן לבצע את הניקוי עם כל התנאים שביקשת. לא שלחתי פקודה לג׳סיקה.');
+      if (code === 'CONSTRAINT_UNSUPPORTED') return rendered('לא ניתן לבצע את הניקוי עם כל התנאים שביקשת. לא שלחתי פקודה לג׳סיקה. אם מתאים לך ניקוי בהגדרות הקיימות, אפשר לשלוח בקשה מלאה חדשה עם פעולת הניקוי ושם החדר המדויק.');
       if (code === 'CAPABILITY_UNSUPPORTED') return rendered('הפעולה שביקשת לא זמינה כרגע. לא שלחתי פקודה.');
     }
     if (value.executionMode === 'agentic' && value.outcome.status === 'clarification_required' && value.operation === 'clean' && value.pendingContext &&
@@ -117,7 +121,7 @@ export function renderJessicaDomainResult(raw: AnyDomainResult, options: { langu
       const data = readDomainFactsData(value.facts.data).value;
       if (plain(data) && typeof data.question === 'string' && Array.isArray(data.candidates) && data.candidates.length &&
           data.candidates.every(item => plain(item) && validRoomLabel(item.label)) &&
-          [false,true].some(constrained => data.question === renderRoomQuestion(data.candidates, constrained)))
+          data.question === renderRoomQuestion(data.candidates))
         return rendered(data.question, value.pendingContext);
     }
   }
@@ -266,13 +270,13 @@ function cleaningStart(data: ActionData, labels: unknown) {
 }
 /** The deterministic action entry supplies domain-validated start facts only. */
 function roomQuestion(choices: {label: string}[]) {
-  return 'לא זיהיתי את החדר בוודאות. אפשר לשלוח בקשה מלאה עם שם מהרשימה? ' +
+  return 'לא זיהיתי את החדר בוודאות. אפשר לשלוח בקשה מלאה חדשה עם הפעולה ושם חדר מהרשימה? ' +
     choices.map(item => item.label).join(', ') + '.';
 }
-export function renderRoomQuestion(choices: unknown, constrained: boolean) {
+export function renderRoomQuestion(choices: unknown) {
   if (!Array.isArray(choices) || !choices.length || !choices.every(item => plain(item) && validRoomLabel(item.label)))
     throw new Error('jessica_room_candidates_invalid');
-  return (constrained ? 'לא ניתן לבצע את הניקוי עם כל התנאים שביקשת. ' : '') + 'לא שלחתי פקודה. ' + roomQuestion(choices);
+  return 'לא שלחתי פקודה. ' + roomQuestion(choices);
 }
 export function renderJessicaStartText(value: import('./results.js').Result, roomLabels: unknown = []): string {
   if (value.error?.sideEffects === 'none') {
