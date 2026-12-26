@@ -187,6 +187,7 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
   type Child = {agentId:string;runId:string;sessionKey:string;sessionId:string};
   const runs: string[] = [];
   let childReply: ChildReply | undefined, original: string, observerUnavailable = false;
+  let taskResult: Observed;
   let format: unknown;
   let runEmbeddedAgent: (params: Child & {prompt:string; requesterDelegation:Fields;sessionPersistence:string;
     streamParams?: { responseFormat?: unknown }}) => Promise<void>;
@@ -491,6 +492,7 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
       if (outcome === 'tool-error') await assert.rejects(execute(), /offline state unavailable/);
       else {
         const raw = await execute();
+        taskResult = raw.details;
         if (childReply) {
           assert.equal(raw.details.executionMode,observerUnavailable ? 'deterministic' : 'agentic');
           if (raw.details.operation === 'clean')
@@ -610,7 +612,7 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
   }
   return { state:()=>createOperationState(createNativeJessicaState(api.runtime.state as unknown as OpenClawPluginApi['runtime']['state'],
       {signal:lifetime.signal,assertCurrent(){lifetime.signal.throwIfAborted();}})),
-    start, reply, runs, get format() { return format; }, child(value:ChildReply) { childReply=value; }, disableObserver() { observerUnavailable=true; },
+    start, reply, runs, get taskResult() { return taskResult; }, get format() { return format; }, child(value:ChildReply) { childReply=value; }, disableObserver() { observerUnavailable=true; },
     async observation(fields:Fields) { nextResult=Promise.withResolvers(); progress(fields); return nextResult.promise; },
     progress, activeTask, dispatched, progressMinute, terminal, event, stateFrame, repeatDock, get restores() { return restores; }, retouch() { wetAt = iso(); }, sessions, taskFrame, serviceFrame, get messages() { return messages(); }, lookup, controls, publish, calls, serviceFailures,
     ha, get statusReads() { return statusReads; },
@@ -663,17 +665,41 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
 
 // Replay the two original TaskEnvelope texts and the blind Hebrew model's
 // reports. A free fixture can verify a start. A second request cannot take over.
-test('semantic recovery of an ambiguous WhatsApp request keeps ambiguity and wetness constraints', async t => {
+test('semantic recovery cannot open a room-only continuation for unsupported cleaning constraints', async t => {
   const peer = '+12025550204';
   const f = await setup(t,{expectedPeer:peer});
   f.controls.dockFields = profileFixture().attrs;
   f.child(proposal('rooms','clean','clarify_room',['directive',"לשח את ג'סיקה לנקות את"],
     ['unresolved','השרותים'],['constraint','בשטיפה'],['constraint','22']));
   const answer = await f.reply('ambiguous-input',"לשח את ג'סיקה לנקות את השרותים בשטיפה 22",'none',peer);
-  assert.match(answer.text,/התנאים.*לא שלחתי.*בקשה מלאה.*שירותי אורחים/);
+  assert.equal(f.taskResult.outcome.status,'failure');
+  assert.equal(f.taskResult.failures.domain?.code,'CONSTRAINT_UNSUPPORTED');
+  assert.equal(f.taskResult.pendingContext,null);
+  assert.match(answer.text,/התנאים.*לא שלחתי.*בקשה מלאה/);
   assert.deepEqual(f.dispatched,[]);
   assert.equal(f.runs.length,1);
   await assert.rejects(f.lookup('device:jessica-vacuum'),/missing native state row/);
+});
+test('a selected room clarification without history needs a new instruction and never inherits a target', async t => {
+  const f = await setup(t);
+  f.controls.dockFields = profileFixture().attrs;
+  f.child(proposal('rooms','clean','clarify_room',['directive','נקה'],['unresolved','השירותים']));
+  const question = await f.reply('unclear-room','נקה השירותים','none');
+  assert.match(question.text,/בקשה מלאה.*שירותי אורחים/);
+  const pending = f.taskResult.pendingContext;
+  assert(pending && plain(pending.value));
+  f.controls.pending = { schemaVersion:1, domain:'jessica-vacuum', binding:pending.binding,
+    clarificationId:pending.value.clarificationId };
+  const answer = await f.reply('selected-room',"שירותי אורחים שלח את ג'סיקה",'none');
+  assert.match(answer.text,/הבקשה הקודמת.*לא שלחתי.*בקשה מלאה/);
+  assert.equal(f.taskResult.executionMode,'deterministic');
+  assert.equal(f.taskResult.pendingContext,null);
+  assert.deepEqual(f.dispatched,[]);
+  delete f.controls.pending;
+  assert.equal((await f.reply('fresh-clean','נקה שירותי אורחים','verified')).text,startText);
+  assert.equal(f.sessions[0]?.segment,10);
+  assert.equal(f.runs.length,1);
+  assert.deepEqual(f.dispatched,['clean']);
 });
 test('semantic recovery of a misspelled WhatsApp directive respects an existing owner', async t => {
   const f = await setup(t);

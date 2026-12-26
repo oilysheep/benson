@@ -14,7 +14,7 @@ import { validateTaskEnvelope } from '../../../integrations/openclaw/benson-rout
 import { readDomainFactsData, withDomainPending, validateDomainResultEnvelope } from '../../../integrations/openclaw/benson-routing/core/domain-result.js';
 import { createNoRunDomainResult, NATIVE_READ_OUTCOME_VERSION, RESPONSE_CONTRACT_VERSION } from '../../../integrations/openclaw/benson-routing/core/envelope.js';
 import { controlReadResponse, controlActionResponse, controlNotificationResponse } from '../../../integrations/openclaw/benson-routing/core/response-control.js';
-import { renderJessicaReadText, renderJessicaStartText, renderJessicaCompletionText, renderJessicaWarning, renderRoomQuestion, interpretationUnavailable, startRoomLabels } from './presentation.js';
+import { renderJessicaReadText, renderJessicaStartText, renderJessicaCompletionText, renderJessicaWarning, renderRoomQuestion, interpretationUnavailable, previousRequestUnavailable, startRoomLabels } from './presentation.js';
 import { validateResult, type Observation, type Result } from './results.js';
 import { changedFields } from './verification.js';
 import { IdentitySchema, parseExecuteRequest, type Preferences, type RoomProfile, type ExecuteRequest } from './schemas.js';
@@ -223,8 +223,8 @@ function resolveJessicaMeaning(result: AnyDomainResult, witness: Result, source:
   if (decision === 'read' && operation === read.operation) return finish(read);
   if (decision === 'no_action') return reject('NO_ACTION_REQUESTED');
   if (decision === 'unsupported') return reject('CAPABILITY_UNSUPPORTED');
-  const constrained = parts.some(p => p.role === 'constraint');
-  if (constrained && decision !== 'clarify_room') return reject('CONSTRAINT_UNSUPPORTED');
+  // A room-only answer cannot satisfy or discard an unsupported constraint.
+  if (parts.some(p => p.role === 'constraint')) return reject('CONSTRAINT_UNSUPPORTED');
   const references = parts.filter(p => p.role === 'room').map(p => p.text);
   const unresolved = parts.filter(p => p.role === 'unresolved');
   if (conversation.kind !== 'direct' || parts.filter(p => p.role === 'directive').length !== 1)
@@ -251,7 +251,7 @@ function resolveJessicaMeaning(result: AnyDomainResult, witness: Result, source:
     const expiresAt = new Date(now.getTime() + 30 * 60_000).toISOString();
     const clarificationId = createHash('sha256').update(current.entryId!).digest('hex');
     return finish({ schemaVersion: '1', domain: 'jessica-vacuum', operation, status: 'clarification_required',
-      verified: false, error: null, warnings: [], data: { question: renderRoomQuestion(candidates, constrained), candidates },
+      verified: false, error: null, warnings: [], data: { question: renderRoomQuestion(candidates), candidates },
       pendingContext: { version: '1', clarificationId, expiresAt } });
   }
   if (decision !== 'request' || unresolved.length || !references.length ||
@@ -292,7 +292,10 @@ export function selectJessicaMode(task: TaskEnvelope, config: unknown) {
 export function jessicaReasoningRequired(callId: string, subject: string, task: TaskEnvelope,
   assertCurrent: () => void, clock: () => Date) {
   const domain = 'jessica-vacuum';
-  const error = { code: 'JESSICA_INTERPRETATION_UNAVAILABLE', message: 'Domain Run unavailable before launch', retryable: false };
+  const continuation = task.version === 2 && task.pending !== null;
+  const error = continuation
+    ? { code: 'ACTION_SCOPE_UNCONFIRMED', message: 'Previous request could not be verified', retryable: false }
+    : { code: 'JESSICA_INTERPRETATION_UNAVAILABLE', message: 'Domain Run unavailable before launch', retryable: false };
   const controller = createSourceAdmissionController({ invocation: { callId, domain, subject }, assertCurrent,
     now: () => clock().getTime(), assertDomainOutcome(outcome) {
       if (outcome.evidence.facts !== null || !(outcome.disposition === 'reasoning-required' ||
@@ -307,7 +310,8 @@ export function jessicaReasoningRequired(callId: string, subject: string, task: 
   if (outcome.schemaVersion !== 2) fail('jessica_reasoning_disposition');
   return { reasoning: outcome, unavailableBeforeLaunch() {
     const response = controlReadResponse({ ...outcome, disposition:'failed', error }, { controller, admission,
-      renderOutcome: () => ({ schemaVersion: RESPONSE_CONTRACT_VERSION, message: interpretationUnavailable }) });
+      renderOutcome: () => ({ schemaVersion: RESPONSE_CONTRACT_VERSION,
+        message: continuation ? previousRequestUnavailable : interpretationUnavailable }) });
     return createNoRunDomainResult(response, { controller, admission, language:'he', normalizeFacts: () => ({
       domain, domainSchemaVersion:'1', operation:null, status:'failure', verified:false, verificationScope:[], data:null,
       warnings:[], error:{ code:error.code, sideEffects:'none' }, effects:[], uncertainty:[], pendingContext:null }) });
