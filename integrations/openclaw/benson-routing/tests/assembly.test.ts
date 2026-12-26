@@ -152,6 +152,31 @@ for (const delta of [{ Provider: 'foreign' }, { Surface: 'foreign' }, { AccountI
     const h = host(); assert.throws(() => h.turn('request', '+15550000001', delta)); h.dispose();
   });
 }
+test('a private captionless WhatsApp image settles without Main or a reply and leaves the next request usable', async () => {
+  const h = host(), signal = new AbortController().signal;
+  const media = { label: 'WhatsApp media', source: 'whatsapp', type: 'media', payload: { kind: 'image', contentType: 'image/jpeg' } };
+  const image = { RawBody: '', ChannelStructuredContext: [media] };
+  const turn = h.turn('image', undefined, image);
+  const handoff = (ctx: unknown) => Object.freeze({ ctx, abortSignal: signal });
+  let calls = 0;
+  const main = async () => { calls++; h.hook('agent_end', { success: true }, runContext); return payload(); };
+  assert.equal(await turn.controller.resolve(main, handoff({ ...turn.ctx })), undefined);
+  assert.equal(turn.controller.beforeNativeDeliver(payload(), { kind: 'final' }), null);
+  assert.equal(calls, 0);
+
+  const audio = [{ ...media, payload: { kind: 'audio', contentType: 'audio/ogg' } }];
+  assert.throws(() => h.turn('voice', undefined, { RawBody: '', ChannelStructuredContext: audio }));
+  assert.throws(() => h.turn('untrusted', '+15550000003', image));
+  const changed = h.turn('changed', undefined, image);
+  await assert.rejects(changed.controller.resolve(main, handoff({ ...changed.ctx, ChannelStructuredContext: audio })));
+  assert.equal(calls, 0);
+  for (const [id, delta] of [['text', {}], ['caption', { ...image, RawBody: 'בדיקה' }], ['voice', { ChannelStructuredContext: audio }]] as const) {
+    const next = h.turn(id, undefined, delta);
+    await next.controller.resolve(main, handoff({ ...next.ctx }));
+  }
+  assert.equal(calls, 3);
+  h.dispose();
+});
 for (const failure of ['oversized', 'source-changed', 'foreign-final', 'pre-aborted', 'disposed', 'replaced'] as const) {
   test(`Request admission fails closed before the native Main resolver: ${failure}`, async () => {
     const h = host();

@@ -296,7 +296,9 @@ export function registerResponseController(api: ResponseHost, identities: Identi
           const nativeSignal = raw.abortSignal;
           started = true; handoff = { ctx: raw.ctx, abortSignal: nativeSignal };
           try {
-            request.admit(raw.ctx); current();
+            // A normal empty resolver result lets native ingress settle without a Run or reply.
+            if (request.admit(raw.ctx) === null) return undefined;
+            current();
             registryDiagnostics(api, 'before_main', diagnosticRegistrationOwner);
             return await scope.run(turn, async () => {
               const prepared = await response.resolveNativeCandidate({ resolve, signal: nativeSignal,
