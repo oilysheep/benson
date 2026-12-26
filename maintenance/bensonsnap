@@ -1,352 +1,352 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
-TS="$(date +%Y%m%d-%H%M%S)"
-OUT_DIR="$HOME/projects/benson/output/context"
-OUT="$OUT_DIR/benson-context-$TS.md"
+ROOT="$HOME/projects/benson"
+OUT_DIR="${BENSONSNAP_OUT_DIR:-$ROOT/output/context}"
+PREVIEW="${BENSONSNAP_PREVIEW:-0}"
 
 mkdir -p "$OUT_DIR"
+OUT="$OUT_DIR/benson-context-$(date +%Y%m%d-%H%M%S).md"
+TMP="$(mktemp "$OUT_DIR/.snapshot.XXXXXX")"
+trap 'rm -f -- "$TMP"' EXIT
+
+HEAD_SHA="$(git -C "$ROOT" rev-parse HEAD)"
 
 section() {
-  echo
-  echo "## $1"
-  echo
+    printf '\n## %s\n\n' "$1"
 }
 
-subsection() {
-  echo
-  echo "### $1"
-  echo
-}
 
-is_sensitive_path() {
-  local p="$1"
-  case "$p" in
-    *secrets*|*Secrets*|*credential*|*Credential*|*credentials*|*Credentials*|*token*|*Token*|*auth*|*Auth*|*password*|*Password*|*.env|*.pem|*.key|*.crt|*.p12)
-      return 0
-      ;;
-    *)
-      return 1
-      ;;
-  esac
-}
+native_summary() {
+    local KIND="$1"
+    shift
 
-is_backup_or_temp_path() {
-  local p="$1"
-  case "$p" in
-    *.bak|*.bak-*|*.old|*~|*.tmp|*.swp|*.swo|*.orig|*.rej|*.pid|.DS_Store)
-      return 0
-      ;;
-    *)
-      return 1
-      ;;
-  esac
-}
+    if ! HELP="$(timeout 8s openclaw "$@" --help 2>/dev/null)" ||
+       ! grep -q -- '--json' <<< "$HELP"; then
+        echo "$KIND native JSON status: UNKNOWN_OR_UNSUPPORTED"
+        return 0
+    fi
 
-is_media_or_binary_path() {
-  local p="$1"
-  case "$p" in
-    *.png|*.PNG|*.jpg|*.JPG|*.jpeg|*.JPEG|*.webp|*.WEBP|*.gif|*.GIF|*.svg|*.SVG|*.pdf|*.PDF|*.mp4|*.MP4|*.mov|*.MOV|*.mp3|*.MP3|*.wav|*.WAV|*.zip|*.tar|*.gz|*.tgz|*.sqlite|*.db)
-      return 0
-      ;;
-    *)
-      return 1
-      ;;
-  esac
-}
+    if ! timeout 15s openclaw "$@" --json 2>/dev/null |
+        node -e '
+            const fs = require("fs");
+            const kind = process.argv[1];
 
-redact_stream() {
-  sed -E \
-    -e 's/sk-[A-Za-z0-9_-]{8,}/[REDACTED_SK]/g' \
-    -e 's/(Bearer[[:space:]]+)[A-Za-z0-9._-]+/\1[REDACTED]/g' \
-    -e 's/ya29\.[A-Za-z0-9._-]+/[REDACTED_GOOGLE_ACCESS_TOKEN]/g' \
-    -e 's/GOCSPX-[A-Za-z0-9_-]+/[REDACTED_GOOGLE_CLIENT_SECRET]/g' \
-    -e 's/"apiKey"[[:space:]]*:[[:space:]]*"[^"]+"/"apiKey": "[REDACTED]"/g' \
-    -e 's/"api_key"[[:space:]]*:[[:space:]]*"[^"]+"/"api_key": "[REDACTED]"/g' \
-    -e 's/"access_token"[[:space:]]*:[[:space:]]*"[^"]+"/"access_token": "[REDACTED]"/g' \
-    -e 's/"refresh_token"[[:space:]]*:[[:space:]]*"[^"]+"/"refresh_token": "[REDACTED]"/g' \
-    -e 's/"client_secret"[[:space:]]*:[[:space:]]*"[^"]+"/"client_secret": "[REDACTED]"/g' \
-    -e 's/"token"[[:space:]]*:[[:space:]]*"[^"]+"/"token": "[REDACTED]"/g' \
-    -e 's/"password"[[:space:]]*:[[:space:]]*"[^"]+"/"password": "[REDACTED]"/g'
-}
+            try {
+                const d = JSON.parse(fs.readFileSync(0, "utf8"));
 
-safe_cat() {
-  local f="$1"
+                if (kind === "agents") {
+                    const list = Array.isArray(d) ? d : d.agents;
+                    if (!Array.isArray(list)) process.exit(1);
 
-  [ -f "$f" ] || return 0
+                    for (const id of [
+                        "main", "jessica-vacuum", "reminder-service"
+                    ]) {
+                        const a = list.find(
+                            x => x?.id === id || x?.agentId === id
+                        );
 
-  if is_sensitive_path "$f"; then
-    echo "- skipped sensitive-like file: $f"
-    return 0
-  fi
+                        if (!a) {
+                            console.log(id + ": not listed");
+                            continue;
+                        }
 
-  if is_backup_or_temp_path "$f"; then
-    echo "- skipped backup/temp file: $f"
-    return 0
-  fi
+                        const m = typeof a.model === "string"
+                            ? a.model : a.model?.primary;
 
-  if is_media_or_binary_path "$f"; then
-    echo "- skipped media/binary/generated file: $f"
-    return 0
-  fi
+                        const safe = typeof m === "string" &&
+                            /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.:@+-]+$/.test(m)
+                            ? m : "UNKNOWN";
 
-  local size
-  size="$(wc -c < "$f" 2>/dev/null || echo 0)"
+                        console.log(id + ": listed; reported model=" + safe);
+                    }
+                } else {
+                    let accounts = d.channelAccounts?.whatsapp;
 
-  if [ "$size" -gt 100000 ]; then
-    echo "- skipped large file: $f ($size bytes)"
-    return 0
-  fi
+                    if (!Array.isArray(accounts)) {
+                        const c = d.channels?.whatsapp;
+                        if (c && typeof c === "object" && !Array.isArray(c))
+                            accounts = [c];
+                    }
 
-  subsection "$f"
-  redact_stream < "$f" | sed -n '1,260p'
-}
+                    if (!Array.isArray(accounts)) process.exit(1);
 
-safe_find_tree() {
-  local root="$1"
-  local depth="${2:-5}"
+                    console.log("WhatsApp reported accounts: " +
+                        accounts.length);
 
-  if [ ! -e "$root" ]; then
-    echo "$root not found"
-    return 0
-  fi
+                    for (const k of [
+                        "configured", "linked", "running", "connected"
+                    ]) {
+                        const known = accounts.filter(
+                            a => typeof a?.[k] === "boolean"
+                        );
 
-  find "$root" -maxdepth "$depth" \
-    \( -path "*/secrets" \
-    -o -path "*/secrets/*" \
-    -o -path "*/credentials" \
-    -o -path "*/credentials/*" \
-    -o -path "*/sessions" \
-    -o -path "*/sessions/*" \
-    -o -path "*/extensions/whatsapp" \
-    -o -path "*/extensions/whatsapp/*" \
-    -o -path "*/media" \
-    -o -path "*/media/*" \
-    -o -path "*/backups" \
-    -o -path "*/backups/*" \
-    -o -path "*/node_modules" \
-    -o -path "*/node_modules/*" \
-    -o -path "*/.git" \
-    -o -path "*/.git/*" \
-    -o -path "*/output" \
-    -o -path "*/output/*" \
-    -o -path "*/logs" \
-    -o -path "*/logs/*" \
-    -o -path "*/dist" \
-    -o -path "*/dist/*" \
-    -o -path "*/build" \
-    -o -path "*/build/*" \
-    -o -path "*/target" \
-    -o -path "*/target/*" \
-    -o -path "*/coverage" \
-    -o -path "*/coverage/*" \
-    -o -path "*/.cache" \
-    -o -path "*/.cache/*" \
-    -o -path "*/__pycache__" \
-    -o -path "*/__pycache__/*" \) -prune -o \
-    -print \
-  | grep -Eiv '(^|/)(media|backups|assets)(/|$)|cleaning-reports|maps/source|\.bak|\.old|~$|\.tmp$|\.swp$|\.swo$|\.orig$|\.rej$|\.pid$|\.(png|jpg|jpeg|webp|gif|svg|pdf|mp4|mov|mp3|wav|zip|tar|gz|tgz|sqlite|db)(\.|$)' \
-  | sort
-}
-
-safe_source_find() {
-  local root="$1"
-
-  [ -d "$root" ] || return 0
-
-  find "$root" -type f \
-    ! -path "*/secrets/*" \
-    ! -path "*/credentials/*" \
-    ! -path "*/sessions/*" \
-    ! -path "*/extensions/whatsapp/*" \
-    ! -path "*/media/*" \
-    ! -path "*/backups/*" \
-    ! -path "*/assets/*" \
-    ! -path "*/cleaning-reports/*" \
-    ! -path "*/maps/source/*" \
-    ! -path "*/node_modules/*" \
-    ! -path "*/.git/*" \
-    ! -path "*/output/*" \
-    ! -path "*/logs/*" \
-    ! -path "*/dist/*" \
-    ! -path "*/build/*" \
-    ! -path "*/target/*" \
-    ! -path "*/coverage/*" \
-    ! -path "*/.cache/*" \
-    ! -path "*/__pycache__/*" \
-    ! -iname "*.bak*" \
-    ! -iname "*.old*" \
-    ! -name "*~" \
-    ! -name "*.tmp" \
-    ! -name "*.swp" \
-    ! -name "*.swo" \
-    ! -iname "*.png*" \
-    ! -iname "*.jpg*" \
-    ! -iname "*.jpeg*" \
-    ! -iname "*.webp*" \
-    ! -iname "*.gif*" \
-    ! -iname "*.svg*" \
-    ! -iname "*.pdf*" \
-    ! -name "*.mp4" \
-    ! -name "*.mov" \
-    ! -name "*.mp3" \
-    ! -name "*.wav" \
-    ! -name "*.zip" \
-    ! -name "*.tar" \
-    ! -name "*.gz" \
-    ! -name "*.tgz" \
-    ! -name "*.sqlite" \
-    ! -name "*.db" \
-    | sort
+                        console.log(k + ": true=" +
+                            known.filter(a => a[k]).length +
+                            " known=" + known.length);
+                    }
+                }
+            } catch {
+                process.exit(1);
+            }
+        ' "$KIND"
+    then
+        echo "$KIND native status: UNKNOWN"
+    fi
 }
 
 {
-  echo "# Benson / OpenClaw System Snapshot"
-  echo
-  echo "Generated: $(date)"
-  echo "Host: $(hostname)"
-  echo "User: $(whoami)"
-  echo
-  echo "Purpose: provide ChatGPT Project with a safe, current map of Benson/OpenClaw."
-  echo
+    echo "# Benson / OpenClaw Runtime Snapshot"
+    echo "Generated: $(date --iso-8601=seconds)"
+    echo "Preview: $PREVIEW"
+    echo "Repository: https://github.com/oilysheep/benson"
 
-  section "OpenClaw version"
-  openclaw --version 2>/dev/null || echo "openclaw --version failed"
+    section "Source identity"
 
-  section "OpenClaw models"
-  openclaw models list 2>/dev/null || echo "openclaw models list failed"
+    echo "Source HEAD: $HEAD_SHA"
+    echo "Branch: $(git -C "$ROOT" branch --show-current)"
+    echo "Cached upstream: $(git -C "$ROOT" rev-parse --verify '@{upstream}' 2>/dev/null || echo UNKNOWN)"
 
-  section "OpenClaw cron jobs"
-  openclaw cron list --json 2>/dev/null | redact_stream || echo "openclaw cron list failed or unavailable"
+    if STATUS="$(GIT_OPTIONAL_LOCKS=0 git -C "$ROOT" status --porcelain --untracked-files=normal)"; then
+        printf '%s\n' "$STATUS" | awk '
+            /^.. / {
+                if (substr($0,1,2) == "??") u++
+                else t++
+            }
+            END {
+                printf "Tracked changed entries: %d\n", t
+                printf "Untracked entries: %d\n", u
+            }
+        '
+    else
+        echo "Working tree status: UNKNOWN"
+    fi
 
-  section "Core ~/.openclaw tree"
-  safe_find_tree "$HOME/.openclaw" 5
+    echo "Production deployed revision: UNKNOWN"
+    echo "Source HEAD does not prove deployed runtime identity."
 
-  section "Benson project tree"
-  safe_find_tree "$HOME/projects/benson" 7
+    section "Local source fingerprints"
 
-  section "Skills tree"
-  safe_find_tree "$HOME/projects/benson/skills" 8
+    echo "Generator SHA256: $(sha256sum "$0" | cut -d' ' -f1)"
 
-  section "Channels tree"
-  safe_find_tree "$HOME/projects/benson/channels" 5
+    for REL in \
+        AGENTS.md \
+        agents/jessica-vacuum/AGENTS.md \
+        agents/reminder-service/AGENTS.md \
+        integrations/openclaw/benson-routing/src/index.ts \
+        integrations/openclaw/plugins/benson-jessica-tool/src/index.ts \
+        integrations/openclaw/plugins/benson-reminder-tool/src/index.ts \
+        maintenance/bensonsnap
+    do
+        if [ -f "$ROOT/$REL" ]; then
+            BLOB="$(git -C "$ROOT" hash-object --no-filters "$ROOT/$REL")"
+            EXPECTED="$(git -C "$ROOT" rev-parse --verify "$HEAD_SHA:$REL" 2>/dev/null || true)"
 
-  section "External Benson tools tree: ~/bin"
-  if [ -d "$HOME/bin" ]; then
-    find "$HOME/bin" -maxdepth 1 -type f \
-      ! -name "*.bak" \
-      ! -name "*.bak-*" \
-      ! -name "*.old" \
-      ! -name "*~" \
-      ! -name "*.tmp" \
-      -printf "%p\t%k KB\t%TY-%Tm-%Td %TH:%TM\n" | sort
-  else
-    echo "$HOME/bin not found"
-  fi
+            if [ "$BLOB" = "$EXPECTED" ]; then
+                echo "$REL: MATCHES_HEAD ($BLOB)"
+            else
+                echo "$REL: LOCAL_DIFFERENCE_OR_UNTRACKED ($BLOB)"
+            fi
+        else
+            echo "$REL: MISSING"
+        fi
+    done
 
-  section "External Benson tools contents: ~/bin"
-  if [ -d "$HOME/bin" ]; then
-    find "$HOME/bin" -maxdepth 1 -type f \
-      ! -name "*.bak" \
-      ! -name "*.bak-*" \
-      ! -name "*.old" \
-      ! -name "*~" \
-      ! -name "*.tmp" \
-      | sort | while read -r f; do
-        safe_cat "$f"
-      done
-  fi
+    echo "Source fingerprints do not prove loaded runtime identity."
 
-  section "Relevant /usr/local/bin tools"
-  if [ -d "/usr/local/bin" ]; then
-    find /usr/local/bin -maxdepth 1 -type f \
-      \( -iname "*benson*" \
-      -o -iname "*openclaw*" \
-      -o -iname "*jessica*" \
-      -o -iname "*jesica*" \
-      -o -iname "*dreame*" \
-      -o -iname "*vacuum*" \
-      -o -iname "*boiler*" \
-      -o -iname "*home*" \
-      -o -iname "*ha*" \) \
-      ! -name "*.bak" \
-      ! -name "*.old" \
-      ! -name "*~" \
-      ! -name "*.tmp" \
-      -printf "%p\t%k KB\t%TY-%Tm-%Td %TH:%TM\n" | sort
-  else
-    echo "/usr/local/bin not found"
-  fi
+    section "Local runtime footprint"
 
-  section "Relevant /usr/local/bin contents"
-  if [ -d "/usr/local/bin" ]; then
-    find /usr/local/bin -maxdepth 1 -type f \
-      \( -iname "*benson*" \
-      -o -iname "*openclaw*" \
-      -o -iname "*jessica*" \
-      -o -iname "*jesica*" \
-      -o -iname "*dreame*" \
-      -o -iname "*vacuum*" \
-      -o -iname "*boiler*" \
-      -o -iname "*home*" \
-      -o -iname "*ha*" \) \
-      ! -name "*.bak" \
-      ! -name "*.old" \
-      ! -name "*~" \
-      ! -name "*.tmp" \
-      | sort | while read -r f; do
-        safe_cat "$f"
-      done
-  fi
+    for P in \
+        "$HOME/.openclaw/openclaw.json" \
+        "$HOME/.openclaw/agents/main" \
+        "$HOME/.openclaw/agents/jessica-vacuum" \
+        "$HOME/.openclaw/agents/reminder-service" \
+        "$ROOT/main" \
+        "$ROOT/agents/jessica-vacuum" \
+        "$ROOT/agents/reminder-service"
+    do
+        if [ -e "$P" ]; then
+            echo "PRESENT: $P"
+        else
+            echo "NOT FOUND: $P"
+        fi
+    done
 
-  section "Instruction / memory files"
-  for f in \
-    "$HOME/projects/benson/AGENTS.md" \
-    "$HOME/projects/benson/SOUL.md" \
-    "$HOME/projects/benson/USER.md" \
-    "$HOME/projects/benson/MEMORY.md" \
-    "$HOME/projects/benson/TOOLS.md" \
-    "$HOME/projects/benson/CLAUDE.md" \
-    "$HOME/projects/benson/README.md"
-  do
-    safe_cat "$f"
-  done
+    section "Configured agents and integrations"
 
-  section "Skill source file contents"
-  safe_source_find "$HOME/projects/benson/skills" | while read -r f; do
-    safe_cat "$f"
-  done
+    if ! node - "$HOME/.openclaw/openclaw.json" 2>/dev/null <<'NODE'
+const fs = require('fs');
+const c = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 
-  section "Generated artifact summary"
-  if [ -d "$HOME/projects/benson/output" ]; then
-    echo "workspace/output exists but content is excluded."
-    echo
-    echo "Top-level output directories:"
-    find "$HOME/projects/benson/output" -maxdepth 2 -type d | sort | sed -n '1,120p'
-    echo
-    echo "Output total size:"
-    du -sh "$HOME/projects/benson/output" 2>/dev/null || true
-  else
-    echo "workspace/output not found"
-  fi
+function modelId(m) {
+    const x = typeof m === "string" ? m : m?.primary;
+    return typeof x === "string" &&
+        /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.:@+-]+$/.test(x)
+        ? x : "UNKNOWN";
+}
 
-  section "Safety exclusions"
-  echo "This snapshot intentionally excludes or redacts:"
-  echo "- ~/.openclaw/secrets"
-  echo "- ~/.openclaw/credentials"
-  echo "- ~/.openclaw/agents/main/sessions"
-  echo "- ~/.openclaw/extensions/whatsapp"
-  echo "- auth/token/credential/secret/password-like files"
-  echo "- .env, *.pem, *.key, *.crt, *.p12"
-  echo "- node_modules, dist, build, target, coverage, .cache, __pycache__"
-  echo "- .git"
-  echo "- output and logs contents"
-  echo "- media/generated files: png, jpg, jpeg, webp, gif, svg, pdf, mp4, mov, mp3, wav"
-  echo "- archives/dbs: zip, tar, gz, tgz, sqlite, db"
-  echo "- backup/temp files: *.bak, *.bak-*, *.old, *~, *.tmp, *.swp, *.swo"
-  echo "- files larger than 100KB"
-  echo "- API keys, bearer tokens, Google access tokens, refresh tokens, client secrets, passwords"
+console.log("Configured default model: " +
+    modelId(c.agents?.defaults?.model));
 
-} > "$OUT"
+for (const id of ['main', 'jessica-vacuum', 'reminder-service']) {
+    const agents = c.agents?.list;
+    const entry = Array.isArray(agents)
+        ? agents.find(a => a.id === id) : undefined;
+    console.log(id + " explicit model: " + modelId(entry?.model));
+    console.log(
+        id + ': ' +
+        (Array.isArray(agents)
+            ? agents.some(a => a.id === id) ? 'configured' : 'not explicitly listed'
+            : 'UNKNOWN')
+    );
+}
 
+for (const id of ['benson-routing', 'benson-jessica-tool', 'benson-reminder-tool']) {
+    const entry = c.plugins?.entries?.[id];
+    console.log(
+        id + ': ' +
+        (typeof entry?.enabled === 'boolean'
+            ? String(entry.enabled)
+            : 'UNKNOWN')
+    );
+}
+
+const wa = c.channels?.whatsapp?.enabled;
+console.log('WhatsApp configured enabled: ' +
+    (typeof wa === 'boolean' ? String(wa) : 'UNKNOWN'));
+NODE
+    then
+        echo "Configuration projection: UNKNOWN"
+    fi
+
+    echo "Configuration does not prove runtime loading or connectivity."
+
+    section "Runtime observations"
+
+    if [ "$PREVIEW" = "1" ]; then
+        echo "SKIPPED: live probes disabled in preview mode."
+    else
+        echo "Installed OpenClaw:"
+        timeout 15s openclaw --version 2>/dev/null || echo UNKNOWN
+
+        echo "Gateway service state:"
+        STATE="$(timeout 5s systemctl --user is-active openclaw-gateway.service 2>/dev/null || true)"
+        case "$STATE" in
+            active|inactive|failed|activating|deactivating|reloading)
+                echo "$STATE"
+                ;;
+            *)
+                echo UNKNOWN
+                ;;
+        esac
+
+        echo "Available models:"
+        if MODELS="$(timeout 20s openclaw models list 2>/dev/null | awk '
+            $1 ~ /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.:@+-]+$/ {
+                tags = $NF
+                if (tags != "-" && tags !~ /^(default|configured|fallback(#[0-9]+)?)(,(default|configured|fallback(#[0-9]+)?))*$/)
+                    tags = "UNKNOWN"
+                print $1 " tags=" tags
+                n++
+            }
+            END { if (!n) exit 1 }
+        ')"; then
+            printf '%s\n' "$MODELS"
+        else
+            echo UNKNOWN
+        fi
+
+        echo "Cron summary:"
+        if ! timeout 15s openclaw cron list --json 2>/dev/null |
+            node -e '
+                const fs = require("fs");
+                try {
+                    const d = JSON.parse(fs.readFileSync(0, "utf8"));
+                    if (!Array.isArray(d.jobs)) process.exit(1);
+                    console.log("Returned jobs: " + d.jobs.length);
+                    console.log("Enabled returned jobs: " +
+                        d.jobs.filter(j => j.enabled === true).length);
+                    if (Number.isInteger(d.total))
+                        console.log("Total jobs: " + d.total);
+                } catch {
+                    process.exit(1);
+                }
+            '
+        then
+            echo UNKNOWN
+        fi
+        echo "Native agent inventory:"
+        native_summary agents agents list
+
+        echo "WhatsApp reported status (no active probe):"
+        native_summary whatsapp channels status
+
+    fi
+
+    section "Local maintenance tools"
+
+    for P in \
+        "$HOME/bin/bensonsnap" \
+        "$HOME/bin/bensonav" \
+        "$HOME/bin/bensonrel" \
+        "$HOME/bin/codex-vscode-clean" \
+        "/usr/local/bin/boiler"
+    do
+        if [ -f "$P" ]; then
+            printf '%s: ' "$P"
+            stat -Lc '%s bytes; modified %y' "$P"
+        fi
+    done
+
+    section "Operational evidence reference"
+
+    EVIDENCE="${BENSONSNAP_EVIDENCE:-}"
+
+    if [[ "$EVIDENCE" =~ ^\.checkpoints/[A-Za-z0-9._/-]+/(READINESS|ACCEPTANCE|HANDOFF)\.md$ ]]; then
+
+        REAL="$(realpath -e "$ROOT/$EVIDENCE" 2>/dev/null || true)"
+
+        case "$REAL" in
+            "$ROOT"/.checkpoints/*)
+                if [ -f "$REAL" ] && [ "$(stat -c %s "$REAL")" -le 1048576 ]; then
+                    echo "Evidence reference: $EVIDENCE"
+                    echo "Modified: $(stat -c %y "$REAL")"
+                    echo "SHA256: $(sha256sum "$REAL" | cut -d' ' -f1)"
+                    echo "Reference only; acceptance is not inferred."
+                else
+                    echo "Evidence reference: UNKNOWN"
+                fi
+                ;;
+            *)
+                echo "Evidence reference: INVALID_OR_MISSING"
+                ;;
+        esac
+
+    else
+        echo "No explicit operational evidence reference supplied."
+    fi
+
+    section "Operational evidence limits"
+
+    echo "WhatsApp connectivity: requires focused verification."
+    echo "Home Assistant connectivity: requires focused verification."
+    echo "Jessica locks and physical state: not captured."
+    echo "Last E2E acceptance: not captured."
+    echo "No raw configurations, credentials, logs or checkpoint trees."
+    echo "GitHub source should be inspected at the captured HEAD."
+
+    section "Capture integrity"
+
+    END_SHA="$(git -C "$ROOT" rev-parse HEAD)"
+
+    if [ "$HEAD_SHA" = "$END_SHA" ]; then
+        echo "Source HEAD stable: YES"
+    else
+        echo "Source HEAD stable: NO"
+    fi
+
+} > "$TMP"
+
+ln "$TMP" "$OUT"
 echo "$OUT"
