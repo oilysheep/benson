@@ -16,7 +16,7 @@ import { validateCompletion, type CompletionAuthority } from '../../../benson-ro
 import type { ExecutionContext } from '../../../../../agents/jessica-vacuum/lib/executor.js';
 import { READ_REQUEST_SCHEMA, parseReadRequest } from '../../../../../agents/jessica-vacuum/lib/schemas.js';
 import { loadRegistry } from '../../../../../agents/jessica-vacuum/lib/registry.js';
-import { validateResult, type Result } from '../../../../../agents/jessica-vacuum/lib/results.js';
+import { matchesJessicaRequest, validateResult, type Result } from '../../../../../agents/jessica-vacuum/lib/results.js';
 import { validateTaskEnvelope } from '../../../benson-routing/core/task-envelope.js';
 import { projectJessicaReadFacts } from './completion.js';
 
@@ -115,7 +115,7 @@ export function createJessicaReadToolFactory(options: {
   return context => {
     if (context.agentId !== 'jessica-vacuum' || typeof context.assertInvocationCurrent !== 'function') return null;
     return { name: 'jessica_read', label: 'Jessica read', catalogMode: 'direct-only',
-      description: 'Read Jessica status, rooms, accepted capabilities, maintenance, lifetime statistics, or an enabled known dispatch operation. No device action.',
+      description: 'Read Jessica status, rooms, accepted capabilities, maintenance, statistics or a known dispatch operation. Statistics defaults to lifetime totals. Window today covers observed completed starts in Israel today. Window recent includes the latest records and lifetime totals. No device action.',
       parameters, executionMode: 'sequential',
       async execute(callId, raw, signal) {
         const authority = { signal: AbortSignal.any([...(signal ? [signal] : []), ...(options.source ? [options.source.authority.signal] : [])]),
@@ -141,7 +141,7 @@ export function createJessicaReadToolFactory(options: {
         const value = await options.read(request, identity, authority);
         assertInvocationCurrent(authority);
         const result = validateResult(value, null, (options.clock ?? (() => new Date()))());
-        if (result.operation !== request.operation) throw new TypeError('jessica_read_result_mismatch');
+        if (!matchesJessicaRequest(request, result)) throw new TypeError('jessica_read_result_mismatch');
         const captured = boundedCopy(result), capturedRequest = boundedCopy(request);
         const serialized = synchronous(options.jsonResult(result, callId, (args, value) => {
           if (options.source) assertInvocationCurrent(options.source.authority);

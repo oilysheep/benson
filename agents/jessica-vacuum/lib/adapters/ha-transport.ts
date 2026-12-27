@@ -45,5 +45,7 @@ export function createHaReader(transport: HaTransport, clock = () => new Date())
     const state = decode(HaEntitySchema, await transport.get(`/api/states/${VACUUM_ENTITY}`, authority), 'ha_entity_invalid');
     if (state.entity_id !== VACUUM_ENTITY) deny('READ_INVALID', 'verification', 'Home Assistant vacuum identity is invalid');
     return { state, observedAt: clock().toISOString() };
-  }, async readSensors(authority: InvocationAuthority) { return selectSensors(await transport.get('/api/states', authority)); } };
+  }, async readSensors(authority: InvocationAuthority, includeHistory = false) {
+    return selectSensors(await transport.get('/api/states', authority), includeHistory);
+  } };
 }

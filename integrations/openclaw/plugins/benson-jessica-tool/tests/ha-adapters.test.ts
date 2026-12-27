@@ -1,4 +1,4 @@
-import { renderJessicaStartText } from '../../../../../agents/jessica-vacuum/lib/presentation.js';
+import { renderJessicaReadText, renderJessicaStartText } from '../../../../../agents/jessica-vacuum/lib/presentation.js';
 import { createDomainCore } from '../../../../../agents/jessica-vacuum/lib/domain-core.js';
 import { createJessicaReader } from '../../../../../agents/jessica-vacuum/lib/read-service.js';
 import { loadRegistry } from '../../../../../agents/jessica-vacuum/lib/registry.js';
@@ -7,7 +7,7 @@ import { createJessicaExecutor } from '../../../../../agents/jessica-vacuum/lib/
 import { createOperationState } from '../../../../../agents/jessica-vacuum/lib/operation-state.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHaTransport, readHaCredential } from '../../../../../agents/jessica-vacuum/lib/adapters/ha-transport.js';
+import { createHaReader, createHaTransport, readHaCredential } from '../../../../../agents/jessica-vacuum/lib/adapters/ha-transport.js';
 import { createHaDevice, restoreProfile } from '../../../../../agents/jessica-vacuum/lib/adapters/ha-device.js';
 import { HaEntitySchema, projectMap, projectSensorCollection, projectStatus, selectSensors } from '../../../../../agents/jessica-vacuum/lib/ha-read.js';
 import { decode } from '../../../benson-routing/core/value.js';
@@ -385,6 +385,65 @@ test('room and capability inventory, maintenance and lifetime metrics preserve t
       [['totalCleanedArea',340,'m²']]);
   }
   assert.deepEqual(effects,[]);
+});
+
+test('bounded statistics use Israeli calendar days and never promote partial history to a daily total', async () => {
+  let now = '2026-10-25T21:59:00Z', reads = 0;
+  const f = fixture('.', () => new Date(now));
+  const row = (at: string, area: number) => ({timestamp:Date.parse(at)/1000, completed:true,
+    cleaned_area:area+' m²', cleaning_time:'4 min', private_note:'not public'});
+  const midnight = row('2026-10-24T21:00Z',5), later = row('2026-10-24T23:25Z',7);
+  let attrs: Record<string,unknown> = {
+    '10-24 23:59':row('2026-10-24T20:59Z',100), '10-25 00:00':midnight, '10-25 01:25':later,
+    '10-25 02:10':{...row('2026-10-25T00:10Z',20), completed:false},
+    '10-25 03:10':{...row('2026-10-25T01:10Z',70), multiple_cleaning_time:later.timestamp},
+    '10-25 04:10':{...row('2026-10-25T02:10Z',80), cleaned_area:'80 ft²'},
+  };
+  let head = '2026-10-25T02:10Z';
+  const reader = createJessicaReader({registryConfig:f.registry, policyConfig:f.policy, clock:f.clock,
+    source:createHaReader({async get(path) {
+      assert.equal(path,'/api/states'); reads++;
+      return [{entity_id:'sensor.jesica_cleaning_history', state:new Date(head).toISOString(), last_updated:f.clock().toISOString(), attributes:attrs},
+        {entity_id:'sensor.jesica_total_cleaned_area', state:'0', last_updated:now, attributes:{}}];
+    },async post(){return assert.fail('history cannot write');}}, f.clock)});
+  const request = {operation:'statistics',window:'today'};
+  for (const invalid of [{...request,window:'all'}, {...request,limit:500}, {...request,operation:'status'}])
+    assert.equal((await reader(invalid,f.identity,f.authority)).error?.code,'INVALID_REQUEST');
+  assert.equal((await reader(request,{...f.identity,channelKind:'group',perSenderVerified:false},f.authority)).error?.code,'IDENTITY_UNTRUSTED');
+  assert.equal((await reader(request,{...f.identity,senderId:'unapproved'},f.authority)).error?.code,'NOT_AUTHORIZED');
+  assert.equal(reads,0);
+  async function read(window = 'today') {
+    const result = await reader({...request,window},f.identity,f.authority);
+    assert(result.verified && result.data && 'kind' in result.data && result.data.kind === 'statistics' && 'history' in result.data);
+    assert.equal(result.data.sourceKind,'ha_cached_entity');
+    assert(!JSON.stringify(result).includes('not public'));
+    return result.data;
+  }
+  const daily = await read();
+  assert.deepEqual(daily.metrics,[]);
+  assert.deepEqual(daily.history,{window:'today',coverage:'partial',completed:2,areaM2:12,minutes:8});
+  const delayed = renderJessicaReadText(await reader(request,f.identity,f.authority),new Date('2026-10-25T22:00:01Z'));
+  assert.match(delayed,/25 באוקטובר 2026.*12 מ״ר/);
+  assert.doesNotMatch(delayed,/היום/);
+  const page = await read('recent');
+  assert(page.history?.coverage === 'partial' && page.history.window === 'recent');
+  assert.deepEqual(page.history.entries.map(r=>[r.areaM2,r.completed]), [[null,true],[70,true],[20,false]]);
+  const missing = {window:'today',coverage:'unavailable'};
+  attrs['10-25 04:11'] = later;
+  assert.deepEqual((await read()).history, missing); // repeated epoch
+  attrs = {};
+  assert.deepEqual((await read()).history, missing);
+  head = '2026-10-25T21:58Z';
+  attrs = {'10-25 23:58':{...row(head,7),cleaning_time:'60 min'}};
+  assert.deepEqual((await read()).history, missing);
+  const impossible = (await read('recent')).history;
+  assert(impossible.coverage==='partial' && impossible.window==='recent');
+  assert.deepEqual(impossible.entries,[{startedAt:new Date(head).toISOString(),completed:null,areaM2:null,minutes:null}]);
+  now = '2026-03-27T20:59:00Z'; head = '2026-03-26T22:00Z';
+  attrs = {'03-26 23:59':row('2026-03-26T21:59Z',40),'03-27 00:00':row(head,9)};
+  assert.deepEqual((await read()).history,{window:'today',coverage:'partial',completed:1,areaM2:9,minutes:4});
+  now = '2026-03-27T21:00:00Z';
+  assert.deepEqual((await read()).history,missing); // midnight, not a rolling 24 hours
 });
 
 for (const [command, room, segment, settings, changes] of [

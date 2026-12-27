@@ -4,9 +4,9 @@ import Type, { type Static } from 'typebox';
 import { decode, object, plain, fail, freeze, timestamp } from '../../../integrations/openclaw/benson-routing/core/value.js';
 import { assertFreshMap, type Registry } from './registry.js';
 import { changedFields, CLEAN_START_WINDOW_MS } from './verification.js';
-import { MapSchema, Positive, SafeInteger, Nonempty, ShortcutTaskSchema, type MapEvidence } from './schemas.js';
+import { MapSchema, Positive, SafeInteger, Nonempty, ShortcutTaskSchema, RECENT_HISTORY_LIMIT, type MapEvidence } from './schemas.js';
 import { deny } from './errors.js';
-import type { Observation, ReadData, ReadItem } from './results.js';
+import type { HistorySummary, Observation, ReadData, ReadItem } from './results.js';
 
 export const VACUUM_ENTITY = 'vacuum.jesica_jesica';
 // Dreame v2.0.0b23 excludes WARNING_ERROR_CODE from has_error. Use the
@@ -100,9 +100,10 @@ const MAINTENANCE: readonly SensorSpec[] = [['mainBrushPercent', '%', 'number'],
   ['sensorCarePercent', '%', 'number'], ['sensorCareHours', 'h', 'number'], ['dustBag', null, 'text'], ['cleanWaterTank', null, 'text'], ['dirtyWaterTank', null, 'text'], ['detergent', null, 'text']];
 const STATISTICS: readonly SensorSpec[] = [['totalCleaningMinutes', 'min', 'number'], ['cleaningCount', 'count', 'number'],
   ['totalCleanedArea', 'm²', 'number'], ['currentCleaningMinutes', 'min', 'number'], ['currentCleanedArea', 'm²', 'number']];
-export function selectSensors(raw: unknown): ReadonlyMap<string, HaEntity> {
+export function selectSensors(raw: unknown, includeHistory = false): ReadonlyMap<string, HaEntity> {
   if (!Array.isArray(raw)) return deny('READ_INVALID', 'verification', 'Home Assistant sensor inventory is invalid');
   const allowed = new Set<string>(Object.values(SENSOR_FIELDS)), selected = new Map<string, HaEntity>();
+  if (includeHistory) allowed.add(COMPLETION_HISTORY_ENTITY);
   for (const value of raw) {
     if (!plain(value) || typeof value.entity_id !== 'string' || !allowed.has(value.entity_id)) continue;
     if (selected.has(value.entity_id)) deny('READ_INVALID', 'verification', 'Duplicate Jessica sensor identity');
@@ -205,7 +206,7 @@ export function projectJessicaCompletionEvent(raw: unknown, registry: Registry, 
   return freeze(event);
 }
 // Installed Dreame uses minute labels for display and CLEANING_START_TIME for the row timestamp.
-const HISTORY_LIMIT = 30; // Installed device history fetch limit.
+export const HISTORY_LIMIT = 30; // Installed device history fetch limit.
 const isCompletionHistoryTimestamp = (value: unknown): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && Number.isSafeInteger(value * 1000);
 
@@ -225,6 +226,48 @@ export function projectCompletionHistory(raw: unknown, now: number) {
   if (rows.size === 0 || Math.max(...rows.keys()) !== Date.parse(entity.state) / 1000)
     fail('jessica_history_head_unproven');
   return { rows, updatedAt: Date.parse(entity.last_updated) };
+}
+
+// The integration keeps at most 30 starts and keys them by local minute. Even
+// a fresh non-full page cannot prove complete coverage of a calendar day.
+export function projectCleaningHistory(raw: unknown, window: HistorySummary['window'], observedAt: string):
+  { history: HistorySummary; sourceUpdatedAt: string | null } {
+  let page;
+  try { page = projectCompletionHistory(raw, Date.parse(observedAt)); }
+  catch { return { history: { window, coverage: 'unavailable' }, sourceUpdatedAt: null }; }
+  const sourceUpdatedAt = new Date(page.updatedAt).toISOString();
+  const quantity = (value: unknown, pattern: RegExp) => {
+    const n = typeof value === 'string' ? Number(pattern.exec(value)?.[1]) : NaN;
+    return Number.isSafeInteger(n) ? n : null;
+  };
+  const rows = [...page.rows].sort(([a],[b]) => b - a).map(([seconds, row]) => {
+    const minutes = quantity(row.cleaning_time, /^(\d+) min$/u);
+    const consistent = historyDurationFits(seconds * 1000, page.updatedAt, minutes);
+    return {
+      startedAt: new Date(seconds * 1000).toISOString(),
+      completed: consistent && typeof row.completed === 'boolean' ? row.completed : null,
+      areaM2: consistent ? quantity(row.cleaned_area, /^(\d+) m²$/u) : null,
+      minutes: consistent ? minutes : null,
+      linked: row.multiple_cleaning_time != null,
+    };
+  });
+  if (window === 'recent') {
+    const entries = rows.slice(0, RECENT_HISTORY_LIMIT).map(({ linked, ...entry }) => entry);
+    return { sourceUpdatedAt, history: { window, coverage: 'partial', entries } };
+  }
+  const localDay = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jerusalem' });
+  const today = localDay.format(Date.parse(observedAt));
+  let completed = 0, areaM2 = 0, minutes = 0;
+  for (const row of rows) {
+    // A linked or unfinished row cannot independently add to the subtotal.
+    if (!row.completed || row.linked || row.areaM2 === null || row.minutes === null ||
+        localDay.format(Date.parse(row.startedAt)) !== today) continue;
+    completed++;
+    areaM2 += row.areaM2;
+    minutes += row.minutes;
+  }
+  return { sourceUpdatedAt, history: completed && Number.isSafeInteger(areaM2) && Number.isSafeInteger(minutes)
+    ? { window, coverage: 'partial', completed, areaM2, minutes } : { window, coverage: 'unavailable' } };
 }
 
 const completionFields = {
@@ -274,12 +317,15 @@ const verifiedRoomEnd = object({ ...observedEnd.properties, outcome: Type.Litera
     returnAt: Nonempty, chargingAt: Nonempty, corroboration: Type.Enum(['segment-docking-paused','station-work']), corroboratedAt: Nonempty}) });
 export const JessicaCompletionProofSchema = Type.Union([exclusiveProof, inferredProof, historyProof, scopedHistory, unsuccessfulHistory, observedEnd, verifiedRoomEnd]);
 export type JessicaCompletionProof = Static<typeof JessicaCompletionProofSchema>;
-function historyWindow(dispatchedAt: string, historyStart: number, publishedAt: string, minutes: number | null) {
-  const rowStart = historyStart * 1000, published = Date.parse(publishedAt);
+function historyDurationFits(rowStart: number, published: number, minutes: number | null) {
   // The history reports whole start seconds and whole elapsed minutes.
-  return Number.isSafeInteger(rowStart) && historyStart >= Math.floor(Date.parse(dispatchedAt) / 1000) &&
-    rowStart <= Date.parse(dispatchedAt) + CLEAN_START_WINDOW_MS && rowStart <= published &&
+  return rowStart <= published &&
     (minutes === null || (minutes >= 0 && minutes <= Math.ceil((published - rowStart) / 60_000)));
+}
+function historyWindow(dispatchedAt: string, historyStart: number, publishedAt: string, minutes: number | null) {
+  const rowStart = historyStart * 1000;
+  return Number.isSafeInteger(rowStart) && historyStart >= Math.floor(Date.parse(dispatchedAt) / 1000) &&
+    rowStart <= Date.parse(dispatchedAt) + CLEAN_START_WINDOW_MS && historyDurationFits(rowStart, Date.parse(publishedAt), minutes);
 }
 export function completionIdentityValid(proof: JessicaCompletionProof, createdAt: string): boolean {
   const { terminal } = proof;

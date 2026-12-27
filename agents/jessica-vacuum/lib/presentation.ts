@@ -4,9 +4,9 @@ import type { AnyDomainResult } from '../../../integrations/openclaw/benson-rout
 import { validateDomainResultEnvelope, readDomainFactsData } from '../../../integrations/openclaw/benson-routing/core/domain-result.js';
 import { validateResult, ResultSchema, type ActionData, type Result, type ReadItem } from './results.js';
 import type { DeliverySummary } from './operation-state.js';
-import { waterWarning, type JessicaWarning } from './ha-read.js';
+import { HISTORY_LIMIT, waterWarning, type JessicaWarning } from './ha-read.js';
 import type { Registry } from './registry.js';
-import type { ExecutePlan, Preferences } from './schemas.js';
+import { RECENT_HISTORY_LIMIT, type ExecutePlan, type Preferences } from './schemas.js';
 import { formatUserDatetime } from '../../../shared/benson-datetime.js';
 // The HA fetch and entity update can be days apart. Report each at local minute precision.
 function sourceNote(updatedAt: string | null, retrieved: string, now: Date) {
@@ -76,10 +76,31 @@ export function renderJessicaReadText(facts: Result, now: Date): string {
     return item && 'availability' in item && item.availability === 'available' && typeof item.value === 'number' &&
       item.unit === unit ? item.value + suffix + sourceNote(item.sourceUpdatedAt, retrieved, now) : null;
   };
-  if (data.kind === 'statistics') return 'סך הכול ' + [
-    measurement(data.metrics,'cleaningCount','count',' ניקויים') ?? 'מספר הניקויים לא זמין',
-    measurement(data.metrics,'totalCleanedArea','m²',' מ״ר') ?? 'השטח לא זמין',
-    measurement(data.metrics,'totalCleaningMinutes','min',' דקות') ?? 'זמן הניקוי לא זמין'].join(', ') + '. ' + observed;
+  if (data.kind === 'statistics') {
+    const history = 'history' in data ? data.history : null;
+    if (history?.window === 'today') {
+      const note = sourceNote(data.sourceUpdatedAt, retrieved, now);
+      if (history.coverage === 'unavailable')
+        return `לא הצלחתי לאמת את הסיכום היומי. אין מספיק נתוני היסטוריה אמינים${note}. ${observed}`;
+      return `הנתונים נקראו מ־Home Assistant ${retrieved}. בניקויים שהתחילו באותו יום והושלמו, ` +
+        `ג׳סיקה ניקתה ${history.areaM2} מ״ר ב־${history.minutes} דקות. מספר הניקויים שנספרו הוא ${history.completed}. ` +
+        `ההיסטוריה חלקית ומוגבלת לעד ${HISTORY_LIMIT} רשומות${note}. הסיכום אינו כולל ניקוי פעיל.`;
+    }
+    const lifetime = 'סך הכול ' + [
+      measurement(data.metrics,'cleaningCount','count',' ניקויים') ?? 'מספר הניקויים לא זמין',
+      measurement(data.metrics,'totalCleanedArea','m²',' מ״ר') ?? 'השטח לא זמין',
+      measurement(data.metrics,'totalCleaningMinutes','min',' דקות') ?? 'זמן הניקוי לא זמין'].join(', ') + '. ' + observed;
+    if (!history) return lifetime;
+    if (history.coverage === 'unavailable') return 'היסטוריית הניקוי אינה זמינה. ' + lifetime;
+    const entries = history.entries.map(entry => [
+      formatUserDatetime(entry.startedAt, 'Asia/Jerusalem', { now }),
+      entry.completed === null ? 'תוצאה לא ידועה' : entry.completed ? 'הושלם' : 'לא הושלם',
+      entry.areaM2 === null ? 'שטח לא ידוע' : entry.areaM2 + ' מ״ר',
+      entry.minutes === null ? 'משך לא ידוע' : entry.minutes + ' דקות',
+    ].join(' · '));
+    const limit = `עד ${RECENT_HISTORY_LIMIT} רשומות אחרונות מהיסטוריה חלקית של עד ${HISTORY_LIMIT} רשומות`;
+    return [limit + sourceNote(data.sourceUpdatedAt, retrieved, now), ...entries, lifetime].join('\n');
+  }
   if (data.kind === 'maintenance') {
     const life = (key:string, label:string) => label + ' — ' + ([
       measurement(data.items,key+'Percent','%','%'), measurement(data.items,key+'Hours','h',' שעות')
