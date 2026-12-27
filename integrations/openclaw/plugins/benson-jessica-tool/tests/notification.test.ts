@@ -97,7 +97,7 @@ function dockState(at: string, controls: Pick<Controls,'ready'|'dockFields'>) {
 
 // Only the host I/O ports are fixtures. Register the ordinary entries, execute their
 // native callbacks, and reopen the pinned SDK store for each durable-state assertion.
-async function setup(t: TestContext, { warnings, allowRelease = true, configure, startService = true, useShippedEntry = false, qualified = true, pair = false, reviewedSet, room = 'guest_bathroom', stopTrial = false, profile = false, initialWetness = pair ? 25 : 14, home = false, denyNotify = false, expectedPeer = target }: { warnings?:'read'|'notify'; expectedPeer?: string; pair?: boolean; reviewedSet?: { rooms: string[]; controls: boolean }; room?: string; stopTrial?: boolean; profile?: boolean | 'suction' | { preferences: Preferences; maxDispatches: number }; initialWetness?: number; home?: boolean; denyNotify?: boolean; allowRelease?: boolean; configure?: (config: Config) => void; startService?: boolean; useShippedEntry?: boolean; qualified?:boolean } = {}) {
+async function setup(t: TestContext, { warnings, allowRelease = true, configure, startService = true, useShippedEntry = false, qualified = true, pair = false, reviewedSet, room = 'guest_bathroom', stopTrial = false, profile = false, initialWetness = pair ? 25 : 14, home = false, denyNotify = false, expectedPeer = target }: { warnings?:'read'|'notify'; expectedPeer?: string; pair?: boolean; reviewedSet?: { rooms: string[]; controls: boolean }; room?: string; stopTrial?: boolean; profile?: boolean | 'suction' | 'verified' | { preferences: Preferences; maxDispatches: number }; initialWetness?: number; home?: boolean; denyNotify?: boolean; allowRelease?: boolean; configure?: (config: Config) => void; startService?: boolean; useShippedEntry?: boolean; qualified?:boolean } = {}) {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const dir = mkdtempSync(join(isolated, 'domain-'));
   const registered = { hooks: [], typedHooks: [] as {hookName: string; pluginId: string; handler():void}[], plugins: [] };
@@ -107,7 +107,7 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const lifetime = new AbortController(), hooks = new Map(), tools = new Map();
   const f = fixture('.', () => new Date()), device = structuredClone(f.evidence);
-  const ha = typeof profile === 'object' || reviewedSet && !reviewedSet.controls
+  const ha = typeof profile === 'object' || profile === 'verified' || reviewedSet && !reviewedSet.controls
     ? profileFixture(false, f, () => t.mock.timers.tick(10)) : undefined;
   const sessions: Session[] = [], serviceFailures: string[] = [], controls: Controls = { ready: true, proof: true };
   const historyEntity = 'sensor.jesica_cleaning_history', alias = 'vacuum.jesica';
@@ -152,7 +152,10 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
       maxDispatches:1, expiresAt:new Date(Date.now()+900_000).toISOString() };
     writeFileSync(join(dir,'registry.v1.json'),JSON.stringify(f.registry));
   }
-  if (profile) {
+  if (profile === 'verified') {
+    Object.assign(f.registry.capabilities.find(cap => cap.name === 'clean_profiles')!, {support:'verified', observedAt:iso()});
+    writeFileSync(join(dir,'registry.v1.json'),JSON.stringify(f.registry));
+  } else if (profile) {
     f.registry.underTest = { id:'profile-test', subject, rooms:pair ? [room,'hallway'] : [room], capability:'clean_profiles',
       ...(typeof profile === 'object' ? profile : { preferences:profile === 'suction' ? {lifetime:'temporary',suction:'standard'} : pair ? {lifetime:'temporary',mode:'sweeping_and_mopping',suction:'strong',wetness:20,route:'standard'} : {lifetime:'temporary', route:'quick',wetness:20}, maxDispatches:5 }),
       expiresAt:new Date(Date.now()+900_000).toISOString() };
@@ -375,7 +378,7 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
     const driver = ha && createHaDevice(ha.transport, scope, f.clock);
     return {
     async read(guard) { if (driver) return driver.read(guard); return { ...structuredClone(device),
-      ...(controls.lockedRoute && device.status.state === 'cleaning' ? {lockedProfileSelectors:['route' as const]} : {}),
+      ...(controls.lockedRoute && device.status.state === 'cleaning' ? {lockedProfileSelectors:[{key:'route' as const,segment:null}]} : {}),
       ...(home ? {taskDevice:{value:device.status.state === 'cleaning' ? 1 : 0,sourceReadAt:iso()},
         homeGeometry:{sha256:geometry,mapId:1,deviceMapListReadAt:iso(),savedMapLoadedAt:iso(),
         visibleSegmentIds:f.registry.rooms.filter(r=>r.enabled).map(r=>r.segmentId),hiddenSegmentIds:[3,9,15,17],
@@ -672,7 +675,16 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
       return notice.promise;
     },
     service, startMonitoring() { return Promise.resolve(service!.start(ctx)); },
-    async restart() { service!.stop?.(ctx); eventBinding = undefined; plugin.register!(api as unknown as OpenClawPluginApi); await service!.start(ctx); },
+    async restart(update?: (registry: typeof f.registry) => void) {
+      service!.stop?.(ctx);
+      eventBinding = undefined;
+      if (update) {
+        update(f.registry);
+        writeFileSync(join(dir,'registry.v1.json'),JSON.stringify(f.registry));
+      }
+      plugin.register!(api as unknown as OpenClawPluginApi);
+      await service!.start(ctx);
+    },
     removeQualification() { qualified=false; },
     loseAck() { writeFileSync(join(dir, 'lose-ack'), ''); },
     recoverAck() { rmSync(join(dir, 'lose-ack')); },
@@ -1004,6 +1016,85 @@ for (const [command, room, segment, settings, changes, expected] of [
   assert.equal(ha.selectors['select.jesica_cleaning_route']![0],'standard');
   assert.equal((await f.lookup('device:jessica-vacuum')).resource.owner,null);
 });
+for (const unlock of ['observed','missing','edited','app-launch','app-restore','restart','app-restart',
+  'withdrawn-restart','room-restart','option-restart','budget-restart'] as const)
+test('private deep room mopping fences room restoration, unlock=' + unlock, async t => {
+  const restart = unlock.endsWith('restart');
+  const preferences: Preferences = restart ? {lifetime:'temporary',roomRoute:'deep'} :
+    {lifetime:'temporary',mode:'mopping',roomRoute:'deep',repeats:2};
+  const f = await setup(t,{room:'kitchen',profile:unlock === 'withdrawn-restart' ? 'verified' : {preferences,maxDispatches:restart ? 3 : 5}});
+  const ha = f.ha!, route = 'select.jesica_room_12_cleaning_route', times = 'select.jesica_room_12_cleaning_times';
+  ha.selectors['switch.jesica_customized_cleaning']![0]='on';
+  ha.activeOptions.customized_cleaning = true;
+  ha.selectors['select.jesica_room_12_cleaning_mode']=['mopping',{options:['sweeping','mopping','sweeping_and_mopping']}];
+  ha.selectors[route]=['standard',{options:['standard','intensive','deep']}];
+  ha.selectors[times]=['1x',{options:['1x','2x','3x']}];
+  const before = structuredClone(ha.selectors);
+  const command = restart ? 'נקי מטבח עם מסלול עמוק' : 'שטפי מטבח עם מסלול עמוק, פעמיים';
+  if (unlock.startsWith('app-')) {
+    const post = ha.transport.post;
+    ha.transport.post = (path,input,guard) => post(path,input,{...guard, async assertMutationCurrent() {
+      await guard.assertMutationCurrent();
+      const launch = path.endsWith('vacuum_clean_segment');
+      const restore = plain(input) && input.entity_id === route && input.option === 'standard';
+      if (unlock === 'app-launch' ? !launch : !restore) return;
+      t.mock.timers.tick(10);
+      ha.selectors[route]![0] = 'intensive';
+      ha.timestamps.set(route,iso());
+      f.stateFrame({entity_id:route,state:'intensive',last_updated:iso()},{entity_id:route,state:'deep'});
+    }});
+    if (unlock === 'app-launch') {
+      await f.reply('room-route',command,'possible');
+      assert.equal(f.taskResult.failures.domain?.code,'TARGET_MISMATCH');
+      assert.equal(ha.starts.length,0);
+      assert.equal(ha.effects.length,2);
+      assert.equal(ha.selectors[route]![0],'intensive');
+      assert((await f.lookup('device:jessica-vacuum')).resource.owner);
+      return;
+    }
+  }
+  const reply = await f.reply('room-route',command,'verified');
+  assert.match(reply.text,restart ? /המטבח.*מסלול שטיפה עמוק/ : /המטבח.*שטיפה בלבד.*מסלול שטיפה עמוק.*שני סבבים/);
+  assert.deepEqual(ha.starts,[{entity_id:entity,segments:12}]);
+  assert.deepEqual(ha.selectors,{...before,[route]:['deep',before[route]![1]],[times]:[restart?'1x':'2x',before[times]![1]]});
+  const session = f.sessions[0]!;
+  f.select(session);
+  assert.deepEqual(session.correlation.plan.profile?.preferences,preferences);
+  const locked = ha.timestamps.get(times)!;
+  f.terminal();
+  if (restart) {
+    f.controls.ready = false;
+    assert.equal(factData(await f.event()).release,'awaiting_readiness');
+    assert.equal(ha.effects.length,2);
+    await f.restart(registry => {
+      if (unlock === 'withdrawn-restart') registry.capabilities.find(c => c.name === 'clean_profiles')!.support = 'reported';
+      const trial = registry.underTest;
+      if (trial?.capability !== 'clean_profiles') return;
+      if (unlock === 'room-restart') trial.rooms = ['hallway'];
+      if (unlock === 'option-restart') trial.preferences.roomRoute = 'intensive';
+      if (unlock === 'budget-restart') trial.maxDispatches = 2;
+    });
+    f.controls.ready = true;
+  } else {
+    ha.timestamps.set(times,iso());
+    if (unlock !== 'missing') f.stateFrame({entity_id:times,state:unlock === 'edited' ? '3x' : '2x',last_updated:iso()},
+      {entity_id:times,state:'unavailable',last_updated:locked});
+  }
+  const result = factData(await f.event());
+  assert.equal(f.messages.length,2);
+  if (!restart) assert.equal(result.completion,'inferred');
+  if (unlock !== 'observed' && unlock !== 'restart') {
+    assert.equal(result.release,'conflict');
+    assert.equal(ha.effects.length,restart ? 2 : unlock === 'app-restore' ? 4 : 3);
+    if (unlock.startsWith('app-')) assert.equal(ha.selectors[route]![0],'intensive');
+    assert((await f.lookup('device:jessica-vacuum')).resource.owner);
+    return;
+  }
+  assert.equal(result.release,'released');
+  assert.deepEqual(ha.selectors,before);
+  assert.equal(ha.effects.length,restart ? 3 : 5);
+  assert.equal((await f.lookup('device:jessica-vacuum')).resource.owner,null);
+});
 test('a semantic directive preserves a complete typed profile and replays only the verified action', async t => {
   const preferences = {lifetime:'temporary',mode:'mopping',route:'quick',wetness:15} as const;
   const f = await setup(t, {room:'kitchen',profile:{preferences,maxDispatches:7}});
@@ -1087,20 +1178,24 @@ test('selection at the final profile fence prevents POST, ' + selector + ' after
   assert((await f.lookup('device:jessica-vacuum')).resource.owner);
 });
 
-test('a coupled route change at the final mode restoration fence prevents POST', async t => {
-  const f = await setup(t,{profile:{preferences:{lifetime:'temporary',mode:'sweeping'},maxDispatches:3}});
-  await f.reply('applied','שאבי את שירותי האורחים','verified');
+for (const [preferences,command,entity_id,state] of [
+  [{mode:'sweeping'},'שאבי את שירותי האורחים','select.jesica_cleaning_route','quick'],
+  [{wetness:15},'נקי שירותי אורחים עם רטיבות 15','number.jesica_wetness_level','20'],
+] as const)
+test('a setting edit at the final restoration fence prevents POST, ' + entity_id, async t => {
+  const f = await setup(t,{profile:{preferences:{lifetime:'temporary',...preferences},maxDispatches:3}});
+  await f.reply('applied',command,'verified');
   f.select(f.sessions[0]!);
   f.terminal();
-  const ha = f.ha!, post = ha.transport.post, entity_id = 'select.jesica_cleaning_route';
+  const ha = f.ha!, post = ha.transport.post;
   ha.transport.post = (path,input,guard) => post(path,input,{...guard, async assertMutationCurrent() {
     await guard.assertMutationCurrent();
-    ha.selectors[entity_id]![0] = 'quick';
-    f.stateFrame({entity_id,state:'quick',attributes:{options:['standard','quick']},last_changed:iso(),last_updated:iso()});
+    ha.selectors[entity_id]![0] = state;
+    f.stateFrame({entity_id,state,attributes:ha.selectors[entity_id]![1],last_changed:iso(),last_updated:iso()});
   }});
   assert.equal(factData(await f.event()).release,'conflict');
   assert.equal(ha.effects.length,2);
-  assert.equal(ha.selectors[entity_id]![0],'quick');
+  assert.equal(ha.selectors[entity_id]![0],state);
   assert((await f.lookup('device:jessica-vacuum')).resource.owner);
 });
 

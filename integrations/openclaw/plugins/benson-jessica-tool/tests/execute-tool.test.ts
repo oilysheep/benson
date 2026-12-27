@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import type { OpenClawPluginToolContext } from 'openclaw/plugin-sdk/plugin-entry';
 import { Compile } from 'typebox/compile';
 import Type from 'typebox';
-import { fixture } from './fixtures/domain-state.js';
+import { deviceSettings, fixture } from './fixtures/domain-state.js';
 import { createJessicaExecuteToolFactory } from '../src/execute-tool.js';
 import { loadPolicy } from '../../../../../agents/jessica-vacuum/lib/policy.js';
 import type { JessicaDevice, DeviceStep } from '../../../../../agents/jessica-vacuum/lib/ports.js';
@@ -77,15 +77,16 @@ function haSetup(activeRooms: readonly string[] = []) {
   let active: number[] = activeRooms.map(slug => { const room = f.registry.rooms.find(item => item.slug === slug); assert(room); return room.segmentId; });
   let suction = 'standard';
   let updatedAt = f.clock().toISOString();
-  let suctionUpdatedAt = updatedAt;
+  let suctionUpdatedAt = updatedAt, observation = deviceSettings(updatedAt);
   // A newer, independent progress observation proves the pre-existing task is
   // active; merely copying the task transition timestamp is insufficient.
   if (activeRooms.length) f.tick();
   const transport: HaTransport = {
     async get(path, authority) {
       authority.assertCurrent(); reads.push(path);
-      if (path.endsWith('vacuum.jesica_jesica')) return { entity_id: 'vacuum.jesica_jesica', state, last_updated: updatedAt,
-        attributes: { has_error: false, active_segments: active, current_segment: null, suction_level: suction,
+      if (path.endsWith('vacuum.jesica_jesica')) return { entity_id: 'vacuum.jesica_jesica', state, last_updated: updatedAt > suctionUpdatedAt ? updatedAt : suctionUpdatedAt,
+        attributes: { has_error: false, active_segments: active, current_segment: null, suction_level: observation.suction,
+          settings_device_observation: observation,
           error:'No error',task_status_device_observation:{value:active.length ? 3 : 0,source_read_at:updatedAt},
           selected_map_id: map.mapId, selected_map: map.mapName, rooms: { [map.mapName]: map.rooms },
           shortcuts: Object.fromEntries(map.shortcuts.map(item => [String(item.id), { id: item.id, map_id: item.mapId, tasks: item.tasks }])) } };
@@ -101,11 +102,16 @@ function haSetup(activeRooms: readonly string[] = []) {
       assert(plain(body));
       if (path.endsWith('vacuum_clean_segment')) {
         updatedAt = f.clock().toISOString();
+        observation.source_read_at = updatedAt;
         assert(typeof body.segments === 'number' || Array.isArray(body.segments));
         active = typeof body.segments === 'number' ? [body.segments] : body.segments as number[];
         state = 'cleaning'; task = 'room_cleaning';
-      } else if (path.endsWith('select_option')) { assert(typeof body.option === 'string'); suction = body.option; suctionUpdatedAt = f.clock().toISOString(); }
-      else if (path.endsWith('/pause')) { updatedAt = f.clock().toISOString(); state = 'paused'; task = 'room_cleaning_paused'; }
+      } else if (path.endsWith('select_option')) {
+        assert(typeof body.option === 'string');
+        suction = body.option;
+        suctionUpdatedAt = f.clock().toISOString();
+        observation = { ...deviceSettings(suctionUpdatedAt), suction:'strong' };
+      } else if (path.endsWith('/pause')) { updatedAt = f.clock().toISOString(); state = 'paused'; task = 'room_cleaning_paused'; }
       else throw new Error('Unexpected HA mutation');
       return { accepted: true };
     },

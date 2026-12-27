@@ -35,7 +35,7 @@ export const TaskDeviceSchema = object({ value: SafeInteger, sourceReadAt: Nonem
 // These are private domain observations, never raw host sessions or transport responses.
 export const DeviceSnapshotSchema = Type.Object({ profile: Type.Optional(ProfileSchema), map: Type.Optional(MapSchema), status: ObservationSchema,
   settingsReadAt: Type.Optional(Nonempty),
-  lockedProfileSelectors: Type.Optional(Type.Array(Type.Enum(['route', 'frequency', 'mode']), { uniqueItems: true })),
+  lockedProfileSelectors: Type.Optional(Type.Array(Type.Pick(FieldSchema, ['key','segment']), { uniqueItems: true })),
   taskId: Type.Optional(nullable(Nonempty)), taskScope: Type.Optional(nullable(Nonempty)),
   taskStatus: Type.Optional(nullable(TaskSignalSchema)), currentArea: Type.Optional(nullable(NumericSignalSchema)),
   currentTime: Type.Optional(nullable(NumericSignalSchema)), chargingStatus: Type.Optional(nullable(ChargingSignalSchema)),

@@ -102,12 +102,19 @@ function preference(part: string): Partial<Preferences> | undefined {
   const times = /^(?!\d+$)(?:repeat |repeats )?([1-3])(?:x| times| פעמים)?$/u.exec(part);
   const wash = /^(?:wash (?:mops )?every |שטיפת מטליות כל )(\d+) (m²|m2|מ"ר|מ״ר|minutes|דקות)$/u.exec(part);
   const route = /^(quick|standard)(?: route)?$|^(?:מסלול )?(מהיר|רגיל)$/u.exec(part);
+  const roomRoute = /^(standard|intensive|deep) room route$|^(intensive|deep) route$|^מסלול (?:חדר )?(אינטנסיבי|עמוק)$|^מסלול חדר (רגיל)$/u.exec(part);
+  const mopping = /^(intensive|deep) (?:room )?mopping$|^שטיפה (אינטנסיבית|עמוקה)$/u.exec(part);
   if (mode) return { mode };
   else if (wet) return { wetness: Number(wet[1]) };
   else if (times || ['twice','פעמיים','once','פעם אחת','three times','שלוש פעמים'].includes(part))
     return { repeats: times ? Number(times[1]) : ['twice','פעמיים'].includes(part) ? 2 : ['once','פעם אחת'].includes(part) ? 1 : 3 };
   else if (level && part !== 'standard') return { suction: level };
   else if (route && part !== 'standard') return { route: route[1] === 'quick' || route[2] === 'מהיר' ? 'quick' : 'standard' };
+  else if (roomRoute || mopping) {
+    const value = (roomRoute ?? mopping)!.slice(1).find(Boolean);
+    return { roomRoute: value === 'standard' || value === 'רגיל' ? 'standard' :
+      value === 'deep' || value === 'עמוק' || value === 'עמוקה' ? 'deep' : 'intensive', ...mopping && { mode:'mopping' } };
+  }
   else if (wash) return { wash: /minutes|דקות/u.test(wash[2]!) ? { by: 'time', minutes: Number(wash[1]) } : { by: 'area', area: Number(wash[1]) } };
   else if (['wash by area','wash mops by area','שטיפת מטליות לפי שטח'].includes(part)) return { wash: { by: 'area' } };
   else if (['wash by time','wash mops by time','שטיפת מטליות לפי זמן'].includes(part)) return { wash: { by: 'time' } };

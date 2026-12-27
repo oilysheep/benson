@@ -3,9 +3,9 @@ import { isDeepStrictEqual } from 'node:util';
 import { decode, freeze } from '../../../integrations/openclaw/benson-routing/core/value.js';
 import { deny } from './errors.js';
 import { parseReadRequest, parseExecuteRequest, Nonempty, SafeInteger, Positive, type ExecutePlan,
-  ProfileSchema, type Profile, type Settings, type Room } from './schemas.js';
+  ProfileSchema, type Profile, type Settings, type Room, type ExecuteRequest } from './schemas.js';
 import { authorize, loadPolicy } from './policy.js';
-import { assertFreshMap, loadRegistry, requireCapability, reviewedRooms, resolveRoom, resolveRooms } from './registry.js';
+import { assertFreshMap, loadRegistry, requireCapability, reviewedRooms, resolveRoom, resolveRooms, type Registry } from './registry.js';
 
 export interface DomainEvidence { map?: unknown; profile?: unknown; options?: unknown; status?: unknown }
 const OptionsSchema = Type.Object({ observedAt: Nonempty, suction: Type.Optional(Type.Array(Type.String())),
@@ -26,6 +26,76 @@ function validateOptions(settings: Settings, raw: unknown, now: Date): void {
         (settings.wetness - range.min) % range.step !== 0) deny('SETTING_UNSUPPORTED', 'precondition', 'Wetness is outside current verified entity range');
   }
 }
+// Launch and archived restoration must agree on the currently authorized target,
+// profile and dispatch budget. A trial ID alone does not describe its scope.
+function cleanScope(registry: Registry, request: Extract<ExecuteRequest, {operation:'clean'}>, rooms: Room[],
+  subject: string, profileEvidence: unknown, now: Date) {
+  const scope = registry.underTest, liveScope = scope !== null && now.getTime() < Date.parse(scope.expiresAt);
+  let profile: Profile | undefined, homeGeometry: string | undefined, underTestId: string | null = null;
+  if (request.target.kind === 'home') {
+    const home = registry.capabilities.find(cap => cap.name === 'clean_home');
+    if (request.settings === undefined && home?.support === 'verified' && home.reviewedGeometrySha256) {
+      homeGeometry = home.reviewedGeometrySha256;
+    } else if (liveScope && scope?.capability === 'clean_home' && scope.subject === subject &&
+        request.settings === undefined && request.preferences === undefined && home?.support === 'reported') {
+      underTestId = scope.id;
+      homeGeometry = scope.reviewedGeometrySha256;
+    } else deny('CAPABILITY_UNSUPPORTED', 'precondition', 'Home cleaning requires reviewed geometry and authority');
+  } else {
+    const multi = rooms.length > 1, capName = multi ? 'clean_multi_room' : 'clean_single_room';
+    const cap = registry.capabilities.find(item => item.name === capName), first = rooms[0];
+    const profileTrial = liveScope && scope?.capability === 'clean_profiles' && scope.subject === subject &&
+      cap?.support === 'reported' && isDeepStrictEqual(rooms.map(room => room.slug), scope.rooms) &&
+      isDeepStrictEqual(request.preferences, scope.preferences);
+    if (profileTrial) underTestId = scope.id;
+    const verified = multi ? cap?.verifiedRoomSets?.some(set => sameRooms(set.rooms, rooms)) ||
+      registry.capabilities.some(item => item.name === 'clean_reviewed_rooms' && item.support === 'verified') &&
+      cap?.support === 'reported' && reviewedRooms(registry, rooms) :
+      first !== undefined && cap?.verifiedRooms?.some(item => item.room === first.slug);
+    if (!verified && !profileTrial) {
+      const scoped = liveScope && scope?.capability === capName && cap?.support === 'reported' &&
+        'subject' in scope && scope.subject === subject && request.settings === undefined &&
+        ('rooms' in scope ? sameRooms(scope.rooms, rooms) : 'room' in scope && rooms.length === 1 && first?.slug === scope.room);
+      if (!scoped || !scope) deny('CAPABILITY_UNSUPPORTED', 'precondition', 'Cleaning target is not verified or in the active canary scope');
+      underTestId = scope.id;
+    }
+  }
+  if (request.preferences !== undefined) {
+    if (request.settings || underTestId && scope?.capability !== 'clean_profiles') deny('CAPABILITY_UNSUPPORTED', 'precondition', 'Mixed setting or canary scope');
+    if (!underTestId) requireCapability(registry, 'clean_profiles', true);
+    const prefs = request.preferences;
+    if ((!rooms.length && (!homeGeometry || prefs.profiles || prefs.ordered || prefs.repeats)) || !reviewedRooms(registry, rooms) ||
+        (prefs.ordered && rooms.length < 2) ||
+        (prefs.profiles && (new Set(prefs.profiles.map(p => p.room)).size !== prefs.profiles.length ||
+          prefs.profiles.some(p => !rooms.some(r => r.slug === p.room) || !Object.keys(p.settings).length)))) {
+      deny('SETTING_UNSUPPORTED', 'precondition', 'Profile must bind only selected reviewed rooms');
+    }
+    profile = decode(ProfileSchema, profileEvidence, 'profile_evidence_invalid');
+    if (underTestId && scope?.capability === 'clean_profiles' &&
+        1 + profile.fields.filter(f => !isDeepStrictEqual(f.value, f.previous)).length * (prefs.lifetime === 'temporary' ? 2 : 1) > scope.maxDispatches)
+      deny('CAPABILITY_UNSUPPORTED', 'precondition', 'Cleaning and restoration exceed approved dispatch count');
+    if (!isDeepStrictEqual(profile.preferences, prefs) || (!profile.fields.length && !profile.repeats) ||
+        profile.fields.some(field => field.segment !== null && !rooms.some(room => room.segmentId === field.segment)) ||
+        profile.repeats && profile.repeats.length !== rooms.length)
+      deny('SETTING_UNVERIFIED', 'precondition', 'Profile has no exact device binding');
+  }
+  return {profile, homeGeometry, underTestId};
+}
+
+export function assertRestorationScope(registry: Registry, plan: ExecutePlan, now: Date) {
+  if (plan.operation !== 'clean' || !plan.targetKind || !plan.profile || plan.profile.preferences.lifetime !== 'temporary' ||
+      plan.settings || registry.mapFingerprint !== plan.mapFingerprint || registry.mapBinding.generation !== plan.mapGeneration)
+    deny('SETTING_UNVERIFIED', 'precondition', 'Invalid restoration scope');
+  const target = plan.targetKind === 'home' ? {kind:'home' as const} : {kind:'rooms' as const, rooms:plan.rooms.map(r => r.slug)};
+  const rooms = target.kind === 'rooms' ? resolveRooms(registry, target.rooms) : [];
+  const current = cleanScope(registry, {operation:'clean', target, preferences:plan.profile.preferences},
+    rooms, plan.requesterSubject, plan.profile, now);
+  if (current.underTestId !== plan.underTestId || current.homeGeometry !== plan.homeGeometrySha256 ||
+      !isDeepStrictEqual(rooms.map(({slug, segmentId}) => ({slug, segmentId})), plan.rooms))
+    deny('CAPABILITY_UNSUPPORTED', 'precondition', 'Restoration authority changed');
+  return plan.profile;
+}
+
 export function createDomainCore(registryConfig: unknown, policyConfig: unknown) {
   const registry = loadRegistry(registryConfig), policy = loadPolicy(policyConfig);
   function prepareRead(raw: unknown, identity: unknown, evidence: DomainEvidence = {}, now = new Date()) {
@@ -59,54 +129,8 @@ export function createDomainCore(registryConfig: unknown, policyConfig: unknown)
     if (request.operation === 'clean') {
       if (request.target.kind === 'rooms') rooms = resolveRooms(registry, request.target.rooms);
       mapGeneration = assertFreshMap(registry, evidence.map, now);
-      if (request.target.kind === 'home') {
-        const home = registry.capabilities.find(cap => cap.name === 'clean_home');
-        if (request.settings === undefined && home?.support === 'verified' && home.reviewedGeometrySha256) {
-          homeGeometry = home.reviewedGeometrySha256;
-        } else if (liveScope && scope?.capability === 'clean_home' && scope.subject === authorization.subject &&
-            request.settings === undefined && request.preferences === undefined && home?.support === 'reported') {
-          underTestId = scope.id;
-          homeGeometry = scope.reviewedGeometrySha256;
-        } else deny('CAPABILITY_UNSUPPORTED', 'precondition', 'Home cleaning requires reviewed geometry and authority');
-      } else {
-        const multi = rooms.length > 1, capName = multi ? 'clean_multi_room' : 'clean_single_room';
-        const cap = registry.capabilities.find(item => item.name === capName), first = rooms[0];
-        const profileTrial = liveScope && scope?.capability === 'clean_profiles' && scope.subject === authorization.subject &&
-          cap?.support === 'reported' && isDeepStrictEqual(rooms.map(room => room.slug), scope.rooms) &&
-          isDeepStrictEqual(request.preferences, scope.preferences);
-        if (profileTrial) underTestId = scope.id;
-        const verified = multi ? cap?.verifiedRoomSets?.some(set => sameRooms(set.rooms, rooms)) ||
-          registry.capabilities.some(item => item.name === 'clean_reviewed_rooms' && item.support === 'verified') &&
-          cap?.support === 'reported' && reviewedRooms(registry, rooms) :
-          first !== undefined && cap?.verifiedRooms?.some(item => item.room === first.slug);
-        if (!verified && !profileTrial) {
-          const scoped = liveScope && scope?.capability === capName && cap?.support === 'reported' &&
-            'subject' in scope && scope.subject === authorization.subject && request.settings === undefined &&
-            ('rooms' in scope ? sameRooms(scope.rooms, rooms) : 'room' in scope && rooms.length === 1 && first?.slug === scope.room);
-          if (!scoped || !scope) deny('CAPABILITY_UNSUPPORTED', 'precondition', 'Cleaning target is not verified or in the active canary scope');
-          underTestId = scope.id;
-        }
-        roomTaskSignal = true;
-      }
-      if (request.preferences !== undefined) {
-        if (request.settings || underTestId && scope?.capability !== 'clean_profiles') deny('CAPABILITY_UNSUPPORTED', 'precondition', 'Mixed setting or canary scope');
-        if (!underTestId) requireCapability(registry, 'clean_profiles', true);
-        const prefs = request.preferences;
-        if ((!rooms.length && (!homeGeometry || prefs.profiles || prefs.ordered || prefs.repeats)) || !reviewedRooms(registry, rooms) ||
-            (prefs.ordered && rooms.length < 2) ||
-            (prefs.profiles && (new Set(prefs.profiles.map(p => p.room)).size !== prefs.profiles.length ||
-              prefs.profiles.some(p => !rooms.some(r => r.slug === p.room) || !Object.keys(p.settings).length)))) {
-          deny('SETTING_UNSUPPORTED', 'precondition', 'Profile must bind only selected reviewed rooms');
-        }
-        profile = decode(ProfileSchema, evidence.profile, 'profile_evidence_invalid');
-        if (underTestId && scope?.capability === 'clean_profiles' &&
-            1 + profile.fields.filter(f => !isDeepStrictEqual(f.value, f.previous)).length * (prefs.lifetime === 'temporary' ? 2 : 1) > scope.maxDispatches)
-          deny('CAPABILITY_UNSUPPORTED', 'precondition', 'Cleaning and restoration exceed approved dispatch count');
-        if (!isDeepStrictEqual(profile.preferences, prefs) || (!profile.fields.length && !profile.repeats) ||
-            profile.fields.some(field => field.segment !== null && !rooms.some(room => room.segmentId === field.segment)) ||
-            profile.repeats && profile.repeats.length !== rooms.length)
-          deny('SETTING_UNVERIFIED', 'precondition', 'Profile has no exact device binding');
-      }
+      ({profile, homeGeometry, underTestId} = cleanScope(registry, request, rooms, authorization.subject, evidence.profile, now));
+      roomTaskSignal = request.target.kind === 'rooms';
       if (request.settings !== undefined) {
         const first = rooms[0];
         const settingMatch = (room: string, suction: string) => request.target.kind === 'rooms' && rooms.length === 1 &&

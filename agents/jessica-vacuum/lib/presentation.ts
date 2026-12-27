@@ -270,6 +270,7 @@ function cleaningOptions(p: Partial<Preferences>) {
   if (p.suction) parts.push('בעוצמת שאיבה ' + { quiet:'שקטה', standard:'רגילה', strong:'חזקה', turbo:'מקסימלית' }[p.suction]);
   if (p.wetness) parts.push('ברמת רטיבות ' + p.wetness);
   if (p.route) parts.push(p.route === 'standard' ? 'במסלול רגיל' : 'במסלול מהיר');
+  if (p.roomRoute) parts.push('במסלול שטיפה ' + { standard:'רגיל', intensive:'אינטנסיבי', deep:'עמוק' }[p.roomRoute]);
   if (p.repeats) parts.push(['בסבב אחד','בשני סבבים','בשלושה סבבים'][p.repeats-1]!);
   const wash = p.wash;
   if (wash) parts.push('עם שטיפת מטליות ' + (wash.by === 'room' ? 'אחרי כל חדר' :
@@ -321,7 +322,7 @@ function cleaningStart(data: ActionData, labels: unknown) {
   if (!p) return start;
   if (p.lifetime === 'persistent') return start + ' שמרתי את ההגדרות.';
   const names = { mode:'מצב הניקוי', suction:'עוצמת השאיבה', wetness:'רמת הרטיבות', route:'מסלול הניקוי',
-    repeats:'מספר הסבבים', sequence:'סדר החדרים', frequency:'תדירות שטיפת המטליות',
+    roomRoute:'מסלול השטיפה בחדר', repeats:'מספר הסבבים', sequence:'סדר החדרים', frequency:'תדירות שטיפת המטליות',
     area:'תדירות שטיפת המטליות', time:'תדירות שטיפת המטליות' };
   const changed = data.profileChanges?.filter(c => c.status === 'verified') ?? [];
   if (!changed.length) return start;
@@ -393,7 +394,7 @@ export function renderJessicaStartText(value: import('./results.js').Result, roo
     return cleaningStart(data, roomLabels);
   }
   if (value.data && 'profileChanges' in value.data && value.data.profileChanges?.length) {
-    const labels = { mode:'מצב ניקוי', suction:'עוצמת שאיבה', wetness:'רטיבות', route:'מסלול', repeats:'חזרות',
+    const labels = { mode:'מצב ניקוי', suction:'עוצמת שאיבה', wetness:'רטיבות', route:'מסלול', roomRoute:'מסלול שטיפה בחדר', repeats:'חזרות',
       sequence:'סדר חדרים', frequency:'תדירות שטיפת מטליות', area:'שטח לשטיפה', time:'זמן לשטיפה' };
     const changes = value.data.profileChanges.map(f => labels[f.key] +
       (f.segment === null ? '' : ' בחדר ' + f.segment) + ' (' + (f.status === 'verified' ? 'שינוי אומת' : 'שינוי אפשרי') + ')');

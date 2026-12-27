@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import Type, { type Static } from 'typebox';
 import { decode, object, plain, fail, freeze, timestamp } from '../../../integrations/openclaw/benson-routing/core/value.js';
-import { assertFreshMap, type Registry } from './registry.js';
+import { assertFreshMap, reviewedRooms, type Registry } from './registry.js';
 import { changedFields, CLEAN_START_WINDOW_MS } from './verification.js';
 import { MapSchema, Positive, SafeInteger, Nonempty, ShortcutTaskSchema, RECENT_HISTORY_LIMIT, type MapEvidence,
   ScheduleEntry, RecoveryKinds, DEVICE_LIST_LIMIT } from './schemas.js';
@@ -521,7 +521,20 @@ interface ObservedCleaning {
   // excludes requester-specific pause attribution for the rest of the run.
   invalid: false | 'pause' | 'conflict'; sequenceChanged?: boolean; modeSelected?: boolean; serviceAt?: string; nativeStartAt?: string;
 }
-const lockedSelectors = { route: 'select.jesica_cleaning_route', frequency: 'select.jesica_self_clean_frequency', mode: 'select.jesica_cleaning_mode' };
+export const profileFields = { mode: 'cleaning_mode', suction: 'suction_level', wetness: 'wetness_level', route: 'cleaning_route', roomRoute: 'cleaning_route',
+  repeats: 'cleaning_times', frequency: 'self_clean_frequency', area: 'self_clean_area', time: 'self_clean_time' } as const;
+const roomFields = ['suction','mode','wetness','repeats','roomRoute'] as const;
+export function profileEntityId(key: keyof typeof profileFields, segment: number | null) {
+  if (segment === null ? key === 'roomRoute' : !roomFields.some(field => field === key))
+    throw new Error('Invalid room profile field');
+  const domain = ['wetness','area','time'].includes(key) ? 'number' : 'select';
+  return domain + '.jesica_' + (segment === null ? '' : 'room_' + segment + '_') + profileFields[key];
+}
+const lockedSelectors = {route:profileEntityId('route',null),frequency:profileEntityId('frequency',null),mode:profileEntityId('mode',null)};
+function lockId({key,segment}: import('./schemas.js').Field) {
+  if (segment !== null) return key === 'mode' || key === 'repeats' ? profileEntityId(key,segment) : undefined;
+  return key === 'route' || key === 'frequency' || key === 'mode' ? lockedSelectors[key] : undefined;
+}
 const taskAlias = 'vacuum.jesica';
 const matchesSegments = (value: unknown, ids: number[]) => Array.isArray(value) && value.length === ids.length &&
   new Set(value).size === value.length && ids.every(id => value.includes(id));
@@ -598,6 +611,16 @@ export function stoppedRoomEnd(raw: unknown, priorHead: number, dispatchedAt: st
 export function createJessicaCompositeSource(registry: Registry, subject: string | readonly string[], now: () => number,
   readEntity: (id: string, authority: ReadAuthority) => Promise<unknown>) {
   const subjects = new Set(typeof subject === 'string' ? [subject] : subject);
+  const selectors = new Set(Object.values(lockedSelectors));
+  const profiles = registry.capabilities.some(c => c.name === 'clean_profiles' && c.support === 'verified');
+  const trial = registry.underTest?.capability === 'clean_profiles' ? registry.underTest : null;
+  if (profiles || trial) for (const key of Object.keys(profileFields) as (keyof typeof profileFields)[]) {
+    if (key !== 'roomRoute' && key !== 'repeats') selectors.add(profileEntityId(key,null));
+  }
+  for (const room of registry.rooms) {
+    if (!(profiles || trial?.rooms.includes(room.slug)) || !reviewedRooms(registry,[room])) continue;
+    for (const key of roomFields) selectors.add(profileEntityId(key,room.segmentId));
+  }
   let history: CleaningHistory | undefined, authority: ReadAuthority | undefined, run: ObservedCleaning | undefined;
   let profileMarker: Pick<Dispatch, 'operationId'|'stepIndex'> | undefined;
   let modeWrite: { operation: string; start: number; option: unknown; seen?: number } | undefined;
@@ -837,7 +860,7 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
   }
   return {
     assertControlCurrent,
-    entityIds: [device, taskAlias, COMPLETION_HISTORY_ENTITY, SENSOR_FIELDS.chargingStatus, ...Object.values(lockedSelectors)],
+    entityIds: [device, taskAlias, COMPLETION_HISTORY_ENTITY, SENSOR_FIELDS.chargingStatus, ...selectors],
     assertStartCurrent(requester: string, marked?: Dispatch) {
       if (!authority || !history || authority.signal.aborted || !subjects.has(requester))
         fail('jessica_completion_source_unavailable');
@@ -907,10 +930,11 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
         const field = binding.plan.profile?.fields[i], key = field?.key;
         // last_changed alone cannot exclude a same-value selection across a gap.
         if (field?.key === 'mode' && field.segment === null && (!active || active.modeSelected)) return null;
-        if (!active || key !== 'route' && key !== 'frequency' && !(key === 'mode' && field?.segment === null)) return stamp;
-        const transition = active.unlocks.get(lockedSelectors[key]);
+        const id = field && lockId(field);
+        if (!id || !field) return stamp;
+        const transition = active?.unlocks.get(id);
         if (transition === null ||
-            key === 'mode' && field?.value === 'mopping_after_sweeping' && transition?.locked !== stamp) return null;
+            (field.segment !== null || key === 'mode' && field.value === 'mopping_after_sweeping') && transition?.locked !== stamp) return null;
         return transition?.locked === stamp ? transition.restored : stamp;
       });
     },
@@ -950,7 +974,7 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
             else modeWrite = undefined;
           }
         }
-        if (run) for (const id of Object.values(lockedSelectors)) if (includes(id)) run.unlocks.set(id, null);
+        if (run) for (const id of selectors) if (includes(id)) run.unlocks.set(id, null);
       }
       if (setting && (!run || run.candidate || run.controlSeen && !activityPending)) {
         if (run && d.service === 'vacuum_set_cleaning_sequence') run.sequenceChanged = true;
@@ -1050,23 +1074,23 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
             }
           } else if (d.completed === false && /CLEANING/u.test(String(d.status)) && !/PAUSED/u.test(String(d.status))) run.invalid = 'conflict';
         }
-      } else if (event.event_type === 'state_changed' && Object.values(lockedSelectors).includes(d.entity_id)) {
+      } else if (event.event_type === 'state_changed' && typeof d.entity_id === 'string' && selectors.has(d.entity_id)) {
         const id = d.entity_id, old = d.old_state, next = d.new_state;
         const changed = !plain(old) || !plain(next) || old.state !== next.state;
-        if (changed) profileMarker = undefined;
-        if (!run || fired < Date.parse(run.dispatchedAt)) return null;
-        const field = run.dispatch.plan.profile?.fields.find(f =>
-          (f.key === 'route' || f.key === 'frequency' || f.key === 'mode' && f.segment === null) && lockedSelectors[f.key] === id);
         // Mode options can change without a new value revision.
         const revision = id === lockedSelectors.mode ? 'last_changed' : 'last_updated';
         if (!changed && id === lockedSelectors.mode && timestamp(old.last_changed) && old.last_changed === next.last_changed) return null;
-        // A mode restore can reset a route that was never requested.
-        if (field || changed && id === lockedSelectors.route &&
-            run.dispatch.plan.profile?.fields.some(f => f.key === 'mode' && f.segment === null)) readinessRevision++;
-        if (!field) return null;
+        // App edits can bypass HA service calls. Both write fences must
+        // observe the change even when a restart dropped the original run.
+        profileMarker = undefined;
+        readinessRevision++;
+        if (!run || fired < Date.parse(run.dispatchedAt)) return null;
+        const field = run.dispatch.plan.profile?.fields.find(f =>
+          f.key !== 'sequence' && profileEntityId(f.key, f.segment) === id);
+        if (!field || !lockId(field)) return null;
         if (plain(next) && next.entity_id === id && next.state === 'unavailable' && !run.unlocks.has(id)) return null;
         if (!run.unlocks.has(id) && plain(old) && plain(next) && old.entity_id === id && next.entity_id === id &&
-          (field.key !== 'mode' || field.value === 'mopping_after_sweeping') &&
+          (id !== lockedSelectors.mode || field.value === 'mopping_after_sweeping') &&
           old.state === 'unavailable' && next.state === field.value && timestamp(old[revision]) && timestamp(next[revision]) &&
           Date.parse(old[revision]) >= Date.parse(run.dispatchedAt) && Date.parse(old[revision]) < Date.parse(next[revision]) &&
           Date.parse(next[revision]) <= fired) {
