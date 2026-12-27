@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import Type, { type Static } from 'typebox';
 import { decode, object, plain, fail, freeze, timestamp } from '../../../integrations/openclaw/benson-routing/core/value.js';
 import { assertFreshMap, type Registry } from './registry.js';
-import { CLEAN_START_WINDOW_MS } from './verification.js';
+import { changedFields, CLEAN_START_WINDOW_MS } from './verification.js';
 import { MapSchema, Positive, SafeInteger, Nonempty, ShortcutTaskSchema, type MapEvidence } from './schemas.js';
 import { deny } from './errors.js';
 import type { Observation, ReadData, ReadItem } from './results.js';
@@ -21,7 +21,7 @@ export const waterWarning = (name:string) => waterWarnings.some(value => value =
 export const FaultConditionSchema = Type.Union([Type.Enum([...deviceWarnings,...waterWarnings,'Brush','device']),
   Type.String({pattern:'^device-[a-f0-9]{64}$'})]);
 
-function deviceWarningsAt(state:unknown, a:Record<string,unknown>) {
+export function deviceWarningsAt(state:unknown, a:Record<string,unknown>) {
   const conditions = new Set<string>();
   const known = (name:unknown): name is typeof deviceWarnings[number] => deviceWarnings.some(value => value === name);
   if (known(a.error)) conditions.add(a.error);
@@ -114,7 +114,9 @@ function sensorEvidence(states: ReadonlyMap<string, HaEntity>, name: Sensor, typ
   const entity = states.get(SENSOR_FIELDS[name]), raw = entity?.state, updated = entity?.last_updated ?? null;
   if (entity && (!updated || !Number.isFinite(Date.parse(updated)) || Date.parse(updated) > Date.parse(observedAt))) deny('READ_INVALID', 'verification', 'Invalid sensor source timestamp');
   // A mapped unit covers an omitted HA attribute, never a contradictory one.
-  const reportedUnit = entity?.attributes.unit_of_measurement;
+  const nativeUnit = entity?.attributes.unit_of_measurement;
+  // Dreame's UNIT_TIMES is the native spelling of the canonical count unit.
+  const reportedUnit = nativeUnit === 'x' ? 'count' : nativeUnit;
   const unavailable = !entity || raw === 'unknown' || raw === 'unavailable' || raw === null ||
     (reportedUnit != null && reportedUnit !== unit);
   let value: string | number | null = null;
@@ -416,9 +418,9 @@ interface ObservedCleaning {
   maintenanceAt?: string; settledAt?: string; faultAt?: string; interruption?: boolean; blocked?: boolean;
   // A pause alone excludes terminal success. Contradictory evidence also
   // excludes requester-specific pause attribution for the rest of the run.
-  invalid: false | 'pause' | 'conflict'; sequenceChanged?: boolean; serviceAt?: string; nativeStartAt?: string;
+  invalid: false | 'pause' | 'conflict'; sequenceChanged?: boolean; modeSelected?: boolean; serviceAt?: string; nativeStartAt?: string;
 }
-const lockedSelectors = { route: 'select.jesica_cleaning_route', frequency: 'select.jesica_self_clean_frequency' };
+const lockedSelectors = { route: 'select.jesica_cleaning_route', frequency: 'select.jesica_self_clean_frequency', mode: 'select.jesica_cleaning_mode' };
 const taskAlias = 'vacuum.jesica';
 const matchesSegments = (value: unknown, ids: number[]) => Array.isArray(value) && value.length === ids.length &&
   new Set(value).size === value.length && ids.every(id => value.includes(id));
@@ -496,6 +498,8 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
   readEntity: (id: string, authority: ReadAuthority) => Promise<unknown>) {
   const subjects = new Set(typeof subject === 'string' ? [subject] : subject);
   let history: CleaningHistory | undefined, authority: ReadAuthority | undefined, run: ObservedCleaning | undefined;
+  let profileMarker: Pick<Dispatch, 'operationId'|'stepIndex'> | undefined;
+  let modeWrite: { operation: string; start: number; option: unknown; seen?: number } | undefined;
   let historyUnavailableAt = 0;
   let idle: Static<typeof CompletionEventSchema> | undefined, readinessRevision = 0;
   let readyAttributes: Record<string, unknown> | undefined;
@@ -743,7 +747,12 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
           fail('jessica_control_dispatch_unbound');
         return;
       }
-      if (marked && (!run || run.invalid || run.dispatch.operationId !== marked.operationId ||
+      if (marked?.plan.profile) {
+        if (profileMarker?.operationId !== marked.operationId || profileMarker.stepIndex !== marked.stepIndex)
+          fail('jessica_profile_dispatch_changed');
+        if (marked.stepIndex < changedFields(marked.plan.profile).length) return;
+      }
+      if (marked && (!run || run.invalid || run.modeSelected || run.dispatch.operationId !== marked.operationId ||
           run.dispatch.resourceGeneration !== marked.resourceGeneration || run.serviceAt || run.nativeStartAt || run.candidate))
         fail('jessica_completion_dispatch_unbound');
     },
@@ -756,6 +765,24 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
       authority = bound; activityBarrier(now());
     },
     dispatch(active: Dispatch) {
+      // The selector can be reselected without advancing last_changed. Witness
+      // exactly one matching write from its marker until the launch takes over.
+      const profile = active.plan.profile;
+      if (profile && !active.plan.controlOf) {
+        profileMarker = { operationId: active.operationId, stepIndex: active.stepIndex };
+        const writes = changedFields(profile);
+        const mode = writes.find(f => f.key === 'mode' && f.segment === null);
+        if (mode && active.stepIndex === writes.indexOf(mode)) {
+          if (!timestamp(active.dispatchStartedAt)) fail('jessica_mode_marker_missing');
+          modeWrite = { operation: active.operationId, start: Date.parse(active.dispatchStartedAt), option: mode.value };
+        } else if (mode && active.stepIndex > writes.indexOf(mode)) {
+          const revision = active.before.profileUpdatedAt?.[profile.fields.indexOf(mode)];
+          if (modeWrite?.operation !== active.operationId || modeWrite.seen === undefined ||
+              !timestamp(revision) || modeWrite.seen > Date.parse(revision)) fail('jessica_mode_selection_unverified');
+        }
+        if (active.stepIndex < writes.length) return;
+      }
+      modeWrite = undefined;
       idle = undefined;
       if (active.plan.controlOf) {
         assertControlCurrent(active,'prepare');
@@ -774,13 +801,15 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
     // Only a witnessed HA unavailable -> original option transition replaces a
     // launch revision. A gap, edit or restart leaves the original fence intact.
     restorationRevisions(binding: OwnedRoom, revisions: string[]) {
-      const active = run;
-      if (!active || active.dispatch.operationId !== binding.owner.operationId || active.invalid) return revisions;
+      const active = run?.dispatch.operationId === binding.owner.operationId && !run.invalid ? run : null;
       return revisions.map((stamp, i) => {
-        const key = binding.plan.profile?.fields[i]?.key;
-        if (key !== 'route' && key !== 'frequency') return stamp;
+        const field = binding.plan.profile?.fields[i], key = field?.key;
+        // last_changed alone cannot exclude a same-value selection across a gap.
+        if (field?.key === 'mode' && field.segment === null && (!active || active.modeSelected)) return null;
+        if (!active || key !== 'route' && key !== 'frequency' && !(key === 'mode' && field?.segment === null)) return stamp;
         const transition = active.unlocks.get(lockedSelectors[key]);
-        if (transition === null) return null;
+        if (transition === null ||
+            key === 'mode' && field?.value === 'mopping_after_sweeping' && transition?.locked !== stamp) return null;
         return transition?.locked === stamp ? transition.restored : stamp;
       });
     },
@@ -799,12 +828,29 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
       const body = d.service_data, target = plain(body) && body.entity_id;
       const targets = Array.isArray(target) ? target : typeof target === 'string' ? [target] : [];
       if (targets.length && targets.every(id => typeof id === 'string' && id !== 'all' && !id.includes('.jesica'))) return;
+      // No service for this device may intervene between a profile marker
+      // and the synchronous pre-POST check, even a same-value selection.
+      profileMarker = undefined;
       // Profile writes are not robot starts. A restore after a terminal must
       // not require a second cleaning event to establish fresh readiness.
       const setting = d.domain === 'number' && d.service === 'set_value' || d.domain === 'select' && d.service === 'select_option' ||
         d.domain === 'dreame_vacuum' && d.service === 'vacuum_set_cleaning_sequence';
-      if (run && d.domain === 'select') for (const id of Object.values(lockedSelectors))
-        if (!targets.length || targets.includes('all') || targets.includes(id)) run.unlocks.set(id, null);
+      if (d.domain === 'select') {
+        const includes = (id: string) => !targets.length || targets.includes('all') || targets.includes(id);
+        const mode = lockedSelectors.mode;
+        if (includes(mode)) {
+          if (run) run.modeSelected = true;
+          if (modeWrite) {
+            if (modeWrite.seen === undefined && d.service === 'select_option' && plain(body) &&
+                body.entity_id === mode && body.option === modeWrite.option && Object.keys(body).length === 2 &&
+                plain(raw.context) && typeof raw.context.user_id === 'string' && raw.context.user_id && raw.context.parent_id === null &&
+                timestamp(raw.time_fired) && Date.parse(raw.time_fired) >= modeWrite.start && Date.parse(raw.time_fired) <= now())
+              modeWrite.seen = Date.parse(raw.time_fired);
+            else modeWrite = undefined;
+          }
+        }
+        if (run) for (const id of Object.values(lockedSelectors)) if (includes(id)) run.unlocks.set(id, null);
+      }
       if (setting && (!run || run.candidate || run.controlSeen && !activityPending)) {
         if (run && d.service === 'vacuum_set_cleaning_sequence') run.sequenceChanged = true;
         readinessRevision++;
@@ -904,18 +950,26 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
           } else if (d.completed === false && /CLEANING/u.test(String(d.status)) && !/PAUSED/u.test(String(d.status))) run.invalid = 'conflict';
         }
       } else if (event.event_type === 'state_changed' && Object.values(lockedSelectors).includes(d.entity_id)) {
-        if (!run || fired < Date.parse(run.dispatchedAt)) return null;
         const id = d.entity_id, old = d.old_state, next = d.new_state;
+        const changed = !plain(old) || !plain(next) || old.state !== next.state;
+        if (changed) profileMarker = undefined;
+        if (!run || fired < Date.parse(run.dispatchedAt)) return null;
         const field = run.dispatch.plan.profile?.fields.find(f =>
-          (f.key === 'route' || f.key === 'frequency') && lockedSelectors[f.key] === id);
+          (f.key === 'route' || f.key === 'frequency' || f.key === 'mode' && f.segment === null) && lockedSelectors[f.key] === id);
+        // Mode options can change without a new value revision.
+        const revision = id === lockedSelectors.mode ? 'last_changed' : 'last_updated';
+        if (!changed && id === lockedSelectors.mode && timestamp(old.last_changed) && old.last_changed === next.last_changed) return null;
+        // A mode restore can reset a route that was never requested.
+        if (field || changed && id === lockedSelectors.route &&
+            run.dispatch.plan.profile?.fields.some(f => f.key === 'mode' && f.segment === null)) readinessRevision++;
         if (!field) return null;
-        readinessRevision++;
         if (plain(next) && next.entity_id === id && next.state === 'unavailable' && !run.unlocks.has(id)) return null;
         if (!run.unlocks.has(id) && plain(old) && plain(next) && old.entity_id === id && next.entity_id === id &&
-          old.state === 'unavailable' && next.state === field.value && timestamp(old.last_updated) && timestamp(next.last_updated) &&
-          Date.parse(old.last_updated) >= Date.parse(run.dispatchedAt) && Date.parse(old.last_updated) < Date.parse(next.last_updated) &&
-          Date.parse(next.last_updated) <= fired) {
-          run.unlocks.set(id, { locked: old.last_updated, restored: next.last_updated });
+          (field.key !== 'mode' || field.value === 'mopping_after_sweeping') &&
+          old.state === 'unavailable' && next.state === field.value && timestamp(old[revision]) && timestamp(next[revision]) &&
+          Date.parse(old[revision]) >= Date.parse(run.dispatchedAt) && Date.parse(old[revision]) < Date.parse(next[revision]) &&
+          Date.parse(next[revision]) <= fired) {
+          run.unlocks.set(id, { locked: old[revision], restored: next[revision] });
         } else run.unlocks.set(id, null);
         return null;
       } else if (event.event_type === 'state_changed' && d.entity_id === COMPLETION_HISTORY_ENTITY) {

@@ -4,7 +4,7 @@ import type { AnyDomainResult } from '../../../integrations/openclaw/benson-rout
 import { validateDomainResultEnvelope, readDomainFactsData } from '../../../integrations/openclaw/benson-routing/core/domain-result.js';
 import { validateResult, ResultSchema, type ActionData, type Result, type ReadItem } from './results.js';
 import type { DeliverySummary } from './operation-state.js';
-import type { JessicaWarning } from './ha-read.js';
+import { waterWarning, type JessicaWarning } from './ha-read.js';
 import type { Registry } from './registry.js';
 import type { ExecutePlan, Preferences } from './schemas.js';
 import { formatUserDatetime } from '../../../shared/benson-datetime.js';
@@ -31,8 +31,18 @@ export function renderJessicaStatusText(raw: unknown, now: Date): string {
     ? 'בטעינה. המשימה מסומנת כהושלמה ואין דיווח על חדר פעיל. ייתכן שמתבצעת שטיפת מטליות בעמדה'
     : ['docked', 'idle', 'cleaning', 'returning', 'paused', 'stopped', 'error'].includes(data.state) ? data.state : 'לא ידוע';
   const retrieved = formatUserDatetime(data.observedAt, 'Asia/Jerusalem', { now });
+  // Sensor states use Dreame's translation keys. Render only the matching
+  // sensor's known conditions, with that sensor's own update time.
+  const warnings = health.flatMap(item => {
+    if (!['error','lowWaterWarning'].includes(item.name) || !('availability' in item) ||
+        item.availability !== 'available' || !item.sourceUpdatedAt || item.unit !== null) return [];
+    const label = Object.entries(warningLabels).find(([name]) =>
+      waterWarning(name) === (item.name === 'lowWaterWarning') && name.toLowerCase().replaceAll(' ', '_') === item.value);
+    return label ? [label[1] + sourceNote(item.sourceUpdatedAt, retrieved, now)] : [];
+  });
   return `מצב Jessica: ${state}, סוללה: ${data.batteryLevel === null ? 'לא ידוע' : `${data.batteryLevel}%`}` +
-    `${sourceNote(data.sourceUpdatedAt, retrieved, now)}. לפי נתוני Home Assistant שנקראו ${retrieved}.`;
+    `${sourceNote(data.sourceUpdatedAt, retrieved, now)}. לפי נתוני Home Assistant שנקראו ${retrieved}.` +
+    (warnings.length ? ` החיישנים מדווחים ש${hebrewList(warnings)}.` : '');
 }
 /** The inventory is read-only. Registry evidence does not establish live availability. */
 export function renderJessicaReadText(facts: Result, now: Date): string {
@@ -74,15 +84,19 @@ export function renderJessicaReadText(facts: Result, now: Date): string {
     const life = (key:string, label:string) => label + ' — ' + ([
       measurement(data.items,key+'Percent','%','%'), measurement(data.items,key+'Hours','h',' שעות')
     ].filter(Boolean).join(', ') || 'אין נתונים');
-    const presence = (key: string) => {
+    const supply = (key: string, states: Record<string,string>) => {
       const item = data.items.find(i => i.name === key);
       if (!item || !('availability' in item) || item.availability !== 'available' || item.unit !== null) return 'אין נתונים';
-      const text = item.value === 'installed' ? 'זוהה' : item.value === 'not_installed' ? 'לא מותקן' : null;
+      const text = item.value === 'installed' ? 'זוהה' :
+        typeof item.value === 'string' && Object.hasOwn(states,item.value) ? states[item.value] : null;
       return text ? text + sourceNote(item.sourceUpdatedAt, retrieved, now) : 'לא ידוע';
     };
     return [life('filter','מסנן'), life('mainBrush','מברשת ראשית'), life('sideBrush','מברשת צד'),
-      life('sensorCare','ניקוי חיישנים'), 'חומר ניקוי — ' + presence('detergent') + ', שקית אבק — ' + presence('dustBag'),
-      'מכל מים נקיים — ' + presence('cleanWaterTank') + ', מכל מים מלוכלכים — ' + presence('dirtyWaterTank'), observed].join('\n');
+      life('sensorCare','ניקוי חיישנים'),
+      'חומר ניקוי — ' + supply('detergent',{disabled:'מושבת',low_detergent:'מפלס נמוך'}) +
+        ', שקית אבק — ' + supply('dustBag',{not_installed:'לא מותקנת',check:'דרושה בדיקה'}),
+      'מכל מים נקיים — ' + supply('cleanWaterTank',{not_installed:'לא מותקן',low_water:'מפלס נמוך'}) +
+        ', מכל מים מלוכלכים — ' + supply('dirtyWaterTank',{not_installed_or_full:'אינו מותקן או מלא'}), observed].join('\n');
   }
   throw new Error('jessica_read_presentation_operation');
 }

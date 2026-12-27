@@ -73,8 +73,8 @@ export function cleaningControl(text: string) {
 }
 export function isJessicaRoomActionRequest(text: string): boolean { return !!cleaningControl(text) || !!cleaningCommand(text); }
 const modes = new Map<string, NonNullable<RoomProfile['mode']>>([
-  ...['vacuum', 'vacuum only', 'שאיבה', 'שאיבה בלבד', 'שאבי', 'תשאבי'].map(v => [v, 'sweeping'] as const),
-  ...['mop', 'mop only', 'שטיפה', 'שטיפה בלבד', 'שטפי', 'תשטפי'].map(v => [v, 'mopping'] as const),
+  ...['vacuum', 'vacuum only', 'ללא שטיפה', 'שאיבה', 'שאיבה בלבד', 'שאבי', 'תשאבי'].map(v => [v, 'sweeping'] as const),
+  ...['mop', 'mop only', 'ללא שאיבה', 'שטיפה', 'שטיפה בלבד', 'שטפי', 'תשטפי'].map(v => [v, 'mopping'] as const),
   ['vacuum and mop','sweeping_and_mopping'], ['שאיבה ושטיפה','sweeping_and_mopping'],
   ['mop after vacuum','mopping_after_sweeping'], ['שטיפה אחרי שאיבה','mopping_after_sweeping'],
 ]);
@@ -83,30 +83,49 @@ const suction = new Map<string, NonNullable<RoomProfile['suction']>>([
   ['standard','standard'], ['רגילה','standard'], ['בינונית','standard'],
   ['strong','strong'], ['חזקה','strong'], ['intense','strong'], ['turbo','turbo'], ['טורבו','turbo'], ['max','turbo'], ['מקסימלית','turbo'],
 ]);
+function preference(part: string): Partial<Preferences> | undefined {
+  const mode = modes.get(part);
+  const fan = /^(?:(?:suction|עוצמת שאיבה|שאיבה) )?(\S+)(?: suction)?$/u.exec(part);
+  const level = fan && suction.get(fan[1]!);
+  const wet = /^(?:wetness|רטיבות|רמת רטיבות) (\d+)$/u.exec(part);
+  const times = /^(?!\d+$)(?:repeat |repeats )?([1-3])(?:x| times| פעמים)?$/u.exec(part);
+  const wash = /^(?:wash (?:mops )?every |שטיפת מטליות כל )(\d+) (m²|m2|מ"ר|מ״ר|minutes|דקות)$/u.exec(part);
+  const route = /^(quick|standard)(?: route)?$|^(?:מסלול )?(מהיר|רגיל)$/u.exec(part);
+  if (mode) return { mode };
+  else if (wet) return { wetness: Number(wet[1]) };
+  else if (times || ['twice','פעמיים','once','פעם אחת','three times','שלוש פעמים'].includes(part))
+    return { repeats: times ? Number(times[1]) : ['twice','פעמיים'].includes(part) ? 2 : ['once','פעם אחת'].includes(part) ? 1 : 3 };
+  else if (level && part !== 'standard') return { suction: level };
+  else if (route && part !== 'standard') return { route: route[1] === 'quick' || route[2] === 'מהיר' ? 'quick' : 'standard' };
+  else if (wash) return { wash: /minutes|דקות/u.test(wash[2]!) ? { by: 'time', minutes: Number(wash[1]) } : { by: 'area', area: Number(wash[1]) } };
+  else if (['wash by area','wash mops by area','שטיפת מטליות לפי שטח'].includes(part)) return { wash: { by: 'area' } };
+  else if (['wash by time','wash mops by time','שטיפת מטליות לפי זמן'].includes(part)) return { wash: { by: 'time' } };
+  else if (['wash by room','wash mops by room','שטיפת מטליות לפי חדר'].includes(part)) return { wash: { by: 'room' } };
+  return undefined;
+}
+// Only a named option can begin a setting without a delimiter. Preserve
+// compound modes and keep an unlabelled adjective or number ambiguous.
+function namedSetting(input: string) {
+  const joined = input.startsWith('ו') ? input.slice(1) : input;
+  const text = joined.startsWith('ב') ? joined.slice(1) : joined;
+  return ['מסלול','שאיבה','עוצמת שאיבה','רטיבות','רמת רטיבות','שטיפה','ללא','שטיפת מטליות']
+    .some(key => text === key || text.startsWith(key + ' ') || text.startsWith(key + ',')) ? text : undefined;
+}
 function parsePreferences(input: string): Partial<Preferences> {
   const values: Partial<Preferences> = {};
-  for (const part of input.split(/\s*,\s*|\s+plus\s+/u)) {
-    const mode = modes.get(part);
-    const fan = /^(?:(?:suction|עוצמת שאיבה|שאיבה) )?(\S+)(?: suction)?$/u.exec(part);
-    const level = fan && suction.get(fan[1]!);
-    const wet = /^(?:wetness|רטיבות|רמת רטיבות) (\d+)$/u.exec(part);
-    const times = /^(?!\d+$)(?:repeat |repeats )?([1-3])(?:x| times| פעמים)?$/u.exec(part);
-    const wash = /^(?:wash (?:mops )?every |שטיפת מטליות כל )(\d+) (m²|m2|מ"ר|מ״ר|minutes|דקות)$/u.exec(part);
-    const route = /^(quick|standard)(?: route)?$|^(?:מסלול )?(מהיר|רגיל)$/u.exec(part);
-    let add: Partial<Preferences>;
-    if (mode) add = { mode };
-    else if (wet) add = { wetness: Number(wet[1]) };
-    else if (times || ['twice','פעמיים','once','פעם אחת','three times','שלוש פעמים'].includes(part))
-      add = { repeats: times ? Number(times[1]) : ['twice','פעמיים'].includes(part) ? 2 : ['once','פעם אחת'].includes(part) ? 1 : 3 };
-    else if (level && part !== 'standard') add = { suction: level };
-    else if (route && part !== 'standard') add = { route: route[1] === 'quick' || route[2] === 'מהיר' ? 'quick' : 'standard' };
-    else if (wash) add = { wash: /minutes|דקות/u.test(wash[2]!) ? { by: 'time', minutes: Number(wash[1]) } : { by: 'area', area: Number(wash[1]) } };
-    else if (['wash by area','wash mops by area','שטיפת מטליות לפי שטח'].includes(part)) add = { wash: { by: 'area' } };
-    else if (['wash by time','wash mops by time','שטיפת מטליות לפי זמן'].includes(part)) add = { wash: { by: 'time' } };
-    else if (['wash by room','wash mops by room','שטיפת מטליות לפי חדר'].includes(part)) add = { wash: { by: 'room' } };
-    else return deny(/^(?:עוצמת )?שאיבה /u.test(part) ? 'SUCTION_UNCLEAR' : 'SETTING_UNCLEAR', 'input', 'Setting needs clarification');
-    if (Object.keys(add).some(k => Object.hasOwn(values, k))) deny('SETTING_UNCLEAR', 'input', 'Duplicate setting');
-    Object.assign(values, add);
+  for (let group of input.split(/\s*,\s*|\s+plus\s+/u)) {
+    group = namedSetting(group) ?? group;
+    do {
+      let add = preference(group), next: string | undefined;
+      for (let at = group.lastIndexOf(' '); !add && at > 0; at = group.lastIndexOf(' ', at - 1)) {
+        next = namedSetting(group.slice(at + 1));
+        if (next) add = preference(group.slice(0, at));
+      }
+      if (!add) return deny(/^(?:עוצמת )?שאיבה /u.test(group) ? 'SUCTION_UNCLEAR' : 'SETTING_UNCLEAR', 'input', 'Setting needs clarification');
+      if (Object.keys(add).some(k => Object.hasOwn(values, k))) deny('SETTING_UNCLEAR', 'input', 'Duplicate setting');
+      Object.assign(values, add);
+      group = next ?? '';
+    } while (group);
   }
   return values;
 }
@@ -115,20 +134,29 @@ const withoutArticle = (item: string) => item.replace(/^(?:the |את )/u,'');
 export function resolveJessicaRoomAction(registry: Registry, text: string) {
   const match = cleaningCommand(text);
   if (!match) return fail('jessica_action_request_unsupported');
+  return cleaningSelection(registry, match[2]!, modes.get(match[1]!));
+}
+function cleaningSelection(registry: Registry, input: string, verb?: RoomProfile['mode']) {
   const save = /(?:,? (?:and save settings|and save as default|ושמור כברירת מחדל|ושמרי כברירת מחדל))$/u;
-  const lifetime = save.test(match[2]!) ? 'persistent' : 'temporary';
-  let body = match[2]!.replace(save,'');
-  if (!/ with | עם |:/u.test(body)) {
-    body = body.replace(/ ב?(מסלול |שאיבה |עוצמת שאיבה |רטיבות |שטיפה בלבד)/u, ' עם $1');
+  const lifetime = save.test(input) ? 'persistent' : 'temporary';
+  const body = input.replace(save,'');
+  let [selection, ...options] = body.split(/ with | עם /u);
+  if (!options.length && !body.includes(':')) {
+    for (let at = body.indexOf(' '); at > 0; at = body.indexOf(' ', at + 1)) {
+      const settings = namedSetting(body.slice(at + 1));
+      if (!settings) continue;
+      selection = body.slice(0, at);
+      options.push(settings);
+      break;
+    }
   }
-  const [selection, ...options] = body.split(/ with | עם /u);
+  if (options.length && selection?.endsWith(',')) selection = selection.slice(0, -1).trimEnd();
   if (!selection || options.length > 1) return deny('CLEANING_UNCLEAR', 'input', 'Ambiguous cleaning request');
   // A count after a room-specific colon belongs to that room.
   const count = selection.includes(':') ? null : / (twice|once|three times|פעמיים|שלוש פעמים|פעם אחת)$/u.exec(selection);
   const targets = count ? selection.slice(0, count.index) : selection;
   if (count) options[0] = [count[1], ...options].join(', ');
   const prefs: Preferences = { lifetime, ...(options.length ? parsePreferences(options[0]!) : {}) };
-  const verb = modes.get(match[1]!);
   if (verb && prefs.mode) deny('SETTING_UNCLEAR', 'input', 'Duplicate mode');
   if (verb) prefs.mode = verb;
   const home = /^(?:home|whole (?:home|house)|entire (?:home|house)|כל הבית|הבית)$/u.test(targets);
@@ -177,7 +205,9 @@ export type JessicaMeaning = Type.Static<typeof JessicaMeaningSchema>;
 // The semantic decision can resolve the action word inside an affirmative
 // send directive. The host independently bounds the entire object of that
 // directive. A model-chosen span cannot consume a modifier or part of a room.
-function directedRooms(registry: Registry, text: string) {
+function directedAction(registry: Registry, text: string) {
+  // Never reinterpret a recognized verb whose arguments failed validation.
+  if (cleaningCommand(text)) return null;
   const clause = sendJessica.exec(commandText(text))?.[1];
   const boundary = clause?.indexOf(' ') ?? -1;
   if (!clause?.startsWith('ל') || boundary < 2) return null;
@@ -185,7 +215,7 @@ function directedRooms(registry: Registry, text: string) {
   const term = clause.slice(1, boundary);
   if ([...term].some(letter => letter < 'א' || letter > 'ת') ||
       registry.aliasOwners[term] || modes.has(term) || suction.has(term)) return null;
-  return resolveRooms(registry, clause.slice(boundary + 1).split(roomSeparator).map(withoutArticle));
+  return cleaningSelection(registry, clause.slice(boundary + 1));
 }
 
 /** Consume the bound interpretation once. The child has no action tool.
@@ -224,12 +254,15 @@ function resolveJessicaMeaning(result: AnyDomainResult, witness: Result, source:
   if (decision === 'no_action') return reject('NO_ACTION_REQUESTED');
   if (decision === 'unsupported') return reject('CAPABILITY_UNSUPPORTED');
   // A room-only answer cannot satisfy or discard an unsupported constraint.
-  if (parts.some(p => p.role === 'constraint')) return reject('CONSTRAINT_UNSUPPORTED');
+  const constrained = parts.some(p => p.role === 'constraint');
   const references = parts.filter(p => p.role === 'room').map(p => p.text);
   const unresolved = parts.filter(p => p.role === 'unresolved');
+  if (constrained && (decision !== 'request' || operation !== 'clean' || unresolved.length || !references.length))
+    return reject('CONSTRAINT_UNSUPPORTED');
   if (conversation.kind !== 'direct' || parts.filter(p => p.role === 'directive').length !== 1)
     return reject('JESSICA_INTERPRETATION_UNAVAILABLE');
-  if (decision === 'request' && /\p{Number}/u.test(current.text)) return reject('JESSICA_INTERPRETATION_UNAVAILABLE');
+  if (decision === 'request' && parts.some(p => p.role !== 'constraint' && /\p{Number}/u.test(p.text)))
+    return reject('JESSICA_INTERPRETATION_UNAVAILABLE');
   if (operation === 'dock' || operation === 'pause') return reject('ACTION_SCOPE_UNCONFIRMED');
   const inventory = read.data;
   if (operation !== 'clean' || read.operation !== 'rooms' || !inventory || !('kind' in inventory) ||
@@ -258,18 +291,19 @@ function resolveJessicaMeaning(result: AnyDomainResult, witness: Result, source:
       parts.some((p,i) => p.role === 'join' && (parts[i-1]?.role !== 'room' || parts[i+1]?.role !== 'room' ||
         (' ' + p.text + ' ').split(roomSeparator).some(s => s.trim()))))
     return reject('JESSICA_INTERPRETATION_UNAVAILABLE');
-  let rooms: JessicaAction['rooms'];
   try {
-    rooms = resolveRooms(registry, references);
-    if (!isDeepStrictEqual(rooms,directedRooms(registry,current.text))) return reject('ACTION_SCOPE_UNCONFIRMED');
+    const action = directedAction(registry, current.text);
+    if (constrained && !action?.request.preferences) return reject('CONSTRAINT_UNSUPPORTED');
+    if (!action || !!action.request.preferences !== constrained || !isDeepStrictEqual(action.rooms,resolveRooms(registry,references)))
+      return reject('ACTION_SCOPE_UNCONFIRMED');
+    if (action.rooms.some(room => !enabled.some(item => item.slug === room.slug)))
+      return reject('JESSICA_INTERPRETATION_UNAVAILABLE');
+    return action;
   }
   catch (error) {
-    if (!(error instanceof DomainError) || error.stage !== 'resolution') throw error;
-    return reject('JESSICA_INTERPRETATION_UNAVAILABLE');
+    if (!(error instanceof DomainError) || !['resolution','input'].includes(error.stage)) throw error;
+    return reject(constrained ? 'CONSTRAINT_UNSUPPORTED' : 'JESSICA_INTERPRETATION_UNAVAILABLE');
   }
-  if (!reviewedRooms(registry, rooms) || rooms.some(room => !enabled.some(item => item.slug === room.slug)))
-    return reject('JESSICA_INTERPRETATION_UNAVAILABLE');
-  return cleaningAction(rooms, false);
 }
 
 /** A recognized prefix alone cannot resolve a free-form request. A disabled
@@ -412,9 +446,9 @@ export async function executeJessicaRoomTask(raw: unknown, deps: {
     current();
     if (previous) {
       const { plan } = previous.correlation;
-      if (plan.operation !== 'clean' || plan.targetKind !== 'rooms' || plan.profile || plan.settings)
+      if (plan.operation !== 'clean' || plan.targetKind !== 'rooms' || plan.settings)
         fail('jessica_action_replay_scope');
-      selected = cleaningAction(resolveRooms(registry, plan.rooms.map(room => room.slug)), false);
+      selected = cleaningAction(resolveRooms(registry, plan.rooms.map(room => room.slug)), false, plan.profile?.preferences);
     } else {
       const meaning = interpretation.result.outcome.status === 'partial'
         ? resolveJessicaMeaning(interpretation.result, interpretation.witness ?? fail('jessica_interpretation_unverified'), projected, registry, clock())

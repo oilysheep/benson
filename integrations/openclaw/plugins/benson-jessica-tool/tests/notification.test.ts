@@ -31,7 +31,7 @@ const { unitToolEvidence } = await import('../../../benson-routing/tests/fixture
 const { createReminderTaskToolFactory } = await import('../../benson-reminder-tool/src/tool.js');
 const { loadIdentityContract } = await import('../../../../../agents/reminder-service/lib/identity.js');
 const { default: shippedEntry, createJessicaToolEntry } = await import('../src/index.js');
-const { fixture, profileFixture } = await import('./fixtures/domain-state.js');
+const { fixture, profileFixture, deviceSettings } = await import('./fixtures/domain-state.js');
 const { createHaDevice } = await import('../../../../../agents/jessica-vacuum/lib/adapters/ha-device.js');
 const { createNativeJessicaState } = await import('../src/state.js');
 const { createOperationState, JESSICA_STATE_OPTIONS, planStoppedJessicaRelease, DURABLE_COMPLETION_CONTRACT } = await import('../../../../../agents/jessica-vacuum/lib/operation-state.js');
@@ -83,7 +83,7 @@ function proposal(read: string, operation: JessicaMeaning['operation'], decision
 type Controls = { loseStartAck?: boolean; controlFault?: 'missing' | 'replacement' | 'expire'; lockedRoute?: boolean; resetRoute?: boolean; editBetweenWrites?: boolean; loseRestoreAck?: boolean; editDuringRestore?: boolean; ready: boolean | 'stale' | 'revoke-during-read'; proof: boolean; duringRead?: () => void; duringDock?: () => void; duringStop?: () => void; historyOffset?: number } &
   Partial<Record<'omitTaskEvents' | 'preServiceTask' | 'resetProgress' | 'remapRoom' | 'extraRow' | 'rewriteRow' | 'republish' | 'omitDock' | 'dockFirst' | 'sensorTimeout', boolean>> &
   Partial<Record<'progressFields' | 'returningFields' | 'dockFields' | 'terminalFields' | 'rowFields',Fields>> &
-  { sensors?: Fields[]; pending?: Fields | null };
+  { sensors?: Fields[]; pending?: Fields | null; modeService?: 'duplicate' | 'missing' };
 
 function dockState(at: string, controls: Pick<Controls,'ready'|'dockFields'>) {
   return { entity_id: entity, state: controls.ready === false ? 'cleaning' : 'docked', last_updated: at, attributes: { selected_map_id: 1, has_error: false,
@@ -262,13 +262,15 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
   function frame(id: number, event_type: string, data: unknown, at = iso(), context?: unknown) {
     socket.frame({ type: 'event', id, event: { event_type, time_fired: at, data, ...(context ? { context } : {}) } });
   }
-  function stateFrame(state: {entity_id: string} & Fields) { frame(1, 'state_changed', { entity_id: state.entity_id, new_state: state }); }
+  function stateFrame(state: {entity_id: string} & Fields, old_state?: Fields) {
+    frame(1, 'state_changed', { entity_id: state.entity_id, old_state, new_state: state });
+  }
   function taskFrame(status: string, completed: boolean, segment: number, extra?: Fields) {
     frame(2, 'dreame_vacuum_task_status', { entity_id: alias, did: 'offline-device', status, completed,
       active_segments: segments.length === 1 ? [segment] : segments, mop_pad: true, cleaning_mode: 'SWEEPING', ...extra });
   }
-  function serviceFrame(service: string, data: Fields) {
-    frame(3, 'call_service', { domain: home ? 'vacuum' : 'dreame_vacuum', service, service_data: data }, iso(), { user_id: 'offline-user', parent_id: null });
+  function serviceFrame(service: string, data: Fields, domain = home ? 'vacuum' : 'dreame_vacuum') {
+    frame(3, 'call_service', { domain, service, service_data: data }, iso(), { user_id: 'offline-user', parent_id: null });
   }
   const historyRows = new Map();
   function writeRow(timestamp: number, extra: Fields = {}) {
@@ -343,7 +345,7 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
         if (entity_id === 'select.jesica_cleaning_mode') return {entity_id,state:'sweeping',attributes:{options:['sweeping']},last_updated:updated};
         if (entity_id === 'select.jesica_suction_level') return {entity_id,state:suction,attributes:{options:['quiet','standard']},last_updated:updated};
       }
-      if (pair && entity_id === 'select.jesica_cleaning_mode') return {entity_id,state:'sweeping_and_mopping',attributes:{options:['sweeping_and_mopping']},last_updated:updated};
+      if (pair && entity_id === 'select.jesica_cleaning_mode') return {entity_id,state:'sweeping_and_mopping',attributes:{options:['sweeping_and_mopping']},last_updated:updated,last_changed:updated};
       if (pair && entity_id === 'select.jesica_suction_level') return {entity_id,state:'strong',attributes:{options:['strong']},last_updated:updated};
       if (entity_id === 'select.jesica_cleaning_mode') return {entity_id,state:'mopping',attributes:{options:['mopping']},last_updated:iso()};
       if (entity_id === 'switch.jesica_customized_cleaning') return {entity_id,state:'off',attributes:{},last_updated:iso()};
@@ -354,8 +356,11 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
     if (controls.duringRead) { const interrupt = controls.duringRead; delete controls.duringRead; interrupt(); }
     t.mock.timers.tick(10);
     const state = idleState(controls.ready === 'stale' ? terminalAt : iso());
-    if (ha) Object.assign(state.attributes,ha.attrs,{current_segment:null});
-    else if (profile) Object.assign(state.attributes,{battery:95,...profile==='suction'?{cleaning_mode:'Sweeping',suction_level:suction}:pair?{cleaning_mode:'Sweeping and mopping',suction_level:'Strong'}:{},wetness_level:wetness,current_segment:null,selected_map:device.map!.mapName,
+    if (ha) Object.assign(state.attributes,(await ha.transport.get(path)).attributes,{current_segment:null});
+    else if (profile) Object.assign(state.attributes,{
+      settings_device_observation:{...deviceSettings(iso()),mode:profile==='suction'?'sweeping':pair?'sweeping_and_mopping':'mopping',
+        suction:pair?'strong':suction,route,wetness},
+      battery:95,...profile==='suction'?{cleaning_mode:'Sweeping',suction_level:suction}:pair?{cleaning_mode:'Sweeping and mopping',suction_level:'Strong'}:{},wetness_level:wetness,current_segment:null,selected_map:device.map!.mapName,
       rooms:{[device.map!.mapName]:device.map!.rooms},shortcuts:Object.fromEntries(device.map!.shortcuts.map(s=>[String(s.id),{id:s.id,map_id:s.mapId,tasks:s.tasks}]))});
     return state;
   } } };
@@ -369,7 +374,7 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
         homeGeometry:{sha256:geometry,mapId:1,deviceMapListReadAt:iso(),savedMapLoadedAt:iso(),
         visibleSegmentIds:f.registry.rooms.filter(r=>r.enabled).map(r=>r.segmentId),hiddenSegmentIds:[3,9,15,17],
         noGoCount:1,noMopCount:0,virtualWallCount:5}} : {}),
-      ...(profile && !scope.control ? {profile:{version:'1' as const,preferences:scope.preferences!,
+      ...(profile && !scope.control ? {settingsReadAt:iso(),profile:{version:'1' as const,preferences:scope.preferences!,
       fields:profile === 'suction' ? [{key:'suction' as const,segment:null,value:'standard',previous:suction,updatedAt:updated}] : [{key:'route' as const,segment:null,value:pair?'standard':'quick',previous:route,updatedAt:updated},
         ...pair ? (['mode','suction'] as const).map(key=>{ const value=key==='mode'?'sweeping_and_mopping':'strong'; return {key,segment:null,value,previous:value,updatedAt:updated}; }) : [],
         {key:'wetness' as const,segment:null,value:20,previous:wetness,updatedAt:wetAt}]}} : {}), map: { ...device.map!, observedAt: iso() } }; },
@@ -377,6 +382,14 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
       if (scope.control && controls.controlFault === 'expire') t.mock.timers.tick(900_001);
       if (driver) {
         const result = await driver.dispatch(step,guard);
+        if (step.kind === 'setting' && step.name === 'profile' && step.value.key === 'mode' && step.value.segment === null) {
+          const selection = {entity_id:'select.jesica_cleaning_mode',option:step.value.value};
+          if (controls.modeService !== 'missing') serviceFrame('select_option',selection,'select');
+          if (controls.modeService === 'duplicate') {
+            t.mock.timers.tick(1);
+            serviceFrame('select_option',selection,'select');
+          }
+        }
         if (step.kind === 'setting') return result;
         assert(result.accepted);
       } else { await guard.assertMutationCurrent(); guard.assertCurrent(); }
@@ -915,6 +928,7 @@ test('private cleaning directives reach one offline WhatsApp receipt each withou
     assert.match(answer.text,/התנאים.*לא שלחתי/);
   }
   for (const [request, expected] of [
+    ['נקה שירותי אורחים, שאיבה חלשה ללא שטיפה', /לא.*זמינ/],
     ['שלח את ג׳סיקה לנקות את המטבח במסלול מהיר, שטיפה בלבד, רטיבות 15', /לא.*זמינ/],
     ['שלח את גסיקה לשאוב את הסלון שאיבה בינונית', /לא.*זמינ/],
   ] as const) {
@@ -929,7 +943,9 @@ test('private cleaning directives reach one offline WhatsApp receipt each withou
 });
 
 for (const [command, room, segment, settings, changes, expected] of [
-  ['שלח את ג׳סיקה לנקות את המטבח במסלול מהיר, שטיפה בלבד, רטיבות 15', 'kitchen', 12,
+  ['נקה שירותי אורחים, שאיבה חלשה ללא שטיפה', 'guest_bathroom', 10,
+    { mode:'sweeping', suction:'quiet' }, 2, /האורחים.*שאיבה בלבד.*שאיבה שקטה/],
+  ['שלח את ג׳סיקה לנקות את המטבח במסלול מהיר שטיפה בלבד רטיבות 15', 'kitchen', 12,
     { route:'quick', mode:'mopping', wetness:15 }, 3, /המטבח.*שטיפה בלבד.*רטיבות 15.*מסלול מהיר/],
   ['שלח את גסיקה לשאוב את הסלון שאיבה בינונית', 'living_room', 8,
     { mode:'sweeping', suction:'standard' }, 1, /הסלון.*שאיבה בלבד.*שאיבה רגילה/],
@@ -955,6 +971,142 @@ for (const [command, room, segment, settings, changes, expected] of [
   assert.deepEqual(ha.attrs,ha.original);
   assert.equal(ha.selectors['select.jesica_cleaning_route']![0],'standard');
   assert.equal((await f.lookup('device:jessica-vacuum')).resource.owner,null);
+});
+test('a semantic directive preserves a complete typed profile and replays only the verified action', async t => {
+  const preferences = {lifetime:'temporary',mode:'mopping',route:'quick',wetness:15} as const;
+  const f = await setup(t, {room:'kitchen',profile:{preferences,maxDispatches:7}});
+  const directive = "שלח את ג'סיקה למקות את", room = 'המטבח', options = 'במסלול מהיר שטיפה בלבד רטיבות 15';
+  const command = [directive,room,options].join(' ');
+  for (const extra of [' 2', ' ואז את המסדרון',' מחר',' בלי רשות']) {
+    f.child(proposal('rooms','clean','request',['directive',directive],['room',room],['constraint',options + extra]));
+    await f.reply('extra-'+f.messages.length,command + extra,'none');
+    assert.equal(f.taskResult.pendingContext,null);
+  }
+  assert.deepEqual(f.ha!.effects,[]);
+  f.child(proposal('rooms','clean','request',['directive',directive],['room',room],['constraint',options]));
+  const answer = await f.reply('profile-typo',command,'verified');
+  assert.match(answer.text,/המטבח.*שטיפה בלבד.*15.*מסלול מהיר/);
+  assert.deepEqual(f.taskResult.facts.verificationScope,['room_cleaning_start']);
+  const session = f.sessions[0]!;
+  assert.deepEqual(session.correlation.plan.profile?.preferences,preferences);
+  f.child(proposal('capabilities',null,'no_action',['directive',command]));
+  assert.equal((await f.reply('profile-typo',command,'verified')).text,answer.text);
+  assert.equal(f.ha!.starts.length,1);
+  assert.equal(f.ha!.effects.length,4);
+});
+for (const unlock of ['observed','missing','available','edited','intervened'] as const)
+test('vacuum then mop verifies the lock and fences mode restoration, unlock=' + unlock, async t => {
+  const preferences = {lifetime:'temporary',mode:'mopping_after_sweeping'} as const;
+  const f = await setup(t,{profile:{preferences,maxDispatches:3}});
+  const ha = f.ha!, entity_id = 'select.jesica_cleaning_mode';
+  if (unlock === 'available') {
+    const get = ha.transport.get;
+    let selected = '';
+    ha.transport.get = async path => {
+      const row = await get(path);
+      if (row.entity_id === entity_id && row.last_changed) {
+        if (row.state === 'unavailable') {
+          ha.timestamps.set(entity_id,selected);
+          return {...row,state:preferences.mode,last_changed:selected};
+        }
+        selected = row.last_changed;
+      }
+      return row;
+    };
+  }
+  const reply = await f.reply('two-phase','נקה את שירותי האורחים עם שטיפה אחרי שאיבה','verified');
+  assert.match(reply.text,/שטיפה אחרי שאיבה|שאיבה ואחריה שטיפה/);
+  const lockedAt = ha.timestamps.get(entity_id)!;
+  f.select(f.sessions[0]!);
+  if (unlock === 'intervened') f.serviceFrame('select_option',{entity_id,option:preferences.mode},'select');
+  f.terminal();
+  if (unlock === 'edited') f.stateFrame({entity_id,state:'sweeping',last_changed:iso(),last_updated:iso()},
+    {entity_id,state:'unavailable',last_changed:lockedAt,last_updated:lockedAt});
+  if (unlock !== 'available') ha.timestamps.set(entity_id,iso());
+  if (unlock !== 'missing' && unlock !== 'available') f.stateFrame({entity_id,state:preferences.mode,last_changed:iso(),last_updated:iso()},
+    {entity_id,state:'unavailable',last_changed:lockedAt,last_updated:iso()});
+  const result = factData(await f.event()), restored = unlock === 'observed';
+  assert.equal(result.release,restored ? 'released' : unlock === 'intervened' ? undefined : 'conflict');
+  assert.equal(ha.starts.length,1);
+  assert.equal(f.restores,restored ? 1 : 0);
+  assert.equal(ha.selectors[entity_id]![0],restored ? 'sweeping_and_mopping' : preferences.mode);
+  assert.equal(f.messages.length,unlock === 'intervened' ? 1 : 2);
+  assert.equal((await f.lookup('device:jessica-vacuum')).resource.owner === null,restored);
+});
+
+for (const [selector,option,prior] of [['mode','sweeping',0],['route','quick',0],['mode','sweeping',1]] as const)
+test('selection at the final profile fence prevents POST, ' + selector + ' after ' + prior + ' writes', async t => {
+  const preferences = {lifetime:'temporary' as const, mode:'sweeping' as const, suction:'quiet' as const};
+  const f = await setup(t,{profile:{preferences,maxDispatches:5}});
+  const ha = f.ha!, post = ha.transport.post;
+  let injected = false;
+  ha.transport.post = (path,input,guard) => post(path,input,{...guard, async assertMutationCurrent() {
+    await guard.assertMutationCurrent();
+    if (ha.effects.length === prior && !injected) {
+      injected = true;
+      f.serviceFrame('select_option',{entity_id:'select.jesica_cleaning_' + selector,option},'select');
+    }
+  }});
+  await f.reply('last-selection','נקה שירותי אורחים, שאיבה חלשה ללא שטיפה','possible');
+  assert(injected);
+  assert.equal(ha.effects.length,prior);
+  assert.equal(ha.starts.length,0);
+  assert.equal(f.restores,0);
+  assert((await f.lookup('device:jessica-vacuum')).resource.owner);
+});
+
+test('a coupled route change at the final mode restoration fence prevents POST', async t => {
+  const f = await setup(t,{profile:{preferences:{lifetime:'temporary',mode:'sweeping'},maxDispatches:3}});
+  await f.reply('applied','שאבי את שירותי האורחים','verified');
+  f.select(f.sessions[0]!);
+  f.terminal();
+  const ha = f.ha!, post = ha.transport.post, entity_id = 'select.jesica_cleaning_route';
+  ha.transport.post = (path,input,guard) => post(path,input,{...guard, async assertMutationCurrent() {
+    await guard.assertMutationCurrent();
+    ha.selectors[entity_id]![0] = 'quick';
+    f.stateFrame({entity_id,state:'quick',attributes:{options:['standard','quick']},last_changed:iso(),last_updated:iso()});
+  }});
+  assert.equal(factData(await f.event()).release,'conflict');
+  assert.equal(ha.effects.length,2);
+  assert.equal(ha.selectors[entity_id]![0],'quick');
+  assert((await f.lookup('device:jessica-vacuum')).resource.owner);
+});
+
+for (const modeService of ['duplicate','missing'] as const)
+test('temporary mode requires one witnessed selection before launch, service=' + modeService, async t => {
+  const f = await setup(t, {profile:{preferences:{lifetime:'temporary',mode:'sweeping'},maxDispatches:3}});
+  f.controls.modeService = modeService;
+  const ha = f.ha!, read = ha.transport.get;
+  ha.transport.get = async path => {
+    const row = await read(path);
+    return modeService === 'duplicate' && ha.effects.length && row.entity_id === 'select.jesica_cleaning_mode'
+      ? {...row, last_updated:iso()} : row;
+  };
+  await f.reply('mode', 'שאבי את שירותי האורחים', 'possible');
+  assert.equal(ha.effects.length,1);
+  assert.equal(ha.starts.length,0);
+  assert.equal(f.restores,0);
+  assert.equal(f.messages.length,1);
+  assert((await f.lookup('device:jessica-vacuum')).resource.owner);
+});
+
+for (const restart of [false,true])
+test('an explicit mode selection after completion prevents temporary mode restoration, restart=' + restart, async t => {
+  const f = await setup(t, {profile:{preferences:{lifetime:'temporary', mode:'sweeping'}, maxDispatches:3}});
+  await f.reply('mode', 'שאבי את שירותי האורחים', 'verified');
+  f.select(f.sessions[0]!);
+  f.terminal();
+  f.controls.duringRead = () => f.serviceFrame('select_option',
+    {entity_id:'select.jesica_cleaning_mode',option:'sweeping'},'select');
+  assert.equal(factData(await f.event()).release,'awaiting_readiness');
+  assert.equal(f.restores,0);
+  if (restart) await f.restart();
+  t.mock.timers.tick(1000);
+  assert.equal(factData(await f.event()).release,'conflict');
+  assert.equal(f.restores,0);
+  assert.equal(f.messages.length,2);
+  assert.equal(f.ha!.effects.length,2);
+  assert((await f.lookup('device:jessica-vacuum')).resource.owner);
 });
 
 test('private living room start preserves custody through out-of-scope controls and a new kitchen request', async t => {
@@ -1540,6 +1692,44 @@ test('a room lookup alone, conflicting evidence or an altered final report canno
   await assert.rejects(f.lookup('device:jessica-vacuum'),/missing native state row/);
 });
 
+test('private status reports measured warnings without trusting provider text or clearing a fault', async t => {
+  const f = await setup(t);
+  f.controls.dockFields = {...profileFixture().attrs,has_error:false,error:'Water tank dry'};
+  const sensor = (key:string, state:string) => ({entity_id:'sensor.jesica_' + key,state,attributes:{},last_updated:iso()});
+  f.controls.sensors = [{...sensor('error','water_tank_dry'),last_updated:'2025-01-02T09:04:00Z'},
+    sensor('low_water_warning','tank_not_installed')];
+  const question = 'יש לג׳סיקה תקלות או התראות?';
+  f.child(proposal('status','status','read',['directive',question]));
+  const answer = await f.reply('warnings',question,'verified');
+  assert.match(answer.text,/מכל המים ריק \(עודכן 2 בינואר 2025 בשעה 11:04\)/);
+  assert.match(answer.text,/מכל המים אינו מותקן/);
+  f.controls.sensors = [sensor('error','untrusted sensor text'),sensor('low_water_warning','water_tank_dry')];
+  const status = await f.reply('status','מה המצב של ג׳סיקה?', 'status');
+  assert.doesNotMatch(status.text,/untrusted|water_tank|מכל המים|ההתראה.*נעלמה/);
+  assert.deepEqual(f.dispatched,[]);
+  assert.equal(f.messages.length,2);
+});
+
+test('private maintenance preserves device conditions and ambiguous tank evidence', async t => {
+  const f = await setup(t);
+  f.controls.dockFields = {...profileFixture().attrs,battery:100};
+  const sensor = (name:string, state:string) => ({entity_id:'sensor.jesica_' + name + '_status',state,attributes:{},last_updated:iso()});
+  f.controls.sensors = [sensor('detergent','low_detergent'),sensor('dust_bag','check'),
+    sensor('clean_water_tank','low_water'),sensor('dirty_water_tank','not_installed_or_full')];
+  const first = await f.reply('supplies','מצב התחזוקה של ג׳סיקה','verified');
+  assert.match(first.text,/חומר ניקוי — מפלס נמוך, שקית אבק — דרושה בדיקה/);
+  assert.match(first.text,/מכל מים נקיים — מפלס נמוך, מכל מים מלוכלכים — אינו מותקן או מלא/);
+  f.controls.sensors = [sensor('detergent','disabled'),sensor('dust_bag','low_water'),
+    sensor('clean_water_tank','not_installed'),sensor('dirty_water_tank','check')];
+  const question = 'מה מצב המכלים וחומר הניקוי של ג׳סיקה?';
+  f.child(proposal('maintenance','maintenance','read',['directive',question]));
+  const second = await f.reply('tanks',question,'verified');
+  assert.match(second.text,/חומר ניקוי — מושבת, שקית אבק — לא ידוע/);
+  assert.match(second.text,/מכל מים נקיים — לא מותקן, מכל מים מלוכלכים — לא ידוע/);
+  assert.deepEqual(f.dispatched,[]);
+  assert.equal(f.messages.length,2);
+});
+
 test('private Jessica inventory reads keep map, availability and lifetime limits without dispatch', async t => {
   const f = await setup(t);
   const { attrs } = profileFixture();
@@ -1548,7 +1738,8 @@ test('private Jessica inventory reads keep map, availability and lifetime limits
   f.controls.sensors = [{...sensor('filter_left','16'),last_updated:'2025-01-02T09:04:00Z'},
     {...sensor('filter_time_left','24'),attributes:{unit_of_measurement:'h'}},sensor('main_brush_left','unavailable'),
     sensor('detergent_status','installed'),sensor('dust_bag_status','untrusted HA field'),
-    sensor('total_cleaned_area','340'),sensor('cleaning_count','45'),sensor('cleaning_time','12'),
+    sensor('total_cleaned_area','340'),sensor('cleaning_time','12'),
+    {...sensor('cleaning_count','45'),attributes:{unit_of_measurement:'x',state_class:'total_increasing'}},
     {...sensor('total_cleaning_time','2'),attributes:{unit_of_measurement:'h'}}];
   assert.match((await f.reply('status','מה המצב של ג׳סיקה?', 'status')).text,/docked.*100%/);
   const rooms = await f.reply('rooms','אילו חדרים ג׳סיקה יכולה לנקות?', 'verified');
@@ -1592,12 +1783,55 @@ test('private Jessica inventory reads keep map, availability and lifetime limits
   assert.deepEqual(f.dispatched,[]);
 });
 
+for (const edited of [false,true]) test('restoring high wetness protects the wash interval, edited=' + edited, async t => {
+  const preferences: Preferences = {lifetime:'temporary',wetness:15};
+  const f = await setup(t,{room:'kitchen',profile:{preferences,maxDispatches:3}});
+  const ha = f.ha!;
+  ha.attrs.wetness_level = 30;
+  ha.selectors['number.jesica_wetness_level']![0] = '30';
+  ha.selectors['select.jesica_self_clean_frequency']![0] = 'by_time';
+  ha.selectors['number.jesica_self_clean_time'] = ['20',{min:10,max:20,step:5}];
+  await f.reply('temporary-water','נקי את המטבח עם רטיבות 15','verified');
+  assert.equal(ha.attrs.wetness_level,15);
+  f.select(f.sessions[0]!);
+  if (edited) ha.selectors['number.jesica_self_clean_time'] = ['25',{min:10,max:40,step:5}];
+  f.terminal();
+  assert.equal(factData(await f.event()).release,edited ? 'conflict' : 'released');
+  assert.equal(f.restores,edited ? 0 : 1);
+  assert.equal(ha.attrs.wetness_level,edited ? 15 : 30);
+  assert.equal((await f.lookup('device:jessica-vacuum')).resource.owner === null,!edited);
+});
+
+for (const interval of [20,15]) test('frequency restore verifies the coupled wash interval, returned ' + interval, async t => {
+  const preferences: Preferences = {lifetime:'temporary',wash:{by:'room'}};
+  const f = await setup(t,{room:'kitchen',profile:{preferences,maxDispatches:3}});
+  const ha = f.ha!, post = ha.transport.post;
+  const response = await f.reply('room-wash','נקי את המטבח עם שטיפת מטליות לפי חדר','verified');
+  assert.match(response.text,/שטיפת מטליות אחרי כל חדר/);
+  assert.equal(ha.selectors['select.jesica_self_clean_frequency']![0],'by_room');
+  ha.transport.post = async (...args) => {
+    const result = await post(...args);
+    ha.selectors['number.jesica_self_clean_area']![0] = String(interval);
+    return result;
+  };
+  f.select(f.sessions[0]!);
+  f.terminal();
+  assert.equal(factData(await f.event()).release,interval === 20 ? 'released' : 'conflict');
+  assert.equal(ha.selectors['select.jesica_self_clean_frequency']![0],'by_area');
+  assert.equal(ha.effects.length,3);
+  assert.equal((await f.lookup('device:jessica-vacuum')).resource.owner === null,interval === 20);
+});
+
 test('only an explicit save matches a persistent grant and keeps the wash interval after release', async t => {
   const command = 'Clean kitchen with wash every 15 minutes';
   const preferences: Preferences = {lifetime:'persistent',wash:{by:'time',minutes:15}};
   const f = await setup(t,{room:'kitchen',profile:{preferences,maxDispatches:3}});
   const ha = f.ha!;
   ha.selectors['number.jesica_self_clean_time'] = ['20',{min:10,max:50,step:5}];
+  // The inactive time selector cannot prove a baseline while washing by area.
+  assert.match((await f.reply('inactive',command + ' and save settings','none')).text,/לא שלחתי/);
+  assert.deepEqual(ha.effects,[]);
+  ha.selectors['select.jesica_self_clean_frequency']![0] = 'by_time';
   assert.match((await f.reply('temporary',command,'none')).text,/לא שלחתי/);
   assert.deepEqual(ha.effects,[]);
   const saved = await f.reply('save',command + ' and save settings','verified');
@@ -1609,7 +1843,7 @@ test('only an explicit save matches a persistent grant and keeps the wash interv
   assert.equal(ha.selectors['number.jesica_self_clean_time']![0],'15');
   assert.equal(ha.attrs.wetness_level,ha.original.wetness_level);
   assert.deepEqual(ha.starts,[{entity_id:entity,segments:12}]);
-  assert.equal(ha.effects.length,3);
+  assert.equal(ha.effects.length,2);
   assert.equal(f.restores,0);
 });
 

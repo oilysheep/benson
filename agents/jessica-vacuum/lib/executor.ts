@@ -9,7 +9,7 @@ import { validateResult, type Result, type Observation } from './results.js';
 import { parseExecuteRequest, EXECUTE_OPERATIONS, type ExecuteRequest } from './schemas.js';
 import { createOperationState, OperationOriginSchema, operationInputId, type OperationOrigin, type Intent, type Active, type StateRecords, type OperationState } from './operation-state.js';
 import type { AtomicKeyedState, JessicaDevice, InvocationAuthority, DeviceStep } from './ports.js';
-import { CLEAN_START_WINDOW_MS, changedFields, observation, preconditions, requireHomeBefore, stepsFor, baselineMatches, verifyStep, type Verdict } from './verification.js';
+import { CLEAN_START_WINDOW_MS, READBACK_MS, SETTING_READS, waitForReadback, changedFields, observation, preconditions, requireHomeBefore, stepsFor, baselineMatches, verifyStep, type Verdict } from './verification.js';
 import { assertion, plain, decode } from '../../../integrations/openclaw/benson-routing/core/value.js';
 
 type Operation = ExecuteRequest['operation'];
@@ -61,7 +61,7 @@ function success(active: Active, outcome: string | null, observed: Observation, 
     warnings: [], error: null, pendingContext: null }, active.plan, now);
 }
 export function createJessicaExecutor({ registryConfig, policyConfig, store, driver, clock = () => new Date(),
-  wait = ms => new Promise(resolve => setTimeout(resolve, ms)), pollCounts = {}, hooks = {}, assertStartCurrent, assertControlCurrent, assertNotificationReady }: Dependencies) {
+  wait = waitForReadback, pollCounts = {}, hooks = {}, assertStartCurrent, assertControlCurrent, assertNotificationReady }: Dependencies) {
   const core = createDomainCore(registryConfig, policyConfig), registry = loadRegistry(registryConfig), policy = loadPolicy(policyConfig);
   const state = createOperationState(store);
   const checkStart = (requester: string, marked?: Active) =>
@@ -119,7 +119,8 @@ export function createJessicaExecutor({ registryConfig, policyConfig, store, dri
     return pending(state, expected && state.matchesOperation(expected, active) ? expected : active);
   }
   async function poll(active: Active, step: DeviceStep, authority: InvocationAuthority): Promise<Verdict> {
-    const count = pollCounts[step.kind === 'setting' ? 'setting' : active.plan.operation] ?? Math.ceil((step.kind === 'setting' ? 15_000 : TIMEOUT[active.plan.operation]) / 2_000);
+    const count = pollCounts[step.kind === 'setting' ? 'setting' : active.plan.operation] ??
+      (step.kind === 'setting' ? SETTING_READS : Math.ceil(TIMEOUT[active.plan.operation] / READBACK_MS));
     if (!Number.isSafeInteger(count) || count < 0 || count > 120) throw new Error('Invalid bounded observation budget');
     for (let i = 0; i < count; i++) {
       assertInvocationCurrent(authority); authority.signal.throwIfAborted();
@@ -129,7 +130,7 @@ export function createJessicaExecutor({ registryConfig, policyConfig, store, dri
         if (verdict.kind !== 'pending') return verdict;
       }
       catch { authority.signal.throwIfAborted(); assertInvocationCurrent(authority); }
-      if (i + 1 < count) await wait(2_000);
+      if (i + 1 < count) await wait(READBACK_MS);
     }
     return { kind: 'pending' };
   }
@@ -166,11 +167,12 @@ export function createJessicaExecutor({ registryConfig, policyConfig, store, dri
       }
       assertInvocationCurrent(context.authority); context.authority.signal.throwIfAborted();
       checkStart(active.requesterId);
+      const observedStep = step.kind === 'command' || step.name === 'profile';
       if (!control) {
         const claimed = await state.claimMutation(active, clock());
         if (!claimed.changed || !claimed.active) return pending(state, active);
         active = claimed.active; remember(active);
-        if (step.kind === 'command') hooks.afterDispatchMarker?.(structuredClone(active));
+        if (observedStep) hooks.afterDispatchMarker?.(structuredClone(active));
       }
       // The adapter repeats this after credentials and immediately before POST.
       let snapshot = active;
@@ -181,12 +183,12 @@ export function createJessicaExecutor({ registryConfig, policyConfig, store, dri
         if (control?.parentTrial && (control.parentTrial !== registry.underTest?.id ||
             clock().getTime() >= Date.parse(registry.underTest.expiresAt))) throw new Error('Jessica cleaning authority expired');
         if (control && snapshot.phase === 'prepared') checkControl(snapshot,'prepare');
-        checkStart(snapshot.requesterId, step.kind === 'command' && snapshot.phase === 'dispatching' ? snapshot : undefined);
+        checkStart(snapshot.requesterId, observedStep && snapshot.phase === 'dispatching' ? snapshot : undefined);
       };
       const guard = { ...context.authority, signal: context.authority.signal, assertCurrent,
         assertMutationCurrent: async () => {
           context.authority.signal.throwIfAborted(); assertInvocationCurrent(context.authority);
-          if (snapshot.plan.controlOf || snapshot.plan.profile || snapshot.plan.targetKind === 'home' || snapshot.plan.rooms.length > 1 && snapshot.plan.operation === 'clean') {
+          if (snapshot.plan.controlOf || snapshot.plan.profile || snapshot.plan.settings || snapshot.plan.targetKind === 'home' || snapshot.plan.rooms.length > 1 && snapshot.plan.operation === 'clean') {
             const fresh = await read(context.authority);
             assertFreshMap(registry, fresh.map, clock());
             if (snapshot.plan.targetKind === 'home') requireHomeBefore(snapshot.plan, fresh, clock(), registry);

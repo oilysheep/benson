@@ -1,17 +1,17 @@
 import Type from 'typebox';
 import { assertFreshMap, type Registry } from '../registry.js';
-import { profileMatches, changedFields } from '../verification.js';
+import { profileMatches, changedFields, freshRead, READBACK_MS, SETTING_READS, waitForReadback } from '../verification.js';
 import type { ExecutePlan } from '../schemas.js';
 import type { MutationGuard } from '../ports.js';
 import { isDeepStrictEqual } from 'node:util';
-import { object, decode } from '../../../../integrations/openclaw/benson-routing/core/value.js';
+import { object, decode, TimestampSchema } from '../../../../integrations/openclaw/benson-routing/core/value.js';
 import { deny } from '../errors.js';
-import { VACUUM_ENTITY, projectStatus, projectMap } from '../ha-read.js';
-import { Nonempty, SafeInteger, Positive, SuctionSchema, ProfileSchema, PreferencesSchema, type Profile, type Preferences, type Field, type Settings } from '../schemas.js';
+import { VACUUM_ENTITY, deviceWarningsAt, projectStatus, projectMap } from '../ha-read.js';
+import { Nonempty, SafeInteger, Positive, SuctionSchema, ModeSchema, ProfileSchema, PreferencesSchema, type Profile, type Preferences, type Field, type Settings } from '../schemas.js';
 import { DeviceStepSchema, type JessicaDevice, type InvocationAuthority, type DeviceSnapshot } from '../ports.js';
 import { createHaReader, type HaTransport } from './ha-transport.js';
 
-interface DispatchScope { readonly restoring?: Profile; readonly preferences?: Preferences; readonly slugs?: readonly string[]; readonly segments: readonly number[]; readonly suction?: Settings['suction'];
+interface DispatchScope { readonly restoring?: Profile; readonly restoreAfter?:number; readonly preferences?: Preferences; readonly slugs?: readonly string[]; readonly segments: readonly number[]; readonly suction?: Settings['suction'];
   readonly control?: 'pause' | 'dock' | 'stop'; readonly owned?: boolean; readonly pauseSets?: readonly (readonly number[])[]; readonly home?: boolean }
 const EntitySignal = Type.Object({ entity_id: Nonempty, state: Nonempty, last_updated: Nonempty });
 const SuctionEntity = Type.Object({ ...EntitySignal.properties, state: SuctionSchema, attributes: Type.Object({ options: Type.Array(SuctionSchema) }) });
@@ -29,16 +29,40 @@ function entityFor(key: keyof typeof fields, segment: number | null) {
   const domain = ['wetness','area','time'].includes(key) ? 'number' : 'select';
   return domain + '.jesica_' + (segment === null ? '' : 'room_' + segment + '_') + fields[key];
 }
-const profileEntity = Type.Object({ ...EntitySignal.properties, attributes: Type.Object({
+const profileEntity = Type.Object({ ...EntitySignal.properties, last_changed: Type.Optional(Nonempty), attributes: Type.Object({
   options: Type.Optional(Type.Array(Nonempty)), min: Type.Optional(SafeInteger),
   max: Type.Optional(SafeInteger), step: Type.Optional(Positive) }) });
 function unsupported(reason: string): never { return deny('SETTING_UNSUPPORTED', 'precondition', reason); }
 
+const cleaning = { mode:ModeSchema, suction:SuctionSchema, wetness:Type.Integer({minimum:1,maximum:32}) };
+const sample = { version:Type.Literal(1), source_read_at:TimestampSchema };
+const DeviceSettings = object({ ...sample, ...cleaning, customized:Type.Boolean(), cleangenius:Type.Literal('off'),
+  self_clean:Type.Boolean(), route:Type.Enum(['standard','quick','intensive','deep']),
+  frequency:Type.Enum(['by_room','by_time','by_area']), interval:Type.Integer({minimum:0,maximum:50}) });
+const RoomSettings = object({ ...sample, map_id:Positive,
+  sequence:Type.Optional(Type.Array(Positive,{minItems:1,uniqueItems:true})),
+  rooms:Type.Optional(Type.Array(object({id:Positive,...cleaning,repeats:Type.Enum(['1x','2x','3x'])}),{minItems:1})) });
+function observedSettings(state: { attributes:Record<string,unknown>; last_updated?:string }, now:Date, prefs?:Preferences) {
+  try {
+    const values = decode(DeviceSettings, state.attributes.settings_device_observation, 'settings_device_invalid');
+    const map = prefs && (prefs.ordered || values.customized) ?
+      decode(RoomSettings, state.attributes.room_settings_device_observation, 'room_settings_invalid') : undefined;
+    const stamps = [values.source_read_at, ...map ? [map.source_read_at] : []];
+    if (!state.last_updated || !stamps.every(at => freshRead(at, now) && Date.parse(at) <= Date.parse(state.last_updated!)) ||
+        (values.frequency === 'by_room') !== (values.interval === 0) ||
+        map && (map.map_id !== state.attributes.selected_map_id || map.rooms && !validIds(map.rooms.map(r=>r.id))))
+      return unsupported('Inconsistent settings observation');
+    return { values, map, settingsReadAt:new Date(Math.min(...stamps.map(Date.parse))).toISOString() };
+  } catch { return unsupported('Independent device settings unavailable'); }
+}
+
 async function readProfile(transport: HaTransport, authority: InvocationAuthority, scope: DispatchScope, prefs: Preferences,
-  state: { state: string; attributes: Record<string, unknown>; last_updated?: string }, visible: number[], now: Date) {
+  state: { state: string; attributes: Record<string, unknown>; last_updated?: string }, visible: number[], now: Date,
+  baseline:Profile|undefined) {
   const profile: Profile = { version: '1', preferences: prefs, fields: [] };
+  const {values, map, settingsReadAt} = observedSettings(state, now, prefs);
   const lockedProfileSelectors: NonNullable<DeviceSnapshot['lockedProfileSelectors']> = [];
-  const get = async (id: string) => {
+  const get = async (id: string, expected: string | number | undefined) => {
     const item = { ...decode(profileEntity, await transport.get('/api/states/' + id, authority), 'profile_entity_invalid') };
     // Dreame locks these controls at launch. Only the active vacuum's own
     // reported values can stand in for them, never a requested or cached value.
@@ -53,13 +77,26 @@ async function readProfile(transport: HaTransport, authority: InvocationAuthorit
         item.state = a.cleaning_route.toLowerCase();
       if (id === entityFor('frequency', null) && typeof a.self_clean_frequency === 'string')
         item.state = a.self_clean_frequency.toLowerCase().replaceAll(' ', '_');
+      if (id === entityFor('mode', null) && typeof a.cleaning_mode === 'string' &&
+          a.cleaning_mode.toLowerCase().replaceAll(' ', '_') === 'mopping_after_sweeping')
+        item.state = 'mopping_after_sweeping';
     }
     if (item.entity_id !== id || ['unknown','unavailable'].includes(item.state) ||
         !(Date.parse(item.last_updated) <= now.getTime())) unsupported('Setting unavailable or invalid: ' + id);
+    if (expected === undefined || (typeof expected === 'number' ? Number(item.state) : item.state) !== expected)
+      unsupported('Device and setting disagree: ' + id);
     return { ...item, locked };
   };
+  function confirmed(key:keyof typeof fields, segment:number|null) {
+    if (segment !== null) {
+      const room = map?.rooms?.find(r=>r.id === segment);
+      return key === 'mode' || key === 'suction' || key === 'wetness' || key === 'repeats' ? room?.[key] : undefined;
+    }
+    if (key === 'area' || key === 'time') return values.frequency === 'by_' + key ? values.interval : undefined;
+    return key === 'repeats' ? undefined : values[key];
+  }
   const add = async (key: keyof typeof fields, value: string | number, segment: number | null = null) => {
-    const item = await get(entityFor(key, segment)), a = item.attributes;
+    const item = await get(entityFor(key, segment), confirmed(key, segment)), a = item.attributes;
     const previous = typeof value === 'number' ? Number(item.state) : item.state;
     const allowed = (n: string | number) => typeof n === 'number' ?
       a.min !== undefined && a.max !== undefined && !!a.step && Number.isSafeInteger(n) && n >= a.min && n <= a.max &&
@@ -71,16 +108,20 @@ async function readProfile(transport: HaTransport, authority: InvocationAuthorit
     if (segment === null && ['suction','mode','wetness'].includes(key) &&
         String(state.attributes[fields[key]]).toLowerCase().replaceAll(' ', '_') !== String(previous))
       unsupported('Device and setting disagree: ' + key);
-    if (item.locked && (key === 'route' || key === 'frequency')) lockedProfileSelectors.push(key);
-    profile.fields.push({ key, segment, value, previous, updatedAt: item.last_updated });
+    if (item.locked && (key === 'route' || key === 'frequency' || key === 'mode')) lockedProfileSelectors.push(key);
+    // Dreame changes the global mode's options when a task starts and ends.
+    // Only a state change advances this selector's value revision.
+    const updatedAt = key === 'mode' && segment === null ? item.last_changed : item.last_updated;
+    if (!updatedAt || !(Date.parse(updatedAt) <= Date.parse(item.last_updated))) return unsupported('Invalid setting revision: ' + key);
+    profile.fields.push({ key, segment, value, previous, updatedAt });
   };
-  const customized = (await get('switch.jesica_customized_cleaning')).state;
-  const smart = await get('select.jesica_cleangenius');
+  const customized = (await get('switch.jesica_customized_cleaning',values.customized ? 'on' : 'off')).state;
+  const smart = await get('select.jesica_cleangenius',values.cleangenius);
   if (!['on','off'].includes(customized) || smart.state !== 'off' || !smart.attributes.options?.includes('off') || state.attributes.clean_genius === true || state.attributes.scheduled_clean === true)
     unsupported('Cleaning overrides unavailable');
   if (prefs.ordered) {
     const sequence = state.attributes.cleaning_sequence;
-    if (!state.last_updated || !Array.isArray(sequence) || !sameIds(sequence, visible) || scope.segments.length < 2 ||
+    if (!state.last_updated || !Array.isArray(sequence) || !isDeepStrictEqual(sequence,map?.sequence) || !sameIds(sequence, visible) || scope.segments.length < 2 ||
         !scope.segments.every(id => visible.includes(id))) return unsupported('Saved cleaning sequence unavailable');
     const prior = scope.restoring?.fields.find(f => f.key === 'sequence')?.previous;
     if (scope.restoring && (!Array.isArray(prior) || !sameIds(prior, visible))) unsupported('Invalid original cleaning sequence');
@@ -88,23 +129,40 @@ async function readProfile(transport: HaTransport, authority: InvocationAuthorit
     const ordered = sequence.map(id => scope.segments.includes(id) ? scope.segments[n++]! : id);
     profile.fields.push({ key: 'sequence', segment: null, previous: sequence, value: ordered, updatedAt: state.last_updated });
   }
-  const highWetness = (prefs.wetness ?? 0) > 26 || prefs.profiles?.some(p => (p.settings.wetness ?? 0) > 26);
+  // Restoring the original level uses the same setter and can shorten a wash interval.
+  const restoreWetness = prefs.lifetime === 'temporary' && prefs.wetness !== undefined && !values.customized
+    ? baseline?.fields.find(f => f.key === 'wetness' && f.segment === null)?.previous ?? values.wetness : undefined;
+  const highWetness = (prefs.wetness ?? 0) > 26 || typeof restoreWetness === 'number' && restoreWetness > 26 ||
+    prefs.profiles?.some(p => (p.settings.wetness ?? 0) > 26);
   if (prefs.wash || highWetness) {
-    const frequency = (await get('select.jesica_self_clean_frequency')).state;
+    const frequency = (await get('select.jesica_self_clean_frequency',values.frequency)).state;
     if (!['by_time','by_room','by_area'].includes(frequency)) unsupported('Unknown wash frequency');
-    if ((await get('switch.jesica_self_clean')).state !== 'on') unsupported('Automatic mop washing is disabled');
-    // Do not let a wetness change silently lower an unrelated wash interval.
-    if (highWetness && (frequency !== 'by_area' || prefs.wash && prefs.wash.by !== 'area')) {
-      const minutes = frequency === 'by_time' && (!prefs.wash || prefs.wash.by === 'time') ?
-        prefs.wash?.minutes ?? Number((await get('number.jesica_self_clean_time')).state) : NaN;
-      if (!(minutes >= 10 && minutes <= 20)) unsupported('Wetness may change the wash interval');
-    }
+    if ((await get('switch.jesica_self_clean',values.self_clean ? 'on' : 'off')).state !== 'on') unsupported('Automatic mop washing is disabled');
     if (prefs.wash) {
-      if (frequency !== 'by_' + prefs.wash.by && Number(state.attributes.wetness_level) > 26)
+      if (frequency !== 'by_' + prefs.wash.by && (highWetness || values.wetness > 26 || Number(state.attributes.wetness_level) > 26))
         unsupported('Changing the wash frequency may change the wash interval');
       await add('frequency', 'by_' + prefs.wash.by);
       if (prefs.wash.by === 'area' && prefs.wash.area !== undefined) await add('area', prefs.wash.area);
       if (prefs.wash.by === 'time' && prefs.wash.minutes !== undefined) await add('time', prefs.wash.minutes);
+    }
+    // A frequency write also changes the packed interval. Keep its original
+    // value in the existing plan as a no-write guard, including across restart.
+    if (!profile.fields.some(f => f.key === 'area' || f.key === 'time')) {
+      const prior = baseline?.fields.find(f => f.key === 'area' || f.key === 'time');
+      if (prefs.wash && prefs.wash.by !== 'room' && frequency !== 'by_' + prefs.wash.by)
+        unsupported('Cannot verify an inactive wash interval');
+      if (frequency === 'by_room') {
+        // The only observable value while disabled is zero. Recheck the original
+        // numeric selector as soon as its unit is active again.
+        if (prior) profile.fields.push({...prior,previous:values.interval,updatedAt:settingsReadAt});
+      } else {
+        await add(frequency === 'by_area' ? 'area' : 'time', values.interval);
+      }
+    }
+    // Dreame can reduce the time or clamp the displayed area above wetness 26.
+    if (highWetness) {
+      const interval = profile.fields.find(f => f.key === 'area' || f.key === 'time')?.value;
+      if (typeof interval !== 'number' || interval < 10 || interval > 20) unsupported('Wetness may change the wash interval');
     }
   }
   if (prefs.route) await add('route', prefs.route);
@@ -119,7 +177,7 @@ async function readProfile(transport: HaTransport, authority: InvocationAuthorit
     const overrides = prefs.profiles?.find(p => p.room === scope.slugs?.[index])?.settings;
     const settings = { ...prefs, ...overrides };
     if (!settings.mode && !settings.wetness && !settings.suction && !settings.repeats && !prefs.wash) continue;
-    const mode = settings.mode ?? (await get(entityFor('mode', segment))).state;
+    const mode = settings.mode ?? (await get(entityFor('mode', segment), confirmed('mode', segment))).state;
     if (!['sweeping','mopping','sweeping_and_mopping','mopping_after_sweeping'].includes(mode) ||
         mode === 'sweeping' && (settings.wetness || prefs.wash) || mode === 'mopping' && settings.suction ||
         segment !== null && mode === 'mopping_after_sweeping') unsupported('Incompatible cleaning mode');
@@ -128,7 +186,13 @@ async function readProfile(transport: HaTransport, authority: InvocationAuthorit
     if (settings.wetness) await add('wetness', settings.wetness, segment);
     if (settings.repeats && customizedRooms) await add('repeats', settings.repeats + 'x', segment);
   }
-  return { profile: decode(ProfileSchema, profile, 'profile_snapshot_invalid'),
+  const original = baseline ?? profile;
+  const globalMode = original.fields.find(f => f.key === 'mode' && f.segment === null);
+  if (globalMode && globalMode.previous !== globalMode.value) {
+    const route = original.fields.find(f => f.key === 'route')?.previous ?? (await get(entityFor('route', null),values.route)).state;
+    if (route !== 'standard') unsupported('Changing mode may reset the saved route');
+  }
+  return { profile: decode(ProfileSchema, profile, 'profile_snapshot_invalid'), settingsReadAt,
     ...(lockedProfileSelectors.length ? { lockedProfileSelectors } : {}) };
 }
 
@@ -148,14 +212,15 @@ export async function restoreProfile(transport: HaTransport, registry: Registry,
   const profile = plan.profile;
   if (!profile || profile.preferences.lifetime !== 'temporary' || registry.mapFingerprint !== plan.mapFingerprint ||
       registry.mapBinding.generation !== plan.mapGeneration) throw new Error('Invalid restoration scope');
-  const device = createHaDevice(transport, { home: plan.targetKind === 'home', segments: plan.rooms.map(r => r.segmentId), slugs: plan.rooms.map(r => r.slug),
-    preferences: profile.preferences, restoring: profile }, clock);
+  const scope = { home: plan.targetKind === 'home', segments: plan.rooms.map(r => r.segmentId), slugs: plan.rooms.map(r => r.slug),
+    preferences: profile.preferences, restoring: profile };
   const changes = changedFields(profile);
   const restored = new Set<number>();
+  let restoreAfter:number|undefined;
   const confirm = async (applied: number, initial = false) => {
     if (plan.underTestId && (registry.underTest?.id !== plan.underTestId || clock().getTime() >= Date.parse(registry.underTest.expiresAt)))
       throw new Error('Restoration authority expired');
-    const live = await device.read(guard);
+    const live = await createHaDevice(transport,restoreAfter === undefined ? scope : {...scope,restoreAfter},clock).read(guard);
     assertFreshMap(registry, live.map, clock());
     // Dreame can return a locked option to its baseline at task completion.
     // Never rewrite it. Keep checking its value during all remaining writes.
@@ -194,6 +259,7 @@ export async function restoreProfile(transport: HaTransport, registry: Registry,
         previous = Date.parse(revision);
         await guard.assertMutationCurrent();
         assertUnchanged();
+        restoreAfter = clock().getTime();
       } });
     if (!result.accepted) throw new Error('Jessica restoration outcome uncertain');
     const after = await confirm(i-1);
@@ -228,17 +294,35 @@ export function createHaDevice(transport: HaTransport, scope: DispatchScope, clo
     return { ...value, value: numeric };
   }
   return { async read(authority) {
-    const { state } = await reader.readState(authority), task = await signal('sensor.jesica_task_status', authority);
+    let { state } = await reader.readState(authority);
+    // HA may publish the selector before the next direct device read.
+    // Wait only for that observation, never repeat the restoration POST.
+    if (reviewed.restoring && reviewed.restoreAfter !== undefined) {
+      for (let count = 1; ; count++) {
+        const sample = observedSettings(state,clock(),reviewed.preferences);
+        if (Date.parse(sample.settingsReadAt) > reviewed.restoreAfter) break;
+        if (count >= SETTING_READS) throw new Error('Jessica restoration readback stale');
+        await waitForReadback(READBACK_MS);
+        authority.signal.throwIfAborted();
+        authority.assertCurrent();
+        ({state} = await reader.readState(authority));
+      }
+    }
+    const task = await signal('sensor.jesica_task_status', authority);
     const currentArea = reviewed.control ? await progress('sensor.jesica_cleaned_area', authority) : null;
     const currentTime = reviewed.control ? await progress('sensor.jesica_cleaning_time', authority) : null;
     const chargingStatus = reviewed.control === 'dock' ? await signal('sensor.jesica_charging_status', authority) : null;
     if (chargingStatus && !['not_charging', 'return_to_charge', 'charging', 'charging_completed'].includes(chargingStatus.value)) deny('READ_INVALID', 'verification', 'Jessica charging state is invalid');
     const settings: Settings = {};
-    let settingSources: DeviceSnapshot['settingSources'] = null, deviceSuction: string | null = null, options: DeviceSnapshot['options'];
+    let settingSources: DeviceSnapshot['settingSources'] = null, deviceSuction: string | null = null, options: DeviceSnapshot['options'], settingsReadAt:string|undefined;
     if (reviewed.suction !== undefined) {
+      const { values, settingsReadAt: readAt } = observedSettings(state, clock());
       const rawSuction = state.attributes.suction_level;
       if (typeof rawSuction !== 'string') deny('READ_INVALID', 'verification', 'Jessica device suction is unavailable');
-      deviceSuction = decode(SuctionSchema, rawSuction.toLowerCase(), 'device_suction_invalid');
+      if (values.customized || values.mode === 'mopping' || values.suction !== rawSuction.toLowerCase())
+        unsupported('Device suction unavailable');
+      deviceSuction = values.suction;
+      settingsReadAt = readAt;
       const setting = decode(SuctionEntity, await transport.get('/api/states/select.jesica_suction_level', authority), 'suction_entity_invalid');
       if (setting.entity_id !== 'select.jesica_suction_level' || !beforeNow(setting.last_updated) || !setting.attributes.options.includes(setting.state) || !setting.attributes.options.includes(reviewed.suction)) deny('READ_INVALID', 'verification', 'Jessica suction state or options are invalid');
       const observedAt = clock().toISOString();
@@ -260,14 +344,18 @@ export function createHaDevice(transport: HaTransport, scope: DispatchScope, clo
         hiddenSegmentIds: g.hidden_segment_ids, noGoCount: g.no_go_count, noMopCount: g.no_mop_count, virtualWallCount: g.virtual_wall_count } };
     }
     const status = projectStatus(state, observedAt), map = projectMap(state, observedAt);
+    // An idle start or settings write requires the same positive clearance
+    // as recovery. A later advisory does not erase an observed launch.
+    const clear = !reviewed.control && (status.state === 'idle' || status.state === 'docked')
+      ? deviceWarningsAt(state.state, state.attributes).clear : state.attributes.has_error === false;
     const snapshot = reviewed.preferences ? await readProfile(transport, authority, reviewed, reviewed.preferences,
-      state, map.rooms.map(r => r.id), clock()) : undefined;
+      state, map.rooms.map(r => r.id), clock(), reviewed.restoring ?? approved) : undefined;
     if (snapshot && !approved) approved = structuredClone(snapshot.profile);
-    return { ...home, ...snapshot, map, status: { observedAt: status.observedAt, sourceUpdatedAt: status.sourceUpdatedAt,
+    return { ...home, ...snapshot, ...(settingsReadAt ? {settingsReadAt} : {}), map, status: { observedAt: status.observedAt, sourceUpdatedAt: status.sourceUpdatedAt,
       state: status.state, activeSegments: status.activeSegments, currentSegment: status.currentSegment },
       taskStatus: { state: task.value, observedAt: task.observedAt, sourceUpdatedAt: task.sourceUpdatedAt }, currentArea, currentTime, chargingStatus,
       taskId: null, taskScope: null, ...(options ? { options } : {}), settings, settingSources, deviceSuction,
-      error: state.attributes.has_error === false ? null : 'DEVICE_ERROR_OR_UNKNOWN' };
+      error: clear ? null : 'DEVICE_ERROR_OR_UNKNOWN' };
   }, async dispatch(raw, guard) {
     const step = decode(DeviceStepSchema, raw, 'jessica_step_invalid');
     let path: string, body: object;
@@ -278,7 +366,7 @@ export function createHaDevice(transport: HaTransport, scope: DispatchScope, clo
       path = '/api/services/vacuum/' + service; body = { entity_id: VACUUM_ENTITY };
     } else if (step.kind === 'setting' && step.name === 'profile') {
       const { key, segment, value } = step.value;
-      if (!approved?.fields.some(f => f.key === key && f.segment === segment && isDeepStrictEqual(f.value, value)))
+      if (!approved || !changedFields(approved).some(f => f.key === key && f.segment === segment && isDeepStrictEqual(f.value, value)))
         throw new Error('Unapproved setting');
       ({ path, body } = profileCommand(step.value));
     } else if (reviewed.home && step.kind === 'command' && step.operation === 'clean' && step.targetKind === 'home' && step.segments.length === 0) {
