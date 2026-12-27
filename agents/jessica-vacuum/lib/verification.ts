@@ -7,6 +7,9 @@ import type { Active } from './operation-state.js';
 import type { DeviceSnapshot, DeviceStep } from './ports.js';
 
 export const CLEAN_START_WINDOW_MS = 240_000;
+export const READBACK_MS = 2_000;
+export const SETTING_READS = Math.ceil(15_000 / READBACK_MS);
+export const waitForReadback = (ms:number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
 type FreshObservation = Observation & { sourceUpdatedAt: string };
 export type Verdict = { kind: 'pending' | 'mismatch'; observation?: FreshObservation } |
@@ -14,7 +17,7 @@ export type Verdict = { kind: 'pending' | 'mismatch'; observation?: FreshObserva
     taskStatus: NonNullable<DeviceSnapshot['taskStatus']> | null; taskDevice: DeviceSnapshot['taskDevice'];
     settings: Settings; settingSources: DeviceSnapshot['settingSources'] };
 const time = (value: string | null | undefined): value is string => typeof value === 'string' && Number.isFinite(Date.parse(value));
-const freshRead = (value: string | undefined, now: Date, age = 90_000): value is string => time(value) &&
+export const freshRead = (value: string | undefined, now: Date, age = 90_000): value is string => time(value) &&
   Date.parse(value) <= now.getTime() && now.getTime() - Date.parse(value) <= age;
 function freshSignal(value: { observedAt: string; sourceUpdatedAt: string } | null | undefined, now: Date, age = 30_000): boolean {
   return value !== null && value !== undefined && time(value.sourceUpdatedAt) && time(value.observedAt) &&
@@ -57,6 +60,8 @@ export function preconditions(plan: ExecutePlan, evidence: DeviceSnapshot, now: 
   const before = observation(evidence, now);
   let progress: Active['before']['progress'] = null;
   if (['unavailable', 'unknown'].includes(before.state) || evidence.error) deny('STATE_UNVERIFIED', 'precondition', 'Vacuum state or error is not suitable for control');
+  if ((plan.profile || plan.settings) && !freshRead(evidence.settingsReadAt, now))
+    deny('SETTING_UNVERIFIED', 'precondition', 'Independent device settings are unavailable');
   switch (plan.operation) {
     case 'clean': {
       if (plan.targetKind === 'home') requireHomeBefore(plan, evidence, now, registry);
@@ -111,7 +116,17 @@ export function preconditions(plan: ExecutePlan, evidence: DeviceSnapshot, now: 
     ...(plan.operation === 'clean' || plan.controlOf ? { taskDevice: evidence.taskDevice ?? null, homeGeometry: evidence.homeGeometry ?? null } : {}) };
 }
 export function changedFields(profile: NonNullable<ExecutePlan['profile']>) {
-  return profile.fields.filter(f => !isDeepStrictEqual(f.value, f.previous));
+  const writes = profile.fields.filter(f => !isDeepStrictEqual(f.value, f.previous));
+  // A global mode write can reset the route. Order only the effects, keeping
+  // stored field positions and their revision witnesses stable.
+  const mode = writes.findIndex(f => f.key === 'mode' && f.segment === null);
+  const route = writes.findIndex(f => f.key === 'route');
+  if (route >= 0 && mode > route) writes.splice(route, 0, ...writes.splice(mode, 1));
+  return writes;
+}
+function disabledInterval(field:NonNullable<ExecutePlan['profile']>['fields'][number], live:DeviceSnapshot['profile']) {
+  return (field.key === 'area' || field.key === 'time') && field.previous === field.value &&
+    live?.preferences.wash?.by === 'room' && live.fields.some(f => f.key === 'frequency' && f.previous === 'by_room');
 }
 // Compare the complete set of requested values across each write, including
 // no-ops. Re-reads expose the current state in "previous".
@@ -119,12 +134,13 @@ export function profileMatches(profile: ExecutePlan['profile'], live: DeviceSnap
   if (!profile) return !live;
   if (!live || !isDeepStrictEqual(live.preferences, profile.preferences) ||
       !isDeepStrictEqual(live.repeats, profile.repeats) || live.fields.length !== profile.fields.length) return false;
-  let changed = 0;
+  const written = changedFields(profile).slice(0, applied);
   return profile.fields.every((field, index) => {
     const actual = live.fields[index];
-    const done = !isDeepStrictEqual(field.previous, field.value) && changed++ < applied && !restored?.has(index);
+    const done = written.includes(field) && !restored?.has(index);
     return actual && actual.key === field.key && actual.segment === field.segment &&
-      isDeepStrictEqual(actual.value, field.value) && isDeepStrictEqual(actual.previous, done ? field.value : field.previous);
+      isDeepStrictEqual(actual.value, field.value) &&
+      isDeepStrictEqual(actual.previous, disabledInterval(field,live) ? 0 : done ? field.value : field.previous);
   });
 }
 export function stepsFor(active: Active): DeviceStep[] {
@@ -143,12 +159,13 @@ export function stepsFor(active: Active): DeviceStep[] {
 // can replace a selector revision without a setting write.
 function profileRevisionsMatch(active: Active, evidence: DeviceSnapshot, step?: DeviceStep) {
   return !active.plan.profile || active.plan.profile.fields.every((field, index) => {
-    if (field.key === 'sequence' || step?.kind === 'setting' && step.name === 'profile' &&
+    if (field.key === 'sequence' || disabledInterval(field,evidence.profile) || step?.kind === 'setting' && step.name === 'profile' &&
         step.value.key === field.key && step.value.segment === field.segment) return true;
     const revision = active.stepIndex ? active.before.profileUpdatedAt?.[index] : field.updatedAt;
     const live = evidence.profile?.fields[index]?.updatedAt;
     if (!time(revision) || !time(live)) return false;
-    if (step?.kind === 'command' && (field.key === 'route' || field.key === 'frequency') &&
+    if (step?.kind === 'command' && (field.key === 'route' || field.key === 'frequency' ||
+        field.key === 'mode' && field.segment === null && field.value === 'mopping_after_sweeping') &&
         evidence.lockedProfileSelectors?.includes(field.key))
       return evidence.status.state === 'cleaning' && time(active.dispatchStartedAt) && Date.parse(live) >= Date.parse(active.dispatchStartedAt);
     return live === revision;
@@ -157,9 +174,11 @@ function profileRevisionsMatch(active: Active, evidence: DeviceSnapshot, step?: 
 export function baselineMatches(active: Active, evidence: DeviceSnapshot, now:Date): boolean {
   const before = active.before, status = evidence.status;
   const progress = before.progress?.name === 'area' ? evidence.currentArea : evidence.currentTime;
-  return profileMatches(active.plan.profile, evidence.profile, active.stepIndex) && profileRevisionsMatch(active, evidence) &&
+  return (!(active.plan.profile || active.plan.settings) || freshRead(evidence.settingsReadAt, now)) &&
+    profileMatches(active.plan.profile, evidence.profile, active.stepIndex) && profileRevisionsMatch(active, evidence) &&
     status.state === before.state && status.sourceUpdatedAt === before.sourceUpdatedAt && !evidence.error &&
     (evidence.taskId ?? null) === before.taskId && JSON.stringify(status.activeSegments) === JSON.stringify(before.activeSegments) && status.currentSegment === before.currentSegment &&
+    (active.plan.settings?.suction === undefined || evidence.deviceSuction === before.settings.suction) &&
     (['suction', 'mode', 'wetness'] as const).every(name => active.plan.settings?.[name] === undefined ||
       evidence.settings?.[name] === before.settings[name] && evidence.settingSources?.[name]?.sourceUpdatedAt === before.settingSources?.[name]?.sourceUpdatedAt) &&
     (!active.plan.roomTaskSignal || evidence.taskStatus?.state === before.taskStatus?.state && evidence.taskStatus?.sourceUpdatedAt === before.taskStatus?.sourceUpdatedAt) &&
@@ -178,6 +197,8 @@ export function verifyStep(active: Active, step: DeviceStep, evidence: DeviceSna
     settings: evidence.settings ?? {}, settingSources: evidence.settingSources ?? null });
   const dispatchedAt = active.dispatchStartedAt;
   if (!time(dispatchedAt)) return pending;
+  if (purpose === 'live' && (active.plan.profile || active.plan.settings) &&
+      (!freshRead(evidence.settingsReadAt, now) || Date.parse(evidence.settingsReadAt) <= Date.parse(dispatchedAt))) return pending;
   if (active.plan.profile || active.plan.operation === 'clean' && active.plan.rooms.length > 1) {
     try { assertFreshMap(registry, evidence.map, now); } catch { return { kind: 'mismatch', observation: after }; }
   }
@@ -203,6 +224,7 @@ export function verifyStep(active: Active, step: DeviceStep, evidence: DeviceSna
     if (!b || !a || !time(b.sourceUpdatedAt) || !time(a.sourceUpdatedAt) || !freshRead(a.observedAt, now, 60_000) ||
       Date.parse(a.sourceUpdatedAt) <= Date.parse(b.sourceUpdatedAt) || Date.parse(a.sourceUpdatedAt) < Date.parse(dispatchedAt) ||
       Date.parse(a.sourceUpdatedAt) > Date.parse(a.observedAt)) return pending;
+    if (step.name === 'suction' && evidence.deviceSuction !== step.value) return pending;
     return evidence.settings?.[step.name] === step.value ? verified(null) : { kind: 'mismatch', observation: after };
   }
   if (!time(active.before.sourceUpdatedAt) || Date.parse(after.sourceUpdatedAt) <= Date.parse(active.before.sourceUpdatedAt)) return pending;

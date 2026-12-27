@@ -223,6 +223,7 @@ test('retired or aborted invocation never dispatches; revocation across read awa
 });
 function suctionFixture() {
   const f = fixture(); const at = f.clock().toISOString(), trace: DeviceStep[] = [];
+  f.evidence.settingsReadAt = at;
   f.evidence.settings = { suction: 'standard' }; f.evidence.deviceSuction = 'standard';
   f.evidence.options = { observedAt: at, suction: ['standard', 'strong'] }; f.evidence.settingSources = { suction: { observedAt: at, sourceUpdatedAt: at } };
   const request = { operation: 'clean', target: { kind: 'rooms', rooms: ['guest_bathroom'] }, settings: { suction: 'strong' } };
@@ -230,6 +231,7 @@ function suctionFixture() {
   const driver: JessicaDevice = { async read() { const evidence = structuredClone(f.evidence); evidence.status.observedAt = f.clock().toISOString(); return evidence; },
       async dispatch(step, guard) {
         await guard.assertMutationCurrent(); trace.push(step); f.tick(); const now = f.clock().toISOString();
+        f.evidence.settingsReadAt = now;
         if (step.kind === 'setting' && step.name === 'suction') {
           f.evidence.settings = { suction: step.value }; f.evidence.deviceSuction = step.value;
           f.evidence.settingSources = { suction: { observedAt: now, sourceUpdatedAt: now } };
@@ -269,7 +271,7 @@ test('already-set suction skips the selector write; stale selector or conflictin
     }
     const result = await f.executor.execute(f.request, f.context);
     assert.equal(result.status, mode === 'already-set' ? 'success' : 'failure');
-    const expectedSteps = mode === 'already-set' ? ['command'] : mode === 'stale-selector' ? ['setting'] : ['setting', 'command'];
+    const expectedSteps = mode === 'already-set' ? ['command'] : ['setting'];
     assert.deepEqual(f.trace.map(step => step.kind), expectedSteps);
     if (mode === 'wrong-device') {
       assert.equal(result.error?.code, 'VERIFICATION_TIMEOUT');
@@ -282,7 +284,7 @@ test('already-set suction skips the selector write; stale selector or conflictin
   }
 });
 test('pre-dispatch failures retain a verified setting and ownership without a cleaning command', async () => {
-  for (const failure of ['read', 'map', 'precondition', 'storage'] as const) {
+  for (const failure of ['read', 'map', 'precondition', 'device', 'storage'] as const) {
     const f = suctionFixture(), read = f.driver.read;
     const lookup = f.store.lookup.bind(f.store);
     let sawSetting = false;
@@ -292,6 +294,7 @@ test('pre-dispatch failures retain a verified setting and ownership without a cl
         if (failure === 'storage') f.store.lookup = async () => { throw new Error('fixture storage unavailable'); };
         if (failure === 'read' || failure === 'storage') throw new Error('fixture observation unavailable');
         if (failure === 'map') { assert.ok(result.map); result.map.mapId++; }
+        else if (failure === 'device') result.deviceSuction = 'standard';
         else result.status.state = 'paused';
       }
       sawSetting = f.trace.length === 1;
@@ -306,7 +309,7 @@ test('pre-dispatch failures retain a verified setting and ownership without a cl
     assert.equal(result.error?.sideEffects, 'observed');
     f.store.lookup = lookup;
     assert.equal((await f.executor.state.resource()).owner?.operationId, result.data.operationId);
-    if (failure === 'map' || failure === 'precondition') {
+    if (failure === 'map' || failure === 'precondition' || failure === 'device') {
       assert.equal(result.error?.code, failure === 'map' ? 'MAP_CHANGED' : 'PRECONDITION_CHANGED');
       assert.deepEqual(await f.executor.reconcile(f.request, f.context), result);
       assert.deepEqual(await f.executor.execute(f.request, f.context), result);

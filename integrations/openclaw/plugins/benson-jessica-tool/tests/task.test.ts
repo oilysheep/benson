@@ -229,6 +229,23 @@ test('natural cleaning requests keep exact modes, lifetimes, ranges and ordered 
   assert.throws(() => parse('Clean kitchen and the balcony'));
   assert.throws(() => parse('Clean living room and salon'));
 });
+test('Hebrew setting groups preserve every named constraint, regardless of punctuation', () => {
+  const registry = loadRegistry(domainFixture().registry);
+  const parse = (text: string) => resolveJessicaRoomAction(registry, text).request;
+  for (const [text, equivalent] of [
+    ['נקה שירותי אורחים, שאיבה חלשה ללא שטיפה', 'Vacuum guest bathroom with quiet suction'],
+    ['שלח את ג׳סיקה לנקות את המטבח במסלול מהיר שטיפה בלבד רטיבות 15', 'Mop kitchen with quick route, wetness 15'],
+    ['נקי את הסלון עם שאיבה ושטיפה רטיבות 21 מסלול רגיל עוצמת שאיבה טורבו', 'Vacuum and mop living room with wetness 21, standard route, turbo suction'],
+    ['נקי את המטבח, עם רטיבות 12 ללא שאיבה', 'Mop kitchen with wetness 12'],
+    ['נקה מטבח ללא שאיבה ברמת רטיבות 15', 'Mop kitchen with wetness 15'],
+    ['נקה מטבח עם שאיבה ושטיפה ורטיבות 15 ומסלול מהיר', 'Vacuum and mop kitchen with wetness 15, quick route'],
+    ['נקה את המטבח בשטיפה אחרי שאיבה במסלול מהיר', 'Mop after vacuum kitchen with quick route'],
+  ] as const) assert.deepEqual(parse(text),parse(equivalent));
+  for (const tail of ['שאיבה מהיר','רטיבות 15 רגיל','רטיבות 15 טורבו','שאיבה חזקה חלשה','רטיבות 12 15',
+    'במסלול מהיר שטיפה בלבד 15','ללא שטיפה אלא אם ביקשתי',
+    'שטיפה בלבד ללא שטיפה','מסלול מהיר אחר כך','שאיבה חלה','רטיבות 1.5','שאיבה חלשה,','שאיבה רגילה רטיבות 33'])
+    assert.throws(() => parse('נקה שירותי אורחים, ' + tail));
+});
 test('original bilingual multi-room request binds every target and remains idempotent', async () => {
   for (const command of ['Clean the living room and hallway', 'נקי את הסלון ואת המסדרון']) {
     const f = roomActionFixture();
