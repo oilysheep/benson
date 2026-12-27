@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { fixture, profileFixture } from './fixtures/domain-state.js';
+import { allowReadProjections, fixture, profileFixture } from './fixtures/domain-state.js';
 import { createJessicaReader } from '../../../../../agents/jessica-vacuum/lib/read-service.js';
 import { executeJessicaStatusTask } from '../../../../../agents/jessica-vacuum/lib/task.js';
 import { renderJessicaPresentation, renderJessicaReadText } from '../../../../../agents/jessica-vacuum/lib/presentation.js';
@@ -34,6 +34,7 @@ test('Jessica status task composes portable domain read, complete facts, cached-
 });
 test('Jessica distinguishes a reported position, a selected map and the cleaning target', async () => {
   const f = fixture(), at = f.clock().toISOString();
+  allowReadProjections(f, 'rooms_location','rooms_map');
   const attrs = { ...profileFixture(false, f).attrs, active_segments: [10], has_temporary_map: false,
     selected_map_index: 1, maps: [{ id: 1, index: 1, name: 'הבית' }] };
   const state = { entity_id: 'vacuum.jesica_jesica', state: 'cleaning', last_updated: at, attributes: attrs };
@@ -95,6 +96,7 @@ test('Jessica distinguishes a reported position, a selected map and the cleaning
 });
 test('Jessica bounds device schedules and recovery entries to reported data without disclosing raw options', async () => {
   const f = fixture(), at = f.clock().toISOString();
+  allowReadProjections(f, 'status_schedules','rooms_backups','rooms_map');
   const item = { enabled: true, invalid: false, once: false, time: '07:00', options: ['private-data'] };
   const saved = { id: 1, name: 'הבית', recovery_map: ['private-data: Map1 (Original)', '12/16/26 07:00:00: Map2 (Backup)'] };
   const attrs: Record<string, unknown> = { ...profileFixture(false, f).attrs, scheduled_clean: true, maps: [saved],
@@ -158,6 +160,24 @@ test('Jessica status distinguishes a charging robot with a completed task from r
     assert.match(result.content.text, /92%/u);
   }
 });
+test('Jessica keeps unverified optional reads behind the existing registry', async () => {
+  const f = fixture();
+  const reader = createJessicaReader({ registryConfig: f.registry, policyConfig: f.policy, clock: f.clock,
+    source: {
+      async readState() { return assert.fail('Unverified projection accessed HA'); },
+      async readSensors() { return assert.fail('Unverified projection accessed HA'); },
+    } });
+  for (const request of [
+    { operation: 'status', detail: 'schedules' },
+    ...['map', 'location', 'backups'].map(detail => ({ operation: 'rooms', detail })),
+    ...['today', 'recent'].map(window => ({ operation: 'statistics', window })),
+  ]) {
+    const result = await reader(request, f.identity, f.authority);
+    assert.equal(result.error?.code, 'CAPABILITY_UNSUPPORTED');
+    assert.equal(result.data, null);
+  }
+});
+
 test('read awaits cannot disclose after retirement; forged status intent and asynchronous currentness fail closed', async () => {
   const f = fixture(), at = f.clock().toISOString(); let reads = 0;
   const reader = createJessicaReader({ registryConfig: f.registry, policyConfig: f.policy, clock: f.clock, source: {

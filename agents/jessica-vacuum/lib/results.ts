@@ -4,13 +4,14 @@ import { object, nullable, decode, plain } from '../../../integrations/openclaw/
 import { deny } from './errors.js';
 import { Nonempty, Positive, SafeInteger, SuctionSchema, ModeSchema, SettingsSchema, CapabilitySchema,
   PreferencesSchema, ProfileSchema, FieldSchema, EXECUTE_OPERATIONS, READ_OPERATIONS, StatisticsWindow, RECENT_HISTORY_LIMIT,
-  ScheduleEntry, RecoveryKinds, DEVICE_LIST_LIMIT } from './schemas.js';
+  ScheduleEntry, RecoveryKinds, DEVICE_LIST_LIMIT, StationAction, StationSample, stationState } from './schemas.js';
 import { validCapability } from './registry.js';
 
 export const OutcomeSchema = Type.Enum(['not_sent', 'accepted', 'preparing', 'started', 'paused', 'stopped', 'returning', 'docked', 'completed', 'unknown']);
 export const DispatchSchema = Type.Enum(['not_attempted', 'accepted', 'rejected', 'unknown']);
 export const ObservationSchema = object({ observedAt: Nonempty, sourceUpdatedAt: nullable(Nonempty), state: Nonempty,
   activeSegments: nullable(Type.Array(Positive)), currentSegment: nullable(Positive),
+  station: Type.Optional(object({action:StationAction,...StationSample.properties})),
   deviceTask: Type.Optional(object({ value: SafeInteger, sourceReadAt: Nonempty })),
   profileUpdatedAt: Type.Optional(Type.Array(Nonempty)),
   taskStatus: Type.Optional(object({ state: Nonempty, sourceUpdatedAt: Nonempty })),
@@ -90,7 +91,7 @@ export function matchesJessicaRequest(request: { operation: string; window?: str
 }
 const PlanEvidenceSchema = Type.Object({ controlOf: Type.Optional(Nonempty), profile: Type.Optional(ProfileSchema), operation: Type.Enum(EXECUTE_OPERATIONS),
   rooms: Type.Array(Type.Object({ slug: Nonempty, segmentId: Type.Optional(Positive) })), settings: nullable(SettingsSchema),
-  roomTaskSignal: Type.Optional(Type.Boolean()), targetKind: Type.Optional(nullable(Type.Enum(['rooms', 'home']))),
+  roomTaskSignal: Type.Optional(Type.Boolean()), stationAction:Type.Optional(StationAction), targetKind: Type.Optional(nullable(Type.Enum(['rooms', 'home','station']))),
   underTestId: Type.Optional(nullable(Nonempty)), reviewedHome: Type.Optional(Type.Literal(true)), homeGeometrySha256: Type.Optional(Nonempty) });
 const instant = (value: string) => Number.isFinite(Date.parse(value));
 const validBefore = (value: string, now: string) => instant(value) && Date.parse(value) <= Date.parse(now);
@@ -138,6 +139,17 @@ function assertActionSuccess(result: Result, data: ActionData, expected: unknown
   if (!isDeepStrictEqual(data.requestedProfile, plan.profile?.preferences)) reject('Cleaning preferences differ from the validated plan');
   if (plan.settings && Object.entries(plan.settings).some(([key, value]) =>
     (key === 'suction' ? data.appliedSettings.suction : key === 'mode' ? data.appliedSettings.mode : data.appliedSettings.wetness) !== value)) reject('Requested setting lacks verified application');
+  if (plan.operation === 'station') {
+    const action = plan.stationAction;
+    if (!action || plan.targetKind !== 'station' || !plan.underTestId || plan.profile || plan.settings || data.rooms.length ||
+        !!plan.controlOf !== (action === 'stop_drying') || data.outcome !== (plan.controlOf ? 'stopped' : 'started') ||
+        !o.station || o.station.action !== action || o.station.state !== stationState[action] ||
+        !validBefore(o.station.sourceReadAt,o.sourceUpdatedAt) || Date.parse(o.observedAt)-Date.parse(o.station.sourceReadAt)>60_000 ||
+        o.activeSegments?.length || Object.keys(data.appliedSettings).length || data.completionEvidence)
+      reject('Station action lacks a matching direct transition');
+    return;
+  }
+  if (o.station || plan.stationAction) reject('Unexpected station evidence');
   const allowed: Record<string, Record<string, readonly string[]>> = {
     clean: { started: ['cleaning'], completed: ['docked', 'idle'] }, pause: { paused: ['paused'] },
     resume: { started: ['cleaning'] }, stop: { stopped: ['stopped', 'idle'] }, dock: { returning: ['returning'], docked: ['docked'] },

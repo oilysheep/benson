@@ -13,7 +13,7 @@ import { HaEntitySchema, projectMap, projectSensorCollection, projectStatus, sel
 import { decode } from '../../../benson-routing/core/value.js';
 import type { Preferences } from '../../../../../agents/jessica-vacuum/lib/schemas.js';
 import type { MutationGuard } from '../../../../../agents/jessica-vacuum/lib/ports.js';
-import { fixture, profileFixture, deviceSettings } from './fixtures/domain-state.js';
+import { allowReadProjections, fixture, profileFixture, deviceSettings } from './fixtures/domain-state.js';
 test('shared credential acquisition carries cancellation without reading a real secret', async () => {
   const aborted = AbortSignal.abort();
   assert.throws(() => readHaCredential(aborted), { name: 'AbortError' });
@@ -404,6 +404,7 @@ test('bounded statistics use Israeli calendar days and never promote partial his
     '10-25 04:10':{...row('2026-10-25T02:10Z',80), cleaned_area:'80 ft²'},
   };
   let head = '2026-10-25T02:10Z';
+  allowReadProjections(f, 'statistics_today','statistics_recent');
   const reader = createJessicaReader({registryConfig:f.registry, policyConfig:f.policy, clock:f.clock,
     source:createHaReader({async get(path) {
       assert.equal(path,'/api/states'); reads++;

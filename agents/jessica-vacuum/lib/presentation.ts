@@ -6,7 +6,7 @@ import { validateResult, ResultSchema, type ActionData, type Result, type ReadIt
 import type { DeliverySummary } from './operation-state.js';
 import { HISTORY_LIMIT, waterWarning, type JessicaWarning } from './ha-read.js';
 import type { Registry } from './registry.js';
-import { RECENT_HISTORY_LIMIT, type ExecutePlan, type Preferences } from './schemas.js';
+import { stationState, RECENT_HISTORY_LIMIT, type ExecutePlan, type Preferences } from './schemas.js';
 import { formatUserDatetime } from '../../../shared/benson-datetime.js';
 // The HA fetch and entity update can be days apart. Report each at local minute precision.
 function sourceNote(updatedAt: string | null, retrieved: string, now: Date) {
@@ -155,7 +155,7 @@ export const previousRequestUnavailable = 'לא הצלחתי לאמת את פר�
 export function renderDeliverySummary(summary:DeliverySummary, now:Date) {
   const at = formatUserDatetime(summary.observedAt,'Asia/Jerusalem',{now});
   const kind = {completed:'סיום ניקוי לפי היסטוריית המכשיר',failed:'כשל בניקוי',interrupted:'הפסקת הניקוי',
-    pause:'השהיית הניקוי',fault:'אזהרה מהמכשיר',unverified:'תוצאת ניקוי שלא ניתן היה לאמת'}[summary.kind];
+    station:'מצב הפעולה בתחנה',pause:'השהיית הניקוי',fault:'אזהרה מהמכשיר',unverified:'תוצאת ניקוי שלא ניתן היה לאמת'}[summary.kind];
   const note = summary.count === 1 ? 'לא ניתן לאמת את מסירת ההודעה הקודמת' :
     'לא ניתן לאמת מסירה של ' + summary.count + ' הודעות קודמות. האחרונה הייתה';
   return note+' על '+kind+' ('+at+').';
@@ -190,7 +190,7 @@ export function renderJessicaDomainResult(raw: AnyDomainResult, options: { langu
   // neither Main wording nor docked/completed observations prove completion.
   if (value.domain === 'jessica-vacuum' && (value.executionMode === 'deterministic' || value.failures.handling ||
       value.effects.details.some(item => item.kind === 'jessica-dispatch' && typeof item.requestId === 'string')) &&
-    ['clean','pause','stop','dock','resume'].includes(value.operation ?? '') &&
+    ['station','clean','pause','stop','dock','resume'].includes(value.operation ?? '') &&
     options.language === 'he' && value.pendingContext === null && !value.warnings.length && !value.evidence.gaps.length) {
     try {
       // The retained action witness owns Plan-dependent semantic validation.
@@ -210,6 +210,9 @@ export function renderJessicaDomainResult(raw: AnyDomainResult, options: { langu
         const data = facts.data;
         if (!data || !('appliedSettings' in data) || !facts.verified || data.dispatch !== 'accepted' ||
           (facts.operation === 'clean' ? data.outcome !== 'started' || (!data.rooms.length && !data.observation?.homeTask) :
+            facts.operation === 'station' ? data.rooms.length || !data.observation?.station ||
+              data.observation.station.state !== stationState[data.observation.station.action] ||
+              data.outcome !== (data.observation.station.action === 'stop_drying' ? 'stopped' : 'started') :
             facts.operation === 'pause' ? data.outcome !== 'paused' || data.observation?.state !== 'paused' :
             facts.operation === 'dock' ? data.outcome !== 'docked' || data.observation?.state !== 'docked' || !data.observation.chargingStatus :
             facts.operation !== 'stop' || data.outcome !== 'stopped' || !['idle','stopped'].includes(data.observation?.state ?? '')) ||
@@ -371,6 +374,16 @@ export function renderRoomQuestion(choices: unknown, restate?: 'target' | 'setti
   return 'לא שלחתי פקודה. ' + roomQuestion(choices);
 }
 export function renderJessicaStartText(value: import('./results.js').Result, roomLabels: unknown = []): string {
+  if (value.operation === 'station') {
+    if (value.status !== 'success') return value.error?.sideEffects === 'none'
+      ? 'לא ניתן לבצע את הפעולה בתחנה כרגע. לא שלחתי פקודה.'
+      : 'לא הצלחתי לאמת את מצב הפעולה בתחנה. ייתכן שהיא בוצעה. לא אנסה שוב אוטומטית.';
+    const sample = value.data && 'observation' in value.data && value.data.observation?.station;
+    if (!sample || !value.verified || sample.state !== stationState[sample.action]) throw new Error('jessica_station_unverified');
+    return {empty_dust:'התחיל ריקון מיכל האבק.',wash_pads:'התחילה שטיפת המטליות.',
+      start_drying:'התחיל ייבוש המטליות.',stop_drying:'ייבוש המטליות נעצר.',
+      clean_tray:'התחיל מחזור ניקוי מגש התחנה.'}[sample.action];
+  }
   if (value.error?.sideEffects === 'none') {
     switch (value.error.code) {
       case 'SUCTION_UNCLEAR': return 'איזו עוצמת שאיבה רצית — שקטה, רגילה, חזקה או טורבו?';

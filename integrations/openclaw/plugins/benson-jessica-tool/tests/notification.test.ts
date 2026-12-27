@@ -1,6 +1,6 @@
 import type { OpenClawPluginApi, OpenClawPluginService } from 'openclaw/plugin-sdk/plugin-entry';
 import type { StateRecords, OperationCorrelation } from '../../../../../agents/jessica-vacuum/lib/operation-state.js';
-import type { Policy, Preferences } from '../../../../../agents/jessica-vacuum/lib/schemas.js';
+import type { Policy, Preferences, StationAction } from '../../../../../agents/jessica-vacuum/lib/schemas.js';
 import type { JessicaMeaning } from '../../../../../agents/jessica-vacuum/lib/task.js';
 import { decode, plain } from '../../../benson-routing/core/value.js';
 import { Check } from 'typebox/value';
@@ -31,7 +31,7 @@ const { unitToolEvidence } = await import('../../../benson-routing/tests/fixture
 const { createReminderTaskToolFactory } = await import('../../benson-reminder-tool/src/tool.js');
 const { loadIdentityContract } = await import('../../../../../agents/reminder-service/lib/identity.js');
 const { default: shippedEntry, createJessicaToolEntry } = await import('../src/index.js');
-const { fixture, profileFixture, deviceSettings } = await import('./fixtures/domain-state.js');
+const { allowReadProjections, fixture, profileFixture, deviceSettings } = await import('./fixtures/domain-state.js');
 const { createHaDevice } = await import('../../../../../agents/jessica-vacuum/lib/adapters/ha-device.js');
 const { createNativeJessicaState } = await import('../src/state.js');
 const { createOperationState, JESSICA_STATE_OPTIONS, planStoppedJessicaRelease, DURABLE_COMPLETION_CONTRACT } = await import('../../../../../agents/jessica-vacuum/lib/operation-state.js');
@@ -97,7 +97,7 @@ function dockState(at: string, controls: Pick<Controls,'ready'|'dockFields'>) {
 
 // Only the host I/O ports are fixtures. Register the ordinary entries, execute their
 // native callbacks, and reopen the pinned SDK store for each durable-state assertion.
-async function setup(t: TestContext, { warnings, allowRelease = true, configure, startService = true, useShippedEntry = false, qualified = true, pair = false, reviewedSet, room = 'guest_bathroom', stopTrial = false, profile = false, initialWetness = pair ? 25 : 14, home = false, denyNotify = false, expectedPeer = target }: { warnings?:'read'|'notify'; expectedPeer?: string; pair?: boolean; reviewedSet?: { rooms: string[]; controls: boolean }; room?: string; stopTrial?: boolean; profile?: boolean | 'suction' | 'verified' | { preferences: Preferences; maxDispatches: number }; initialWetness?: number; home?: boolean; denyNotify?: boolean; allowRelease?: boolean; configure?: (config: Config) => void; startService?: boolean; useShippedEntry?: boolean; qualified?:boolean } = {}) {
+async function setup(t: TestContext, { station, readProjections, warnings, allowRelease = true, configure, startService = true, useShippedEntry = false, qualified = true, pair = false, reviewedSet, room = 'guest_bathroom', stopTrial = false, profile = false, initialWetness = pair ? 25 : 14, home = false, denyNotify = false, expectedPeer = target }: { station?:Exclude<StationAction,'stop_drying'>; readProjections?:string[]; warnings?:'read'|'notify'; expectedPeer?: string; pair?: boolean; reviewedSet?: { rooms: string[]; controls: boolean }; room?: string; stopTrial?: boolean; profile?: boolean | 'suction' | 'verified' | { preferences: Preferences; maxDispatches: number }; initialWetness?: number; home?: boolean; denyNotify?: boolean; allowRelease?: boolean; configure?: (config: Config) => void; startService?: boolean; useShippedEntry?: boolean; qualified?:boolean } = {}) {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const dir = mkdtempSync(join(isolated, 'domain-'));
   const registered = { hooks: [], typedHooks: [] as {hookName: string; pluginId: string; handler():void}[], plugins: [] };
@@ -107,7 +107,7 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const lifetime = new AbortController(), hooks = new Map(), tools = new Map();
   const f = fixture('.', () => new Date()), device = structuredClone(f.evidence);
-  const ha = typeof profile === 'object' || profile === 'verified' || reviewedSet && !reviewedSet.controls
+  const ha = station || typeof profile === 'object' || profile === 'verified' || reviewedSet && !reviewedSet.controls
     ? profileFixture(false, f, () => t.mock.timers.tick(10)) : undefined;
   const sessions: Session[] = [], serviceFailures: string[] = [], controls: Controls = { ready: true, proof: true };
   const historyEntity = 'sensor.jesica_cleaning_history', alias = 'vacuum.jesica';
@@ -159,6 +159,15 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
     f.registry.underTest = { id:'profile-test', subject, rooms:pair ? [room,'hallway'] : [room], capability:'clean_profiles',
       ...(typeof profile === 'object' ? profile : { preferences:profile === 'suction' ? {lifetime:'temporary',suction:'standard'} : pair ? {lifetime:'temporary',mode:'sweeping_and_mopping',suction:'strong',wetness:20,route:'standard'} : {lifetime:'temporary', route:'quick',wetness:20}, maxDispatches:5 }),
       expiresAt:new Date(Date.now()+900_000).toISOString() };
+    writeFileSync(join(dir,'registry.v1.json'),JSON.stringify(f.registry));
+  }
+  if (station) {
+    f.registry.underTest = {id:'station-test',subject,capability:'station_action',action:station,
+      maxDispatches:station==='start_drying'?2:1,expiresAt:new Date(Date.now()+900_000).toISOString()};
+    writeFileSync(join(dir,'registry.v1.json'),JSON.stringify(f.registry));
+  }
+  if (readProjections) {
+    allowReadProjections(f, ...readProjections);
     writeFileSync(join(dir,'registry.v1.json'),JSON.stringify(f.registry));
   }
   writePolicy(policy);
@@ -242,7 +251,7 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
       onDispose(fn: () => void) { lifetime.signal.addEventListener('abort', fn, { once: true }); } },
     resolvePath(path: string) {
       if (path.endsWith('manifest.json')) return resolve('integrations/openclaw/patches/tool-execution-receipts/manifest.json');
-      if (path.endsWith('registry.v1.json')) return profile || home || stopTrial || reviewedSet ? join(dir,'registry.v1.json') : resolve('agents/jessica-vacuum/config/registry.v1.json');
+      if (path.endsWith('registry.v1.json')) return station || readProjections || profile || home || stopTrial || reviewedSet ? join(dir,'registry.v1.json') : resolve('agents/jessica-vacuum/config/registry.v1.json');
       assert(['recipients.json', 'policy.v2.json'].includes(basename(path))); return join(dir, basename(path));
     },
     runtime: { agent:{resolveAgentTimeoutMs:()=>30_000,runEmbeddedAgent:(params:Parameters<typeof runEmbeddedAgent>[0])=>runEmbeddedAgent(params)},
@@ -302,7 +311,7 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
   const completionIO: IO = { async loadSocket() { calls.sockets++; return Socket as unknown as Awaited<ReturnType<NonNullable<IO['loadSocket']>>>; }, async readCredential() { calls.credentials++; return 'synthetic-only'; },
     observe(value) {
       if (value.operation === 'device_fault' && factData(value).observedAt === noticeAt) notice?.resolve(value);
-      if(value.operation==='clean_completion' && (!expectedAt || value.evidence.observations[0]?.observedAt===expectedAt))
+      if((value.operation==='clean_completion'||value.operation==='station_completion') && (!expectedAt || value.evidence.observations[0]?.observedAt===expectedAt))
         nextResult?.resolve(value);
     }, transport: {
     async post(path, input, guard) {
@@ -389,6 +398,46 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
     };
   }
   const dispatched: string[] = [];
+  function stationFrame(mode: StationAction|'away'|'idle', publish=true, extra:Fields={}) {
+    t.mock.timers.tick(50);
+    const at=iso(), away=mode==='clean_tray'||mode==='away', tray=mode==='clean_tray';
+    const washing=mode==='wash_pads',drying=mode==='start_drying';
+    const attributes={...dockState(at,{ready:true}).attributes,active_segments:[],washing,drying,
+      docked:!away, started:tray, task_status_device_observation:{value:tray?27:0,source_read_at:at},
+      station_device_observation:{state:tray?30:away?2:washing?9:drying?8:mode==='empty_dust'?22:13,
+        charging_status:away?2:3, self_wash_base_status:washing?1:drying?2:0,
+        task_status:tray?27:0,error:0,auto_empty_status:mode==='empty_dust'?1:0,source_read_at:at,interlocks_clear:true},...extra};
+    Object.assign(ha!.attrs,attributes);
+    stationState=tray||washing||drying?'cleaning':away?'idle':'docked';
+    if (publish && (tray || mode==='away')) frame(2,'dreame_vacuum_task_status',{
+      entity_id:alias,did:'offline-device',status:'IDLE',completed:!tray,mop_pad:true,cleaning_mode:'SWEEPING',
+      station_task_transition:tray?[0,27]:[27,0]});
+    if (publish) stateFrame({entity_id:entity,state:stationState,last_updated:at,attributes});
+  }
+  let stationState:string;
+  if (station && ha) {
+    stationFrame(station==='clean_tray'?'away':'idle',false);
+    const {get}=ha.transport;
+    ha.transport.get=async path=>{
+      const reading=await get(path);
+      if (reading.entity_id===entity) {
+        reading.state=stationState;
+        Object.assign(reading.attributes!,ha.attrs);
+      }
+      return reading;
+    };
+    ha.transport.post=async(path,body,guard)=>{
+      await guard.assertMutationCurrent(); guard.assertCurrent();
+      assert.equal(path,'/api/services/dreame_vacuum/vacuum_station_action');
+      const operation=dispatched.length?'stop_drying':station;
+      assert.deepEqual(body,{entity_id:entity,operation,expires_at_ms:Date.now()+8000});
+      dispatched.push(operation);
+      serviceFrame('vacuum_station_action',body as Fields);
+      stationFrame(operation);
+      if (controls.loseStartAck) throw new Error('lost station acknowledgement');
+      return {accepted:true};
+    };
+  }
   const deviceFor: NonNullable<Host['deviceFor']> = scope => {
     const driver = ha && createHaDevice(ha.transport, scope, f.clock);
     return {
@@ -406,7 +455,7 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
       if (scope.control && controls.controlFault === 'expire') t.mock.timers.tick(900_001);
       if (driver) {
         const result = await driver.dispatch(step,guard);
-        if (step.kind === 'setting') return result;
+        if (scope.station || step.kind === 'setting') return result;
         assert(result.accepted);
       } else { await guard.assertMutationCurrent(); guard.assertCurrent(); }
       dispatched.push(step.kind === 'command' ? step.operation : step.name);
@@ -653,6 +702,11 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
   return { state:()=>createOperationState(createNativeJessicaState(api.runtime.state as unknown as OpenClawPluginApi['runtime']['state'],
       {signal:lifetime.signal,assertCurrent(){lifetime.signal.throwIfAborted();}})),
     start, reply, runs, get taskResult() { return taskResult; }, get format() { return format; }, child(value:ChildReply) { childReply=value; }, disableObserver() { observerUnavailable=true; },
+    stationFrame, async stationIdle(extra:Fields={}) {
+      nextResult=Promise.withResolvers();
+      stationFrame('idle',true,extra); expectedAt=iso();
+      return nextResult.promise;
+    },
     async observation(fields:Fields) { nextResult=Promise.withResolvers(); progress(fields); return nextResult.promise; },
     progress, activeTask, dispatched, progressMinute, terminal, event, stateFrame, repeatDock, get restores() { return restores; }, retouch() { wetAt = iso(); }, sessions, taskFrame, serviceFrame, get messages() { return messages(); }, lookup, controls, publish, calls, serviceFailures,
     ha, get statusReads() { return statusReads; },
@@ -711,6 +765,81 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
     select(value: Session) { selected = value; },
     revokeNotify() { writePolicy({ ...policy, rules: policy.rules.filter(rule => rule.actionClass !== 'notify') }); } };
 }
+
+// Substitute only the station and HA transport. The executor, ownership
+// fence, observed service, device stream and native delivery stay connected.
+for (const [station,command,ack,notice] of [
+  ['empty_dust','רוקני את מיכל האבק','התחיל ריקון מיכל האבק.','מחזור ריקון מיכל האבק הסתיים.'],
+  ['wash_pads','ג׳סיקה שטפי את המטליות','התחילה שטיפת המטליות.','מחזור שטיפת המטליות הסתיים.'],
+  ['start_drying','ייבשי את המטליות','התחיל ייבוש המטליות.','ייבוש המטליות הופסק לבקשתך.'],
+  ['clean_tray','ג׳סיקה נקי את מגש התחנה','התחיל מחזור ניקוי מגש התחנה.','מחזור ניקוי מגש התחנה הסתיים.'],
+] as const) test('directional station authority, private cycle and independent release, '+station, async t => {
+  const f=await setup(t,{station});
+  const answer=await f.reply('station',command,'verified');
+  assert.equal(answer.text,ack);
+  const owner=(await f.state().resource()).owner;
+  assert(owner);
+  assert.equal((await f.reply('duplicate',command,'none')).text,'לא ניתן לבצע את הפעולה בתחנה כרגע. לא שלחתי פקודה.');
+  if (station==='start_drying') {
+    const reply=await f.reply('stop','תעצרי את הייבוש','verified');
+    assert.equal(reply.text,'ייבוש המטליות נעצר.');
+    assert.deepEqual((await f.state().resource()).owner,owner);
+  }
+  assert.deepEqual(f.dispatched,station==='start_drying'?['start_drying','stop_drying']:[station]);
+  if (station==='clean_tray') f.stationFrame('away');
+  const count=f.messages.length;
+  const end=await f.stationIdle();
+  assert.equal(end.operation,'station_completion');
+  assert.equal(f.messages.length,count+1);
+  assert.equal(f.messages.at(-1).text,notice);
+  assert.deepEqual(end.facts.verificationScope,['station_cycle_end']);
+  assert.equal(factData(end).physicalCustodyReleased,false);
+  const settled=await f.stationIdle();
+  assert.equal(factData(settled).physicalCustodyReleased,true);
+  assert.equal((await f.state().resource()).owner,null);
+  await f.reply('spent',command,'none');
+  assert.equal(f.messages.length,count+2);
+  assert.equal(f.dispatched.length,station==='start_drying'?2:1);
+  assert.deepEqual(f.runs,[]);
+});
+test('station release requires an independently idle base after settlement',async t=>{
+  const f=await setup(t,{station:'empty_dust'});
+  await f.reply('station','Empty the dust bin.','verified');
+  const end=await f.stationIdle();
+  assert.deepEqual(end.facts.verificationScope,['station_cycle_end']);
+  const {get}=f.ha!.transport;
+  f.ha!.transport.get=async path=>{
+    const state=await get(path);
+    if (state.entity_id===entity) Object.assign(state.attributes!,{dust_bag_drying:true});
+    return state;
+  };
+  await f.stationIdle();
+  assert((await f.state().resource()).owner);
+});
+for (const fault of ['no-grant','already-active','lost-ack','conflict','job','gap','drainage','interrupted'] as const)
+test('directional station rejects or retains uncertainty, '+fault,async t=>{
+  const f=await setup(t,{station:'empty_dust'});
+  const noEffect=fault==='no-grant' || fault==='already-active';
+  if (fault==='already-active') f.stationFrame('empty_dust');
+  if (fault==='lost-ack') f.controls.loseStartAck=true;
+  const response=await f.reply('station',fault==='no-grant'?'Wash the mop pads.':'Empty the dust bin.',
+    noEffect ? 'none' : fault==='lost-ack' ? 'possible' : 'verified');
+  if (noEffect) assert.match(response.text,/לא שלחתי/);
+  else {
+    if (fault==='conflict') f.serviceFrame('vacuum_station_action',{entity_id:entity,operation:'start_drying'});
+    if (fault==='job') f.taskFrame('SEGMENT_CLEANING',false,1);
+    if (fault==='gap') await f.restart();
+    if (fault==='lost-ack') assert.match(response.text,/ייתכן/);
+    for(let i=0;i<2;i++) await f.stationIdle(
+      fault==='drainage' ? {draining:true} : fault==='interrupted' ? {interrupt_reason:'Cancelled'} : {});
+    const state=await f.state().resource();
+    assert(state.owner);
+    assert(!f.messages.some(m=>m.text.includes('הסתיים')));
+    await f.reply('second','Empty the dust bin.','none');
+  }
+  assert.deepEqual(f.dispatched,noEffect?[]:['empty_dust']);
+});
+
 
 const members = (fixture().policy as Policy).rules.filter(rule => rule.actionClass === 'read').map(rule => rule.subject);
 for (const [i, member] of members.entries()) test('a constrained clarification needs a full new request, private slot ' + i, async t => {
@@ -2039,7 +2168,7 @@ test('private maintenance preserves device conditions and ambiguous tank evidenc
 });
 
 test('bounded statistics survive direct and semantic private responses without dispatch', async t => {
-  const f = await setup(t);
+  const f = await setup(t, {readProjections:['statistics_today','statistics_recent']});
   t.mock.timers.setTime(new Date().setUTCHours(12,0,0,0) + 86400000);
   const timestamp = Date.now()/1000 - 600, at = new Date(timestamp*1000).toISOString();
   f.controls.sensors = [
@@ -2068,7 +2197,7 @@ test('bounded statistics survive direct and semantic private responses without d
 });
 
 test('private Jessica location and map reads bind the requested detail through completion without dispatch', async t => {
-  const f = await setup(t);
+  const f = await setup(t, {readProjections:['rooms_location','rooms_map']});
   f.controls.dockFields = {...profileFixture().attrs,current_segment:0,battery:100};
   const selected = await f.reply('selected-map','איזו מפה נבחרה לג׳סיקה?', 'verified');
   assert.match(selected.text,/המפה.*הבית.*Home Assistant/);
@@ -2086,7 +2215,7 @@ test('private Jessica location and map reads bind the requested detail through c
 });
 
 test('private Jessica schedule and backup reads bind the reported detail through completion without dispatch', async t => {
-  const f = await setup(t);
+  const f = await setup(t, {readProjections:['status_schedules','rooms_backups']});
   f.controls.dockFields = { ...profileFixture().attrs, current_segment: 0, battery: 100,
     schedule: [{ time:'07:00', enabled:true, once:false, invalid:false }],
     maps: [{ id:1, name:'הבית', recovery_map:['12/16/26 07:00:00: Map1 (Backup)'] }] };

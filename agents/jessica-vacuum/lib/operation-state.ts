@@ -62,7 +62,7 @@ export const DURABLE_COMPLETION_CONTRACT = 'openclaw.2026.10.10.durable-message-
 export const LIVE_NOTIFICATION_CONTRACT = 'openclaw.2026.10.10.live-text-v1';
 export interface DeliverySummary {
   count:number; observedAt:string;
-  kind:'fault'|'pause'|'unverified'|'failed'|'interrupted'|'completed';
+  kind:'fault'|'pause'|'unverified'|'failed'|'interrupted'|'completed'|'station';
 }
 export type DeliveryStatus = 'confirmed' | 'unknown' | 'suppressed';
 export const NotificationGrantSchema = object({ version: Type.Literal('1'), notification: DomainNotificationSchema,
@@ -200,12 +200,13 @@ function device(raw: unknown): Device {
     if (value.version === '9') {
       const parent = value.cleaning;
       validateCorrelation(parent);
-      if (parent.plan.operation !== 'clean' || !isDeepStrictEqual(parent.owner, resource.owner) ||
+      if (!['clean','station'].includes(parent.plan.operation) || !isDeepStrictEqual(parent.owner, resource.owner) ||
           !matchesControl(parent, correlation.plan) || correlation.owner.generation !== resource.generation ||
           correlation.owner.operationId === parent.owner.operationId || correlation.owner.requestKey === parent.owner.requestKey)
         throw new Error('Jessica control owner invalid');
-    } else if (correlation.plan.operation !== 'clean' || !isDeepStrictEqual(correlation.owner, resource.owner))
-      throw new Error('Jessica cleaning owner invalid');
+    } else if (correlation.plan.operation !== 'clean' && !(correlation.plan.operation === 'station' && !correlation.plan.controlOf && (value.version === '5' || value.version === '8')) ||
+        !isDeepStrictEqual(correlation.owner, resource.owner))
+      throw new Error('Jessica operation owner invalid');
     if (active !== null &&
       (active.requestHash !== correlation.requestHash || active.planHash !== correlation.planHash ||
         active.createdAt !== correlation.createdAt || !isDeepStrictEqual(active.plan, correlation.plan))) {
@@ -217,6 +218,9 @@ function device(raw: unknown): Device {
     const { correlation, completion, notification: grant } = value;
     const roomEnd = grant.proof.identity.kind === 'verified-room-end';
     if (!correlation || !completion || active || resource.inFlight || resource.uncertain ||
+      (grant.proof.version==='6')!==(correlation.plan.operation==='station') ||
+      grant.proof.version==='6' && (correlation.plan.stationAction!==grant.proof.identity.action ||
+        grant.preparation.contract!==LIVE_NOTIFICATION_CONTRACT || !!value.restoration) ||
       roomEnd && (grant.preparation.contract !== LIVE_NOTIFICATION_CONTRACT || correlation.plan.targetKind !== 'rooms' ||
         !correlation.plan.roomTaskSignal || correlation.plan.profile || correlation.plan.settings || value.restoration) ||
       grant.preparation.contract === LIVE_NOTIFICATION_CONTRACT && (grant.preparation.historySha256 === null) !== (!roomEnd && grant.proof.terminal.historyRef === null) ||
@@ -236,7 +240,7 @@ function ownedCompletion(value: Static<typeof OwnedCompletionSchema>) {
 }
 export function completionNotificationIdentity(binding: OperationCorrelation): string {
   return 'jessica-completion-' + createHash('sha256').update(JSON.stringify([
-    binding.owner.operationId, binding.owner.generation, 'clean_completion', binding.owner.requesterId,
+    binding.owner.operationId, binding.owner.generation, binding.plan.operation==='station' ? 'station_completion' : 'clean_completion', binding.owner.requesterId,
     binding.origin.binding.accountId, binding.origin.binding.peerId,
   ])).digest('hex');
 }
@@ -260,14 +264,20 @@ function validateCorrelation(value: OperationCorrelation): void {
   validateOrigin(value.origin, value.owner.requestEpoch, value.owner.requesterId, value.plan);
 }
 function matchesControl(parent: OperationCorrelation, plan: Intent['plan']) {
-  return plan.controlOf === parent.owner.operationId && ['pause','dock','stop'].includes(plan.operation) &&
+  const station = parent.plan.operation === 'station' && parent.plan.stationAction === 'start_drying' &&
+    plan.operation === 'station' && plan.stationAction === 'stop_drying' && plan.underTestId === parent.plan.underTestId &&
+    plan.requesterSubject === parent.owner.requesterId;
+  return plan.controlOf === parent.owner.operationId && (station || parent.plan.operation === 'clean' && ['pause','dock','stop'].includes(plan.operation)) &&
     plan.mapFingerprint === parent.plan.mapFingerprint && plan.mapGeneration === parent.plan.mapGeneration &&
     plan.homeGeometrySha256 === parent.plan.homeGeometrySha256 && isDeepStrictEqual(plan.rooms, parent.plan.rooms);
 }
 function validateOrigin(origin: OperationOrigin, requestEpoch: string, requesterId: string, plan: OperationCorrelation['plan']): void {
   if (operationInputId(origin) !== requestEpoch || origin.binding.channel !== 'whatsapp' || origin.binding.kind !== 'direct' ||
     origin.binding.requesterId.length === 0 ||
-    plan.requesterSubject !== requesterId || !(plan.controlOf ?
+    plan.requesterSubject !== requesterId || !!plan.stationAction !== (plan.operation === 'station') ||
+    !(plan.operation === 'station' ? !('cutoff' in origin) && !!plan.underTestId && plan.targetKind === 'station' &&
+      !plan.rooms.length && !plan.profile && !plan.homeGeometrySha256 && !plan.roomTaskSignal &&
+      !!plan.controlOf === (plan.stationAction === 'stop_drying') : plan.controlOf ?
       ['pause','stop','dock'].includes(plan.operation) && !plan.profile && plan.targetKind === null :
       plan.operation === 'clean' && (plan.targetKind === 'rooms' && plan.rooms.length > 0 && new Set(plan.rooms.map(r => r.segmentId)).size === plan.rooms.length ||
       plan.targetKind === 'home' && plan.rooms.length === 0 && plan.homeGeometrySha256 && (plan.underTestId || plan.reviewedHome))) || plan.settings !== null || plan.mapFingerprint === null || plan.mapGeneration === null) {
@@ -280,6 +290,14 @@ function verifiedCleaningStart(result: Result, binding: OperationCorrelation) {
     !!data && 'appliedSettings' in data && data.outcome === 'started' &&
     data.operationId === binding.owner.operationId && data.completionEvidence === undefined &&
     isDeepStrictEqual(data.rooms, binding.plan.rooms.map(room => room.slug)) && Object.keys(data.appliedSettings).length === 0;
+}
+function verifiedStart(result: Result, binding: OperationCorrelation) {
+  if (binding.plan.operation !== 'station') return verifiedCleaningStart(result,binding);
+  const data = result.data;
+  if (result.status !== 'success' || result.operation !== 'station' || !result.verified || !data || !('observation' in data) ||
+      !data.observation || data.outcome !== 'started' || data.operationId !== binding.owner.operationId) return false;
+  validateResult(result,binding.plan,new Date(data.observation.observedAt));
+  return true;
 }
 function operationIndex(id: string, raw: unknown) {
   const index = decode(IndexSchema, raw, 'jessica_index_invalid');
@@ -296,16 +314,16 @@ function operationIndex(id: string, raw: unknown) {
       inFlight: null, uncertain: false }, ...archive });
     if (index.version === '7') {
       const at = 'observation' in index.result.data && index.result.data.observation?.observedAt;
-      if (!at || !verifiedCleaningStart(index.result,correlation) || !(Date.parse(at) >= Date.parse(correlation.createdAt)))
-        throw new Error('Jessica settlement requires a verified cleaning start');
-      validateResult(index.result,correlation.plan,new Date(at));
+      if (!at || !verifiedStart(index.result,correlation) || !(Date.parse(at) >= Date.parse(correlation.createdAt)))
+        throw new Error('Jessica settlement requires a verified start');
+      if (correlation.plan.operation !== 'station') validateResult(index.result,correlation.plan,new Date(at));
     }
     const live = preparation.contract === LIVE_NOTIFICATION_CONTRACT;
     const legacyUnknown = !sent && preparation.contract === DURABLE_COMPLETION_CONTRACT &&
       proof.version === '3' && proof.segments.length === 1;
-    if ((index.version === '7') !== (live || legacyUnknown) || live && !['3','4','5'].includes(proof.version) ||
+    if ((index.version === '7') !== (live || legacyUnknown) || live && !['3','4','5','6'].includes(proof.version) ||
       !isDeepStrictEqual(archive.correlation, correlation) || sent && sent.identity !== notification.identity ||
-      ((proof.version === '3' || proof.version === '4' || proof.version === '5') && !historyStartMatches(proof, 'observation' in index.result.data ? index.result.data.observation : null)) ||
+      ((proof.version === '3' || proof.version === '4' || proof.version === '5' || proof.version === '6') && !historyStartMatches(proof, 'observation' in index.result.data ? index.result.data.observation : null)) ||
       (!live && preparation.contract !== 'openclaw.2026.10.10.public-durable-trial-v1' && preparation.contract !== DURABLE_COMPLETION_CONTRACT) || authority.subject !== correlation.owner.requesterId ||
       proof.level !== 'authenticated' ||
       (proof.version === '4' || proof.version === '5' ? proof.start.geometry !== (correlation.plan.homeGeometrySha256 ?? null) : !!correlation.plan.profile) ||
@@ -564,7 +582,7 @@ export function createOperationState(store: AtomicKeyedState<StateRecords>, { ve
     if (operations) {
       const terminal = (grant:NotificationGrant) => {
         const {proof,notification} = grant;
-        include(notification,proof.terminal.observedAt,proof.version !== '5' ? 'completed' :
+        include(notification,proof.terminal.observedAt,proof.version === '6' ? 'station' : proof.version !== '5' ? 'completed' :
           proof.outcome === 'uncertain' ? 'unverified' : proof.outcome);
       };
       for (const {key,value} of await store.entriesInKeyRange('operation:','operation;')) {
@@ -581,7 +599,7 @@ export function createOperationState(store: AtomicKeyedState<StateRecords>, { ve
         const index = operationIndex(id,await store.lookup(`operation:${id}`));
         if (index.version === '1' || key !== 'advisory:'+item.notification.identity) throw new Error('Jessica advisory missing owner');
         validateAdvisory(index.correlation,item);
-        include(item.notification,item.observedAt,item.kind);
+        include(item.notification,item.observedAt,index.correlation.plan.operation==='station' ? 'station' : item.kind);
       }
     }
     if (faults) {
@@ -627,7 +645,7 @@ export function createOperationState(store: AtomicKeyedState<StateRecords>, { ve
     const result = terminal.result, data = result.data;
     if ((terminal.version !== '2' && terminal.version !== '3') || !isDeepStrictEqual(terminal.correlation, control) ||
         result.operation !== control.plan.operation || result.status !== 'success' || !result.verified ||
-        !data || !('observation' in data) || !data.observation || data.outcome !== (result.operation === 'stop' ? 'stopped' : 'docked') ||
+        !data || !('observation' in data) || !data.observation || data.outcome !== (result.operation === 'stop' || result.operation === 'station' ? 'stopped' : 'docked') ||
         !isDeepStrictEqual(await history(control.owner.requestKey), { version:'1', requestHash:control.requestHash, planHash:control.planHash, result })) return null;
     const terminalAt = data.observation.observedAt;
     validateResult(result, control.plan, new Date(terminalAt));
@@ -646,7 +664,7 @@ export function createOperationState(store: AtomicKeyedState<StateRecords>, { ve
     if (raw === undefined) return null;
     const index = decode(IndexSchema, raw, 'jessica_index_invalid');
     if ((index.version !== '2' && index.version !== '3') || !isDeepStrictEqual(index.correlation, binding) || index.operationId !== binding.owner.operationId ||
-      !verifiedCleaningStart(index.result,binding)) return null;
+      !verifiedStart(index.result,binding)) return null;
     const latest = await read();
     if (!isDeepStrictEqual(latest,current)) return null;
     return { correlation: structuredClone(binding), start: index.result, control,
@@ -679,12 +697,12 @@ export function createOperationState(store: AtomicKeyedState<StateRecords>, { ve
         !isDeepStrictEqual(history, { version: '1', requestHash: binding.requestHash, planHash: binding.planHash, result: candidate.start }))
       throw new Error('Jessica completion start history changed');
     const start = candidate.start.data;
-    if (grant.preparation.contract !== LIVE_NOTIFICATION_CONTRACT || (grant.proof.version !== '3' && grant.proof.version !== '4' && grant.proof.version !== '5') ||
+    if (grant.preparation.contract !== LIVE_NOTIFICATION_CONTRACT || (grant.proof.version !== '3' && grant.proof.version !== '4' && grant.proof.version !== '5' && grant.proof.version !== '6') ||
         !isDeepStrictEqual(grant.proof.segments, binding.plan.rooms.map(room => room.segmentId)) ||
         (grant.proof.version !== '3' ? grant.proof.start.geometry !== (binding.plan.homeGeometrySha256 ?? null) : !!binding.plan.profile) ||
         !completionIdentityValid(grant.proof, binding.createdAt) || !historyStartMatches(grant.proof, start && 'observation' in start ? start.observation : null) ||
         grant.authority.subject !== binding.owner.requesterId) throw new Error('Jessica notification authority invalid');
-    const control = grant.proof.identity.kind === 'observed-end' ? grant.proof.identity.control : null;
+    const control = grant.proof.identity.kind === 'observed-end' || grant.proof.identity.kind === 'station-cycle' ? grant.proof.identity.control : null;
     if (!isDeepStrictEqual(candidate.control,control) || (held.version === '9') !== !!control)
       throw new Error('Jessica terminal control changed');
     const next = device({ active:null, resource:held.resource, correlation:binding, version:'8', completion:claim, notification:grant });
@@ -716,7 +734,7 @@ export function createOperationState(store: AtomicKeyedState<StateRecords>, { ve
     const proof = held.notification.proof;
     const outcome = proof.version === '5' ? proof.outcome : null;
     const status = (delivery:'confirmed'|'unknown', release:'released'|'awaiting_readiness'|'awaiting_authority'|'awaiting_receipt'|'conflict') =>
-      ({binding,delivery,release,outcome,inferred:proof.version !== '1'});
+      ({binding,delivery,release,outcome,inferred:proof.version !== '1' && proof.version !== '6'});
     if (!isDeepStrictEqual(await store.lookup(`request:${binding.owner.requestKey}`),
           { version: '1', requestHash: binding.requestHash, planHash: binding.planHash, result: index.result }))
       throw new Error('Jessica released history changed');
@@ -902,6 +920,12 @@ export function createOperationState(store: AtomicKeyedState<StateRecords>, { ve
         { kind:'conflict', active:null, completed:null };
     }
     if (control || current.resource.owner) return { kind: 'busy', active: null, completed: null };
+    if (intent.plan.operation === 'station') {
+      if (!origin || 'cutoff' in origin || !intent.plan.underTestId) throw new Error('Jessica action requires a current input and trial');
+      // A spent trial must never reserve an idle device.
+      if (!await claimUnderTest(intent.plan.underTestId,intent.requestKey,intent.operationId,new Date(intent.createdAt)))
+        return { kind:'conflict', active:null, completed:null };
+    }
     if (current.version !== '2' && origin === undefined) throw new Error('Jessica operation origin required after correlated-state activation');
     if (current.resource.generation === Number.MAX_SAFE_INTEGER) throw new Error('Jessica resource generation exhausted');
     const generation = current.resource.generation + 1;
@@ -986,7 +1010,7 @@ export function createOperationState(store: AtomicKeyedState<StateRecords>, { ve
     if ((await resource()).inFlight !== null) throw new Error('Jessica dispatch requires reconciliation');
     if (current.phase !== 'terminal') {
       decode(ResultSchema, result, 'jessica_terminal_result_invalid');
-      if (current.plan.controlOf && result.status === 'success' && !guard) throw new Error('Jessica control witness unavailable');
+      if ((current.plan.controlOf || current.plan.operation === 'station') && result.status === 'success' && !guard) throw new Error('Jessica control witness unavailable');
       const moved = await transition(expected, ['prepared', 'dispatching', 'verifying', 'uncertain'], value => ({ ...value, phase: 'terminal', result }), guard);
       current = moved.active;
     }

@@ -126,6 +126,23 @@ export function createDomainCore(registryConfig: unknown, policyConfig: unknown)
     let profile: Profile | undefined, homeGeometry: string | undefined;
     let rooms: Room[] = [], underTestId: string | null = null, roomTaskSignal = false, mapGeneration: string | null = null;
     const liveScope = scope !== null && now.getTime() < Date.parse(scope.expiresAt);
+    if (request.operation === 'station') {
+      const action = request.target.action, stop = action === 'stop_drying';
+      if (!liveScope || scope?.capability !== 'station_action' || scope.subject !== authorization.subject ||
+          (stop ? scope.action !== 'start_drying' || scope.maxDispatches !== 2 : scope.action !== action))
+        deny('CAPABILITY_UNSUPPORTED','precondition','Station action outside the approved trial');
+      mapGeneration = assertFreshMap(registry,evidence.map,now);
+      const original = owned?.binding;
+      if (stop ? !original || original.plan.stationAction !== 'start_drying' || original.plan.underTestId !== scope.id ||
+          original.owner.requesterId !== authorization.subject || original.plan.mapGeneration !== mapGeneration ||
+          original.plan.mapFingerprint !== registry.mapFingerprint : !!original)
+        deny('NO_ACTIVE_TASK','precondition','Drying identity unavailable');
+      return freeze({operation:'station',targetKind:'station',stationAction:action,rooms:[],workflowId:null,settings:null,
+        mapFingerprint:registry.mapFingerprint,mapGeneration,registryVersion:registry.version,policyVersion:authorization.policyVersion,
+        requesterSubject:authorization.subject,underTestId:scope.id,roomTaskSignal:false,
+        ...(original ? {controlOf:original.owner.operationId} : {})});
+    }
+    if (owned?.binding.plan.operation === 'station') deny('NO_ACTIVE_TASK','precondition','Not a cleaning operation');
     if (request.operation === 'clean') {
       if (request.target.kind === 'rooms') rooms = resolveRooms(registry, request.target.rooms);
       mapGeneration = assertFreshMap(registry, evidence.map, now);

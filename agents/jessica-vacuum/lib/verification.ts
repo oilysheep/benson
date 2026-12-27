@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { DomainError, deny } from './errors.js';
 import { assertFreshMap, type Registry } from './registry.js';
-import type { ExecutePlan, Settings } from './schemas.js';
+import { stationState, type ExecutePlan, type Settings } from './schemas.js';
 import type { Observation } from './results.js';
 import type { Active } from './operation-state.js';
 import type { DeviceSnapshot, DeviceStep } from './ports.js';
@@ -34,7 +34,7 @@ export function observation(evidence: DeviceSnapshot, now: Date): FreshObservati
     deny('STATE_UNVERIFIED', 'precondition', 'Fresh vacuum state is unavailable');
   }
   return { observedAt: status.observedAt, sourceUpdatedAt: status.sourceUpdatedAt, state: status.state,
-    activeSegments: status.activeSegments, currentSegment: status.currentSegment };
+    activeSegments: status.activeSegments, currentSegment: status.currentSegment, ...(status.station ? {station:status.station} : {}) };
 }
 const sameIds = (a: readonly number[], b: readonly number[]) => a.length === b.length &&
   [...a].sort((x, y) => x - y).join(',') === [...b].sort((x, y) => x - y).join(',');
@@ -65,6 +65,14 @@ export function preconditions(plan: ExecutePlan, evidence: DeviceSnapshot, now: 
   if ((plan.profile || plan.settings) && !freshRead(evidence.settingsReadAt, now))
     deny('SETTING_UNVERIFIED', 'precondition', 'Independent device settings are unavailable');
   switch (plan.operation) {
+    case 'station': {
+      const action = plan.stationAction, sample = before.station;
+      if (!action || !sample || sample.action !== action || !freshRead(sample.sourceReadAt,now,60_000) ||
+          Date.parse(sample.sourceReadAt)>Date.parse(before.sourceUpdatedAt) ||
+          sample.state !== (action==='clean_tray' ? 'away' : action==='stop_drying' ? 'drying' : 'idle'))
+        deny('STATE_UNVERIFIED','precondition','Station preconditions unavailable or already active');
+      break;
+    }
     case 'clean': {
       if (plan.targetKind === 'home') requireHomeBefore(plan, evidence, now, registry);
       const idle = before.activeSegments?.length === 0 || plan.roomTaskSignal && before.activeSegments === null &&
@@ -153,7 +161,7 @@ export function stepsFor(active: Active): DeviceStep[] {
   if (plan.settings?.suction !== undefined && !active.suctionAlreadySet) steps.push({ kind: 'setting', name: 'suction', value: plan.settings.suction });
   if (plan.settings?.mode !== undefined) steps.push({ kind: 'setting', name: 'mode', value: plan.settings.mode });
   if (plan.settings?.wetness !== undefined) steps.push({ kind: 'setting', name: 'wetness', value: plan.settings.wetness });
-  steps.push({ kind: 'command', operation: plan.operation, targetKind: plan.targetKind, segments: plan.rooms.map(room => room.segmentId), workflowId: null,
+  steps.push({ kind: 'command', operation: plan.operation, targetKind: plan.targetKind, ...(plan.stationAction ? {stationAction:plan.stationAction} : {}), segments: plan.rooms.map(room => room.segmentId), workflowId: null,
     ...(plan.profile?.repeats ? { repeats: plan.profile.repeats } : {}) });
   return steps;
 }
@@ -180,6 +188,7 @@ export function baselineMatches(active: Active, evidence: DeviceSnapshot, now:Da
   const progress = before.progress?.name === 'area' ? evidence.currentArea : evidence.currentTime;
   return (!(active.plan.profile || active.plan.settings) || freshRead(evidence.settingsReadAt, now)) &&
     profileMatches(active.plan.profile, evidence.profile, active.stepIndex) && profileRevisionsMatch(active, evidence) &&
+    isDeepStrictEqual(status.station,before.station) &&
     status.state === before.state && status.sourceUpdatedAt === before.sourceUpdatedAt && !evidence.error &&
     (evidence.taskId ?? null) === before.taskId && JSON.stringify(status.activeSegments) === JSON.stringify(before.activeSegments) && status.currentSegment === before.currentSegment &&
     (active.plan.settings?.suction === undefined || evidence.deviceSuction === before.settings.suction) &&
@@ -231,6 +240,15 @@ export function verifyStep(active: Active, step: DeviceStep, evidence: DeviceSna
     return evidence.settings?.[step.name] === step.value ? verified(null) : { kind: 'mismatch', observation: after };
   }
   if (!time(active.before.sourceUpdatedAt) || Date.parse(after.sourceUpdatedAt) <= Date.parse(active.before.sourceUpdatedAt)) return pending;
+  if (step.operation === 'station') {
+    const sample = after.station, action = active.plan.stationAction;
+    try { assertFreshMap(registry,evidence.map,now); } catch { return {kind:'mismatch',observation:after}; }
+    if (!action || action!==step.stationAction || evidence.error || after.activeSegments?.length) return {kind:'mismatch',observation:after};
+    if (!sample || sample.action!==action || !freshRead(sample.sourceReadAt,now,60_000) ||
+        Date.parse(sample.sourceReadAt)<=Date.parse(dispatchedAt) || Date.parse(sample.sourceReadAt)>Date.parse(after.sourceUpdatedAt)) return pending;
+    if (sample.state === stationState[action]) return verified(action==='stop_drying'?'stopped':'started');
+    return sample.state===active.before.station?.state ? pending : {kind:'mismatch',observation:after};
+  }
   if (active.plan.controlOf) {
     const d = evidence.taskDevice, home = !!active.plan.homeGeometrySha256;
     try { assertFreshMap(registry, evidence.map, now); } catch { return { kind:'mismatch', observation:after }; }

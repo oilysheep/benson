@@ -82,7 +82,16 @@ export function cleaningControl(text: string) {
   if (/^(?:חזרי|חזור|תחזרי|תחזור|(?:החזר|תחזיר|שלח) את ג['׳]?סיקה|(?:החזר|תחזיר) אותה) ל(?:עמדה|בסיס|עמדת ה?טעינה)$/u.test(destination)) return 'dock';
   return null;
 }
-export function isJessicaRoomActionRequest(text: string): boolean { return !!cleaningControl(text) || !!cleaningCommand(text); }
+function stationCommand(text: string) {
+  const input = commandText(text).replace(/^(?:jessica|ג['׳]?סיקה)[, ]+/u,'').replace(/^(?:please|בבקשה) /u,'');
+  if (/^(?:empty (?:the )?dust ?bin|(?:רוקן|רוקני|תרוקן|תרוקני) (?:את )?מיכל האבק)$/u.test(input)) return 'empty_dust';
+  if (/^(?:wash (?:the )?mop pads|(?:שטוף|שטפי|תשטוף|תשטפי) (?:את )?המטליות)$/u.test(input)) return 'wash_pads';
+  if (/^(?:dry (?:the )?mop pads|(?:ייבש|ייבשי|תייבש|תייבשי) (?:את )?המטליות)$/u.test(input)) return 'start_drying';
+  if (/^(?:stop drying|(?:עצור|עצרי|תעצור|תעצרי|הפסק|הפסיקי) (?:את )?הייבוש)$/u.test(input)) return 'stop_drying';
+  if (/^(?:clean (?:the )?station tray|(?:נקה|נקי|תנקה|תנקי) (?:את )?מגש התחנה)$/u.test(input)) return 'clean_tray';
+  return null;
+}
+export function isJessicaRoomActionRequest(text: string): boolean { return !!stationCommand(text) || !!cleaningControl(text) || !!cleaningCommand(text); }
 const modes = new Map<string, NonNullable<RoomProfile['mode']>>([
   ...['vacuum', 'vacuum only', 'ללא שטיפה', 'שאיבה', 'שאיבה בלבד', 'שאבי', 'תשאבי'].map(v => [v, 'sweeping'] as const),
   ...['mop', 'mop only', 'ללא שאיבה', 'שטיפה', 'שטיפה בלבד', 'שטפי', 'תשטפי'].map(v => [v, 'mopping'] as const),
@@ -231,6 +240,8 @@ function cleaningAction(rooms: ReturnType<typeof resolveRooms>, home: boolean, p
   return { request, rooms, target: preferences || rooms.length > 1 ? createHash('sha256').update(JSON.stringify(request)).digest('hex') : target };
 }
 function resolveAction(registry: Registry, text: string) {
+  const action = stationCommand(text);
+  if (action) return {request:{operation:'station',target:{kind:'station',action}} as const, rooms:[], target:action};
   const control = cleaningControl(text);
   return control ? { request: { operation: control } as const, rooms: [], target: 'current-cleaning' }
     : resolveJessicaRoomAction(registry, text);
@@ -494,35 +505,43 @@ export async function executeJessicaRoomTask(raw: unknown, deps: {
   }
   let previous: { result: Result; correlation: OperationCorrelation } | null = null;
   let selected: JessicaAction | ReturnType<typeof selectAction>;
-  if (interpretation) {
+  if (interpretation || stationCommand(task.request)) {
     current();
     const owner = typeof deps.executor === 'function' ? deps.executor() : deps.executor;
-    previous = await owner.previousAction({ identity, origin, requestEpoch: interpretation.inputId,
+    previous = await owner.previousAction({ identity, origin, requestEpoch: operationInputId(origin),
       authority: { signal: deps.authority.signal, assertCurrent: current } });
     current();
-    if (previous) {
-      const { plan } = previous.correlation;
+  }
+  if (previous) {
+    const { plan } = previous.correlation;
+    if (plan.operation === 'station') {
+      if (interpretation || !plan.stationAction || stationCommand(task.request) !== plan.stationAction) fail('jessica_action_replay_scope');
+      selected = resolveAction(registry,task.request);
+    } else {
       if (plan.operation !== 'clean' || plan.targetKind !== 'rooms' || plan.settings)
         fail('jessica_action_replay_scope');
       selected = cleaningAction(resolveRooms(registry, plan.rooms.map(room => room.slug)), false, plan.profile?.preferences);
-    } else {
-      const meaning = interpretation.result.outcome.status === 'partial'
-        ? resolveJessicaMeaning(interpretation.result, interpretation.witness ?? fail('jessica_interpretation_unverified'), projected, registry, clock())
-        : interpretation.result;
-      if (!('request' in meaning)) {
-        deps.retainResult?.(retained);
-        return meaning;
-      }
-      selected = meaning;
     }
-    access = 'control';
-    current();
+  } else if (interpretation) {
+    const meaning = interpretation.result.outcome.status === 'partial'
+      ? resolveJessicaMeaning(interpretation.result, interpretation.witness ?? fail('jessica_interpretation_unverified'), projected, registry, clock())
+      : interpretation.result;
+    if (!('request' in meaning)) {
+      deps.retainResult?.(retained);
+      return meaning;
+    }
+    selected = meaning;
   } else {
     selected = selectAction(registry, task.request);
   }
+  if (interpretation) {
+    access = 'control';
+    current();
+  }
   const { rooms, target } = selected;
   const request = 'request' in selected ? selected.request : null;
-  const control = request && request.operation !== 'clean' ? request.operation : null;
+  const station = request?.operation === 'station' ? request.target.action : null;
+  const control = request && !('target' in request) ? request.operation : null;
   // Resolve display names before dispatch. A verified start must be renderable.
   const labels = rooms.length ? startRoomLabels(rooms) : undefined;
   const action = { operation: request?.operation ?? 'clean', target };
@@ -580,15 +599,15 @@ export async function executeJessicaRoomTask(raw: unknown, deps: {
   current();
   if (result.status === 'success' && (!request || !correlation || !isDeepStrictEqual(correlation.origin, origin) ||
     correlation.owner.requesterId !== identity.senderId || correlation.plan.operation !== request.operation ||
-    (request.operation === 'clean' ? correlation.plan.targetKind !== request.target?.kind || correlation.plan.settings !== null ||
-    !isDeepStrictEqual(correlation.plan.profile?.preferences, request.preferences) ||
+    ('target' in request ? correlation.plan.targetKind !== request.target?.kind || correlation.plan.settings !== null ||
+    (request.operation === 'station' ? correlation.plan.stationAction !== station : !isDeepStrictEqual(correlation.plan.profile?.preferences, 'preferences' in request ? request.preferences : undefined)) ||
     !isDeepStrictEqual(correlation.plan.rooms, rooms.map(({ slug, segmentId }) => ({ slug, segmentId }))) : !correlation.plan.controlOf))) fail('jessica_action_correlation_missing');
   // Validate history at its recorded time without upgrading cached evidence.
   const dispatchOnly = result.status === 'success' && result.operation === 'clean' && data?.rooms.length &&
     correlation?.plan.roomTaskSignal && !data.observation?.deviceTask;
   const observedAt = (previous || dispatchOnly) && data?.observation?.observedAt;
   let facts = validateResult(result, correlation?.plan ?? null, observedAt ? new Date(observedAt) : clock());
-  const outcome = control === 'pause' ? 'paused' : control === 'stop' ? 'stopped' : control === 'dock' ? 'docked' : 'started';
+  const outcome = station === 'stop_drying' ? 'stopped' : control === 'pause' ? 'paused' : control === 'stop' ? 'stopped' : control === 'dock' ? 'docked' : 'started';
   if (facts.operation !== action.operation || facts.pendingContext !== null || facts.status === 'clarification_required' ||
     (data && (!control && !isDeepStrictEqual(data.rooms, rooms.map(room => room.slug)) || Object.keys(data.appliedSettings).length)) ||
     (facts.status === 'success' && data?.outcome !== outcome)) fail('jessica_action_result_scope');
@@ -600,10 +619,10 @@ export async function executeJessicaRoomTask(raw: unknown, deps: {
   const possible = facts.error?.sideEffects === 'possible', known = facts.status === 'success' || facts.error?.sideEffects === 'observed';
   const effectStatus = possible ? 'possible' : known ? 'known' : 'none';
   const unsettled = possible || facts.error?.sideEffects === 'observed' || facts.error?.retryMode === 'reconcile';
-  const reason = control ? 'JESSICA_CONTROL_NOT_SETTLED' : 'JESSICA_START_NOT_SETTLED';
+  const reason = station ? 'JESSICA_STATION_NOT_SETTLED' : control ? 'JESSICA_CONTROL_NOT_SETTLED' : 'JESSICA_START_NOT_SETTLED';
   const reconciliation = { required: unsettled, reason: unsettled ? reason : null };
   const details = effectStatus === 'none' ? [] : [{ kind: 'jessica-dispatch', requestId: admission.requestId, ...(data ? { operationId: data.operationId } : {}),
-    verified: facts.status === 'success', ...dispatchOnly ? {} : {scope: control ?? 'cleaning_start_only'} }];
+    verified: facts.status === 'success', ...dispatchOnly ? {} : {scope: station ?? control ?? 'cleaning_start_only'} }];
   expected = freeze({ schemaVersion: 5, kind: 'benson.no-run',
     admission: { authorityKind: 'native-action', requestId: admission.requestId, domain: admission.domain, subject: admission.authority.subject, action },
     disposition: facts.status === 'success' ? 'handled' : possible || reconciliation.required ? 'unresolved' : 'failed',
@@ -624,7 +643,7 @@ export async function executeJessicaRoomTask(raw: unknown, deps: {
     renderOutcome: () => ({ schemaVersion: 2, message: renderJessicaStartText(display, roomLabels) }) });
   const domainResult = createNoRunDomainResult(response, { controller, admission, language: 'he', normalizeFacts: () => ({
     status: facts.status, domain: facts.domain, domainSchemaVersion: facts.schemaVersion, operation: facts.operation,
-    verified: facts.verified, verificationScope: facts.status === 'success' ? control ? [outcome] : rooms.length ? ['room_cleaning_start'] : ['home_cleaning_start'] : [],
+    verified: facts.verified, verificationScope: facts.status === 'success' ? station || control ? [outcome] : rooms.length ? ['room_cleaning_start'] : ['home_cleaning_start'] : [],
     data: roomLabels ? { ...display.data, roomLabels } : display.data, warnings: facts.warnings, error: facts.error, effects: details,
     uncertainty: possible || reconciliation.required ? [{ code: reason }] : [], pendingContext: null }) });
   deps.retainResult?.(() => { retained(); assertEvidence(result); });
@@ -884,7 +903,7 @@ export function createJessicaCompletionEventEntry(deps: JessicaCompletionEntryDe
           witness = await deps.readEvidence(input, operation, observed, candidate.control); current();
           if (witness && observed) verifiedProof = verifyJessicaCompletionProof(witness.proof, event, operation, input.source, observed, deps.registry);
           current();
-          if ((verifiedProof?.version === '3' || verifiedProof?.version === '4' || verifiedProof?.version === '5') && !deps.notification) verifiedProof = null;
+          if ((verifiedProof?.version === '3' || verifiedProof?.version === '4' || verifiedProof?.version === '5' || verifiedProof?.version === '6') && !deps.notification) verifiedProof = null;
           const exhausted = verifiedProof?.version === '5' && verifiedProof.outcome === 'uncertain' &&
             verifiedProof.identity.kind === 'observed-end';
           if (deps.notification && !candidate.control && observed && (!verifiedProof || exhausted)) {
@@ -916,7 +935,12 @@ export function createJessicaCompletionEventEntry(deps: JessicaCompletionEntryDe
         identity: advisory ? advisoryIdentity(operation,advisory.kind,advisory.episode) : completionNotificationIdentity(operation),
         policyRevision, evidenceRef: admission.source.inputId,
         route: { recipient: operation.owner.requesterId, channel: 'whatsapp', accountId: operation.origin.binding.accountId,
-          target: operation.origin.binding.peerId }, content: !verifiedProof ? advisory?.kind === 'pause'
+          target: operation.origin.binding.peerId }, content: operation.plan.operation==='station'
+            ? verifiedProof?.version!=='6' ? 'לא ניתן לאמת איך הסתיימה פעולת התחנה. כדאי לבדוק לפני בקשה נוספת.'
+              : verifiedProof.identity.control ? 'ייבוש המטליות הופסק לבקשתך.'
+              : {empty_dust:'מחזור ריקון מיכל האבק הסתיים.',wash_pads:'מחזור שטיפת המטליות הסתיים.',
+                start_drying:'מחזור ייבוש המטליות הסתיים.',clean_tray:'מחזור ניקוי מגש התחנה הסתיים.'}[verifiedProof.identity.action]
+            : !verifiedProof ? advisory?.kind === 'pause'
           ? 'ג׳סיקה דיווחה שהניקוי שביקשת עדיין מושהה. כדאי לבדוק את המכשיר.'
           : 'לא ניתן לאמת אם הניקוי שביקשת הושלם. כדאי לבדוק את המכשיר לפני בקשה נוספת.'
           : verifiedProof.identity.kind === 'verified-room-end' ? 'המשימה של ג׳סיקה הסתיימה. לא ניתן לאמת אם הניקוי שביקשת הושלם.'
@@ -930,6 +954,7 @@ export function createJessicaCompletionEventEntry(deps: JessicaCompletionEntryDe
       function responseFor(settlement: Awaited<ReturnType<OperationState['releaseSettled']>>, advisoryStatus?:DeliveryStatus) {
         const restored = settlement?.binding;
         const binding = restored ?? operation;
+        const station = binding?.plan.stationAction;
         const negative = advisory ? 'uncertain' : settlement?.outcome ?? (verifiedProof?.version === '5' ? verifiedProof.outcome : null);
         const known = !negative && (!!restored || disposition === 'handled');
         const proofLevel = restored ? 'authenticated' : level;
@@ -941,19 +966,19 @@ export function createJessicaCompletionEventEntry(deps: JessicaCompletionEntryDe
         const outcome = advisoryStatus && advisoryStatus !== 'confirmed' || restored && (!notification || reconcile) ? 'suppressed' : disposition;
         const failed = negative === 'failed';
         const facts = freeze({ status: failed ? 'failure' : negative ? 'unknown' : known ? 'success' : outcome === 'suppressed' ? 'not_applicable' : 'unknown',
-          domain: admission.domain, domainSchemaVersion: '1', operation: 'clean_completion',
+          domain: admission.domain, domainSchemaVersion: '1', operation: station ? 'station_completion' : 'clean_completion',
           verified: negative ? false : known ? true : outcome === 'suppressed' ? 'not_applicable' : false,
-          verificationScope: known ? [inferred ? binding?.plan.targetKind === 'home' ? 'inferred_home_cleaning_completion' : 'inferred_room_cleaning_completion' : proofLevel === 'simulated' ? 'simulated_room_cleaning_completion' : 'room_cleaning_completion'] : [],
-          data: { operationId: binding?.owner.operationId ?? null, room: binding?.plan.rooms.length === 1 ? binding.plan.rooms[0]!.slug : null,
+          verificationScope: known ? [station ? 'station_cycle_end' : inferred ? binding?.plan.targetKind === 'home' ? 'inferred_home_cleaning_completion' : 'inferred_room_cleaning_completion' : proofLevel === 'simulated' ? 'simulated_room_cleaning_completion' : 'room_cleaning_completion'] : [],
+          data: { ...(station ? {stationAction:station,successDependentActions:false} : {}), operationId: binding?.owner.operationId ?? null, room: binding?.plan.rooms.length === 1 ? binding.plan.rooms[0]!.slug : null,
             ...(advisory ? { advisory:advisory.kind, delivery:advisoryStatus ?? null,physicalCustodyReleased:false } : {}),
             completion: advisory ? 'unknown' : negative ?? (known ? (inferred ? 'inferred' : 'verified') : 'unknown'), proofLevel,
             ...(known && inferred ? { successDependentActions: false } : {}), originalReturnRoute: known ? binding!.origin.binding : null,
             ...(settlement ? { delivery: settlement.delivery, release: settlement.release, physicalCustodyReleased: settlement.release === 'released' } :
               !deps.notification ? { physicalCustodyReleased: false } : {}) },
           warnings: [], error: failed ? { code:'JESSICA_CLEANING_FAILED', message:'Cleaning ended with a device fault.', retryable:false } : null,
-          effects: [], uncertainty: reconcile ? [{ code: reconcile }] : negative ? [{code:'JESSICA_CLEANING_' + negative.toUpperCase()}] :
+          effects: [], uncertainty: reconcile ? [{ code: reconcile }] : negative ? [{code:(station ? 'JESSICA_STATION_' : 'JESSICA_CLEANING_') + negative.toUpperCase()}] :
             known || outcome === 'suppressed' ? [] : [{ code: reason }], pendingContext: null });
-        const content = notification?.content ?? (negative ? 'Cleaning outcome: ' + negative + '.' : known ? proofLevel === 'simulated'
+        const content = notification?.content ?? (station ? (known ? 'Station cycle ended.' : 'Station outcome is unverified.') : negative ? 'Cleaning outcome: ' + negative + '.' : known ? proofLevel === 'simulated'
           ? 'Simulation only: the requested room cleaning completed; no device or message was sent.' : 'The requested cleaning cycle completed.'
           : 'Jessica completion is unverified; no success notification is authorized.');
         expected = freeze({ schemaVersion: 1, kind: 'benson.no-run',
@@ -966,7 +991,7 @@ export function createJessicaCompletionEventEntry(deps: JessicaCompletionEntryDe
             settlement ? { status: settlement.delivery === 'unknown' ? 'possible' : 'known',
             refs: [completionNotificationIdentity(settlement.binding)] } : { status: 'none', refs: [] },
           reconciliation: { required: reconcile !== null, reason: reconcile }, notification: eligible,
-          error: known || negative || outcome === 'suppressed' ? null : { code: reason, message: 'Available evidence does not establish a unique room-cleaning completion.', retryable: false } });
+          error: known || negative || outcome === 'suppressed' ? null : { code: reason, message: 'Available evidence does not establish a unique operation end.', retryable: false } });
         return (deps.notification ? controlNotificationResponse : controlReadResponse)(expected, { controller, admission,
           renderOutcome: () => ({ schemaVersion: 2, message: content }) });
       }

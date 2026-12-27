@@ -7,12 +7,12 @@ import type { MutationGuard } from '../ports.js';
 import { isDeepStrictEqual } from 'node:util';
 import { object, decode, TimestampSchema } from '../../../../integrations/openclaw/benson-routing/core/value.js';
 import { deny } from '../errors.js';
-import { VACUUM_ENTITY, profileCommand, profileFields as fields, profileEntityId as entityFor, deviceWarningsAt, projectStatus, projectMap } from '../ha-read.js';
+import { VACUUM_ENTITY, profileCommand, profileFields as fields, profileEntityId as entityFor, deviceWarningsAt, stationSample, projectStatus, projectMap } from '../ha-read.js';
 import { Nonempty, SafeInteger, Positive, SuctionSchema, ModeSchema, ProfileSchema, PreferencesSchema, RoomRoute, WashLevel, ProfileSwitches, ExtensionFrequency, CleanGenius, smartConflict, switchKeys, carpetKeys, type Profile, type Preferences, type Settings } from '../schemas.js';
 import { DeviceStepSchema, type JessicaDevice, type InvocationAuthority, type DeviceSnapshot } from '../ports.js';
 import { createHaReader, type HaTransport } from './ha-transport.js';
 
-interface DispatchScope { readonly restoring?: Profile; readonly restoreAfter?:number; readonly preferences?: Preferences; readonly slugs?: readonly string[]; readonly segments: readonly number[]; readonly suction?: Settings['suction'];
+interface DispatchScope { readonly station?: {action:import('../schemas.js').StationAction; expiresAt:number}; readonly restoring?: Profile; readonly restoreAfter?:number; readonly preferences?: Preferences; readonly slugs?: readonly string[]; readonly segments: readonly number[]; readonly suction?: Settings['suction'];
   readonly control?: 'pause' | 'dock' | 'stop'; readonly owned?: boolean; readonly pauseSets?: readonly (readonly number[])[]; readonly home?: boolean }
 const EntitySignal = Type.Object({ entity_id: Nonempty, state: Nonempty, last_updated: Nonempty });
 const SuctionEntity = Type.Object({ ...EntitySignal.properties, state: SuctionSchema, attributes: Type.Object({ options: Type.Array(SuctionSchema) }) });
@@ -317,7 +317,10 @@ export function createHaDevice(transport: HaTransport, scope: DispatchScope, clo
   const reviewed = structuredClone(scope);
   if (reviewed.owned && (!reviewed.control || reviewed.suction || reviewed.preferences || reviewed.pauseSets) ||
       !reviewed.owned && reviewed.control === 'stop') throw new Error('Invalid owned control scope');
-  if (reviewed.home ? reviewed.segments.length !== 0 || reviewed.suction !== undefined || !reviewed.owned && reviewed.control !== undefined || (reviewed.pauseSets?.length ?? 0) !== 0 : !validIds(reviewed.segments)) throw new Error('Reviewed Jessica dispatch scope is invalid');
+  if (reviewed.station) {
+    if (reviewed.segments.length || reviewed.control || reviewed.home || reviewed.owned || reviewed.preferences || reviewed.suction ||
+        reviewed.pauseSets || !Number.isSafeInteger(reviewed.station.expiresAt)) throw new Error('Invalid station scope');
+  } else if (reviewed.home ? reviewed.segments.length !== 0 || reviewed.suction !== undefined || !reviewed.owned && reviewed.control !== undefined || (reviewed.pauseSets?.length ?? 0) !== 0 : !validIds(reviewed.segments)) throw new Error('Reviewed Jessica dispatch scope is invalid');
   if (reviewed.suction !== undefined) decode(SuctionSchema, reviewed.suction, 'suction_scope_invalid');
   if (reviewed.pauseSets?.some(set => reviewed.control !== 'pause' || set.length < 2 || !validIds(set) || !set.every(id => reviewed.segments.includes(id)))) throw new Error('Reviewed Jessica pause scope is invalid');
   if (reviewed.preferences) {
@@ -393,18 +396,27 @@ export function createHaDevice(transport: HaTransport, scope: DispatchScope, clo
     // as recovery. A later advisory does not erase an observed launch.
     const clear = !reviewed.control && (status.state === 'idle' || status.state === 'docked')
       ? deviceWarningsAt(state.state, state.attributes).clear : state.attributes.has_error === false;
+    const station = reviewed.station && stationSample(state,clock().getTime());
     const snapshot = reviewed.preferences ? await readProfile(transport, authority, reviewed, reviewed.preferences,
       state, map.rooms.map(r => r.id), clock(), reviewed.restoring ?? approved) : undefined;
     if (snapshot && !approved) approved = structuredClone(snapshot.profile);
     return { ...home, ...snapshot, ...(settingsReadAt ? {settingsReadAt} : {}), map, status: { observedAt: status.observedAt, sourceUpdatedAt: status.sourceUpdatedAt,
-      state: status.state, activeSegments: status.activeSegments, currentSegment: status.currentSegment },
+      state: status.state, activeSegments: status.activeSegments, currentSegment: status.currentSegment,
+      ...(station && reviewed.station ? {station:{...station,action:reviewed.station.action}} : {}) },
       taskStatus: { state: task.value, observedAt: task.observedAt, sourceUpdatedAt: task.sourceUpdatedAt }, currentArea, currentTime, chargingStatus,
       taskId: null, taskScope: null, ...(options ? { options } : {}), settings, settingSources, deviceSuction,
       error: clear ? null : 'DEVICE_ERROR_OR_UNKNOWN' };
   }, async dispatch(raw, guard) {
     const step = decode(DeviceStepSchema, raw, 'jessica_step_invalid');
     let path: string, body: object;
-    if (reviewed.owned) {
+    if (reviewed.station) {
+      const {action,expiresAt} = reviewed.station;
+      if (step.kind !== 'command' || step.operation !== 'station' || step.stationAction !== action ||
+          step.targetKind !== 'station' || step.segments.length || step.repeats || clock().getTime()>=expiresAt)
+        throw new Error('Station command outside the current grant');
+      path = '/api/services/dreame_vacuum/vacuum_station_action';
+      body = {entity_id:VACUUM_ENTITY,operation:action,expires_at_ms:Math.min(expiresAt,clock().getTime()+8_000)};
+    } else if (reviewed.owned) {
       if (step.kind !== 'command' || step.operation !== reviewed.control || step.targetKind !== null || step.repeats ||
           !isDeepStrictEqual(step.segments,reviewed.segments)) throw new Error('Wrong active task');
       const service = { pause:'pause', dock:'return_to_base', stop:'stop' }[step.operation];

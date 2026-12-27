@@ -8,6 +8,7 @@ import { parseReadRequest, READ_OPERATIONS } from './schemas.js';
 import { plain } from '../../../integrations/openclaw/benson-routing/core/value.js';
 import type { InvocationAuthority } from './ports.js';
 import type { OperationState } from './operation-state.js';
+import { loadRegistry, requireCapability } from './registry.js';
 import { authorize, loadPolicy } from './policy.js';
 export interface JessicaReadSource {
   readState(authority: InvocationAuthority): Promise<{ state: HaEntity; observedAt: string }>;
@@ -16,7 +17,7 @@ export interface JessicaReadSource {
 export function createJessicaReader({ registryConfig, policyConfig, source, operationState, clock = () => new Date() }:
   { registryConfig: unknown; policyConfig: unknown; source: JessicaReadSource; operationState?: OperationState; clock?: () => Date }) {
   const core = createDomainCore(registryConfig, policyConfig);
-  const policy = loadPolicy(policyConfig);
+  const policy = loadPolicy(policyConfig), registry = loadRegistry(registryConfig);
   return async (raw: unknown, identity: unknown, authority: InvocationAuthority) => {
     const current = () => { authority.signal.throwIfAborted(); assertInvocationCurrent(authority); };
     let operation = plain(raw) ? READ_OPERATIONS.find(op => op === raw.operation) ?? null : null;
@@ -24,6 +25,10 @@ export function createJessicaReader({ registryConfig, policyConfig, source, oper
       current(); const request = parseReadRequest(raw); operation = request.operation;
       // Authorize before any I/O, including the map read needed for room resolution.
       authorize(policy, identity, 'read');
+      // Optional projections require their own registry evidence. The base read
+      // scope must not make isolated-only device data available on WhatsApp.
+      const projection = 'detail' in request ? request.detail : 'window' in request ? request.window : undefined;
+      if (projection) requireCapability(registry, `read_${request.operation}_${projection}`, true);
       if (request.operation !== 'rooms' && request.operation !== 'room_settings') core.prepareRead(request, identity, {}, clock());
       let data: ReadData;
       switch (request.operation) {

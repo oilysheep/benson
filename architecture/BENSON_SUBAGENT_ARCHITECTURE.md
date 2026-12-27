@@ -441,6 +441,8 @@ Keep Jessica's deterministic core, approved HA boundary, map registry and existi
 
 An Agent Run ending does not retire a physical operation. Release requires independently verified release/readiness; stop/dock acceptance, timeout, optimistic `completed:true` or a docked cache value is insufficient. Old owners may not dispatch after replacement or reconciliation. A fresh Run must prove authority to reference the original operation; its child session key is not a cross-Run substitute.
 
+One typed entity service in the pinned Dreame HA integration may expose only dust emptying, pad washing, drying start or stop and tray cleaning (Jessica A17–A19 and A38). Jessica retains authorization, effect fencing, verification and custody. The driver must check fresh device and station preconditions immediately before the exact requested action. Reject ambiguous transitions, reverse toggles, extra writes or movement. No generic action, new OpenClaw tool, privilege or alternate execution path. A successful service call cannot prove a cycle's start, end or outcome.
+
 ### 18.3 Physical completion and safety
 
 Retain accepted bounded room, pause, dock and setting behavior at its documented scope in the [Jessica Full Capability Plan](../agents/jessica-vacuum/FULL_CAPABILITY_PLAN.md). Do not expand room sets, full-home, order, repeats, resume, stop or completion claims from event availability.
