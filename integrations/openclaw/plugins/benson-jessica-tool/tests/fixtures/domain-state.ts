@@ -52,6 +52,13 @@ export function fixture(root = '.', clockSource?: () => Date) {
   return { store, state, intent, registry, policy, identity, request, evidence, room, clock, tick, authority, abort, retire: () => { live = false; } };
 }
 
+export function allowReadProjections(f: ReturnType<typeof fixture>, ...projections: string[]) {
+  for (const projection of projections) {
+    f.registry.capabilities.push({ name: 'read_' + projection, support: 'verified',
+      observedAt: f.clock().toISOString(), provenance: 'Isolated projection fixture' });
+  }
+}
+
 export const deviceSettings = (source_read_at:string) => ({version:1,source_read_at,mode:'sweeping_and_mopping',
   suction:'standard',wetness:25,route:'standard',customized:false,cleangenius:'off',self_clean:true,frequency:'by_area',interval:20});
 

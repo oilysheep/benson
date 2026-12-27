@@ -24,12 +24,12 @@ interface Dependencies {
   registryConfig: unknown; policyConfig: unknown; store: AtomicKeyedState<StateRecords>; driver: JessicaDevice;
   clock?: () => Date; wait?: (ms: number) => Promise<void>;
   pollCounts?: Partial<Record<Operation | 'setting', number>>;
-  assertControlCurrent?: (active: Active, phase: 'prepare'|'verified') => void;
+  assertControlCurrent?: (active: Active, phase: 'prepare'|'verified', observed?: Observation) => void;
   assertNotificationReady?: () => Promise<void>;
   assertStartCurrent?: (requesterId: string, marked?: Active) => void;
   hooks?: Partial<Record<'afterIntent' | 'afterDispatchMarker' | 'afterPost' | 'afterAcceptedState', (value: Active) => void>>;
 }
-const TIMEOUT: Record<Operation, number> = { clean: CLEAN_START_WINDOW_MS, pause: 30_000, resume: 240_000, stop: 15_000, dock: 240_000 };
+const TIMEOUT: Record<Extract<DeviceStep,{kind:'command'}>['operation'], number> = { station: 15_000, clean: CLEAN_START_WINDOW_MS, pause: 30_000, resume: 240_000, stop: 15_000, dock: 240_000 };
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const requestKey = (subject: string, epoch: string) => digest(['jessica-vacuum', subject, epoch]);
 function ordered(value: unknown): unknown {
@@ -66,9 +66,9 @@ export function createJessicaExecutor({ registryConfig, policyConfig, store, dri
   const state = createOperationState(store);
   const checkStart = (requester: string, marked?: Active) =>
     assertion(assertStartCurrent?.(requester, marked), 'jessica_start_authority_async');
-  function checkControl(active: Active, phase: 'prepare'|'verified') {
+  function checkControl(active: Active, phase: 'prepare'|'verified', observed?: Observation) {
     if (!assertControlCurrent) throw new Error('Jessica continuous control evidence unavailable');
-    assertion(assertControlCurrent(active,phase), 'jessica_control_authority_async');
+    assertion(assertControlCurrent(active,phase,observed), 'jessica_control_authority_async');
   }
   const unavailable = (op: Operation | null, active: Active | null = null) => failure(op, 'RESOURCE_STATE_UNAVAILABLE', 'verification',
     'Jessica ownership cannot be verified; retain known effects and reconcile read-only', clock(),
@@ -126,7 +126,8 @@ export function createJessicaExecutor({ registryConfig, policyConfig, store, dri
       assertInvocationCurrent(authority); authority.signal.throwIfAborted();
       try {
         const verdict = verifyStep(active, step, await read(authority), clock(), registry);
-        if (active.plan.controlOf && verdict.kind === 'verified') checkControl(active,'verified');
+        if ((active.plan.controlOf || active.plan.operation === 'station') && verdict.kind === 'verified')
+          checkControl(active,'verified',verdict.observation);
         if (verdict.kind !== 'pending') return verdict;
       }
       catch { authority.signal.throwIfAborted(); assertInvocationCurrent(authority); }
@@ -163,7 +164,7 @@ export function createJessicaExecutor({ registryConfig, policyConfig, store, dri
       if (control) checkControl(active,'prepare');
       if (active.plan.underTestId) {
         if (registry.underTest?.id !== active.plan.underTestId || clock().getTime() >= Date.parse(registry.underTest.expiresAt)) return preflightFailure('CANARY_SCOPE_EXPIRED','Under-test scope expired before dispatch');
-        if (!await state.claimUnderTest(active.plan.underTestId, active.requestKey, active.operationId, clock())) return preflightFailure('CANARY_ALREADY_USED','Under-test dispatch has already been claimed');
+        if (active.plan.operation !== 'station' && !await state.claimUnderTest(active.plan.underTestId, active.requestKey, active.operationId, clock())) return preflightFailure('CANARY_ALREADY_USED','Under-test dispatch has already been claimed');
       }
       assertInvocationCurrent(context.authority); context.authority.signal.throwIfAborted();
       checkStart(active.requesterId);
@@ -188,11 +189,11 @@ export function createJessicaExecutor({ registryConfig, policyConfig, store, dri
       const guard = { ...context.authority, signal: context.authority.signal, assertCurrent,
         assertMutationCurrent: async () => {
           context.authority.signal.throwIfAborted(); assertInvocationCurrent(context.authority);
-          if (snapshot.plan.controlOf || snapshot.plan.profile || snapshot.plan.settings || snapshot.plan.targetKind === 'home' || snapshot.plan.rooms.length > 1 && snapshot.plan.operation === 'clean') {
+          if (snapshot.plan.controlOf || snapshot.plan.operation === 'station' || snapshot.plan.profile || snapshot.plan.settings || snapshot.plan.targetKind === 'home' || snapshot.plan.rooms.length > 1 && snapshot.plan.operation === 'clean') {
             const fresh = await read(context.authority);
             assertFreshMap(registry, fresh.map, clock());
             if (snapshot.plan.targetKind === 'home') requireHomeBefore(snapshot.plan, fresh, clock(), registry);
-            if (snapshot.plan.controlOf) preconditions(snapshot.plan, fresh, clock(), registry);
+            if (snapshot.plan.controlOf || snapshot.plan.operation === 'station') preconditions(snapshot.plan, fresh, clock(), registry);
             if (!baselineMatches(snapshot, fresh, clock())) throw new Error('Jessica setting or launch scope changed');
           }
           // Only the final transport fence may supplant normal completion. Until
@@ -248,7 +249,7 @@ export function createJessicaExecutor({ registryConfig, policyConfig, store, dri
         await state.transition(active, ['verifying'], value => ({ ...value, phase: 'uncertain', lastObservation: verdict.observation }));
         return pending(state, known, 'INTEGRITY_UNVERIFIED');
       }
-      return await state.finish(active, result, active.plan.controlOf ? () => checkControl(active!, 'verified') : undefined);
+      return await state.finish(active, result, active.plan.controlOf || active.plan.operation === 'station' ? () => checkControl(active!, 'verified',verdict.observation) : undefined);
     }
     throw new Error('Jessica execution plan has no command step');
   }
@@ -300,22 +301,25 @@ export function createJessicaExecutor({ registryConfig, policyConfig, store, dri
           if (!updated.changed || !updated.active) return pending(state, last);
           return state.finish(updated.active, failure(op, 'PARTIAL_SETTING_APPLIED', 'verification', 'A setting changed; the cleaning command was not sent', clock(), { active: last, sideEffects: 'observed' }));
         }
-        if (active.plan.controlOf) checkControl(active,'verified');
+        if (active.plan.controlOf || active.plan.operation === 'station') checkControl(active,'verified',verdict.observation);
         if (active.dispatch !== 'accepted') return pending(state, last, 'DISPATCH_UNCERTAIN');
         let result;
         try { result = success(active, verdict.outcome, verdict.observation, clock()); } catch { return pending(state, active, 'INTEGRITY_UNVERIFIED'); }
-        return await state.finish(active, result, active.plan.controlOf ? () => checkControl(active!, 'verified') : undefined);
+        return await state.finish(active, result, active.plan.controlOf || active.plan.operation === 'station' ? () => checkControl(active!, 'verified',verdict.observation) : undefined);
       }
       if (active?.requestKey === key && active.phase !== 'prepared') return pending(state, active);
       if (active && active.requestKey !== key) return await recover(state, key, hash, op) ?? failure(op, 'CONFLICT_UNRESOLVED', 'precondition', 'Another Jessica operation is unresolved', clock());
-      const control = !!derived.origin && op !== 'clean';
+      if (op === 'station' && (!derived.origin || 'cutoff' in derived.origin || !assertNotificationReady || !assertControlCurrent ||
+          !assertStartCurrent || !hooks.afterDispatchMarker)) return failure(op,'EXECUTION_UNAVAILABLE','precondition','Station authority unavailable',clock());
+      const control = !!derived.origin && (derived.request.operation === 'station'
+        ? derived.request.target.action === 'stop_drying' : op !== 'clean');
       if (control && op === 'resume') return failure(op,'VERIFICATION_UNAVAILABLE','precondition','No conditional same-task resume',clock());
       const owned = control ? await state.controlTarget() : undefined;
       if (control && !owned) return failure(op,'NO_ACTIVE_TASK','precondition','No controllable cleaning',clock());
       if (!active && !owned && (await state.resource()).owner) return await recover(state, key, hash, op) ?? failure(op, 'RESOURCE_BUSY', 'precondition', 'Jessica physical ownership has not been verifiably released; try later', clock());
-      // Sender qualification gates new cleaning only. It must never suppress
+      // Sender qualification gates new operations only. It must never suppress
       // read-only reconciliation or verification of an earlier physical effect.
-      if (op === 'clean') await assertNotificationReady?.();
+      if (op === 'clean' || op === 'station') await assertNotificationReady?.();
       const evidence = await read(context.authority), plan = core.prepareExecute(derived.request, context.identity, evidence, clock(), owned ?? undefined);
       const before = preconditions(plan, evidence, clock(), registry), planHash = digest(ordered(plan));
       if (active && active.planHash !== planHash) return failure(op, 'PRECONDITION_CHANGED', 'precondition', 'Prepared operation no longer matches current evidence', clock(), { active });

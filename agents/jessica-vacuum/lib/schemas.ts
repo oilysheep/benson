@@ -5,7 +5,7 @@ import { deny } from './errors.js';
 
 export const RESULT_VERSION = '1';
 export const READ_OPERATIONS = ['status', 'rooms', 'capabilities', 'maintenance', 'statistics', 'room_settings', 'operation_status'] as const;
-export const EXECUTE_OPERATIONS = ['clean', 'pause', 'resume', 'stop', 'dock'] as const;
+export const EXECUTE_OPERATIONS = ['clean', 'pause', 'resume', 'stop', 'dock', 'station'] as const;
 export const Nonempty = Type.String({ minLength: 1 });
 export const SafeInteger = Type.Integer({ minimum: Number.MIN_SAFE_INTEGER, maximum: Number.MAX_SAFE_INTEGER });
 export const Positive = Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER });
@@ -65,7 +65,14 @@ export const READ_REQUEST_SCHEMA = Type.Union([
   object({ operation: Type.Literal('room_settings'), room: RoomReference }),
   object({ operation: Type.Literal('operation_status'), operationId: Type.String({ minLength: 1, maxLength: 128 }) }),
 ]);
+export const StationStart = Type.Enum(['empty_dust', 'wash_pads', 'start_drying', 'clean_tray']);
+export const StationAction = Type.Union([StationStart, Type.Literal('stop_drying')]);
+export type StationAction = Static<typeof StationAction>;
+export const StationSample = object({ sourceReadAt: Nonempty, state: Type.Enum(['idle','emptying','washing','drying','tray','away']) });
+export type StationSample = Static<typeof StationSample>;
+export const stationState = {empty_dust:'emptying',wash_pads:'washing',start_drying:'drying',stop_drying:'idle',clean_tray:'tray'} as const;
 export const EXECUTE_REQUEST_SCHEMA = Type.Union([
+  object({ operation: Type.Literal('station'), target: object({kind: Type.Literal('station'), action:StationAction}) }),
   object({ operation: Type.Literal('clean'), target: Type.Union([
     object({ kind: Type.Literal('home') }), object({ kind: Type.Literal('rooms'),
       rooms: Type.Array(RoomReference, { minItems: 1, uniqueItems: true }) }),
@@ -126,6 +133,8 @@ export type Room = Static<typeof RoomSchema>;
 const CanaryCommon = { id: Type.String({ pattern: '^[a-z0-9-]{1,80}$' }), expiresAt: Nonempty };
 const Subject = Type.String({ pattern: '^[a-z][a-z0-9:_-]{0,79}$' });
 const CanarySchema = Type.Union([
+  object({ ...CanaryCommon, capability:Type.Literal('station_action'), subject:Subject,
+    action:StationStart, maxDispatches:Type.Union([Type.Literal(1),Type.Literal(2)]) }),
   object({ ...CanaryCommon, capability: Type.Literal('clean_profiles'), subject: Subject,
     rooms: Type.Array(Nonempty, { minItems: 1, uniqueItems: true }), preferences: PreferencesSchema,
     maxDispatches: Positive }),
@@ -155,7 +164,8 @@ export const MapSchema = Type.Object({ mapId: Positive, mapName: Nonempty,
     tasks: Type.Array(Type.Array(ShortcutTaskSchema, { minItems: 1 }), { minItems: 1 }) })),
   observedAt: Type.Optional(Nonempty) });
 export type MapEvidence = Static<typeof MapSchema>;
-export const PlanSchema = object({ operation: Type.Enum(EXECUTE_OPERATIONS), targetKind: nullable(Type.Enum(['home', 'rooms'])),
+export const PlanSchema = object({ operation: Type.Enum(EXECUTE_OPERATIONS), targetKind: nullable(Type.Enum(['home', 'rooms', 'station'])),
+  stationAction: Type.Optional(StationAction),
   profile: Type.Optional(ProfileSchema), rooms: Type.Array(object({ slug: Nonempty, segmentId: Positive })), workflowId: Type.Null(), settings: nullable(SettingsSchema),
   mapFingerprint: nullable(Nonempty), mapGeneration: nullable(Nonempty), registryVersion: Type.Literal('1'),
   policyVersion: Type.Enum(['1', '2']), requesterSubject: Nonempty, underTestId: nullable(Nonempty), roomTaskSignal: Type.Boolean(),

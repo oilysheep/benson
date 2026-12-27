@@ -415,7 +415,7 @@ export function createJessicaToolEntry({ deviceFor = scope => createHaDevice(cre
               return createJessicaExecutor({ registryConfig, policyConfig, store, driver: { read: unavailable, dispatch: unavailable } });
             }
             const { request, rooms } = action;
-            if (request.operation !== 'clean') {
+            if (request.operation !== 'clean' && request.operation !== 'station') {
               const control = request.operation;
               let device: ReturnType<typeof createHaDevice> | undefined;
               return createJessicaExecutor({ registryConfig, policyConfig, store, ...startAuthority, driver: {
@@ -436,8 +436,10 @@ export function createJessicaToolEntry({ deviceFor = scope => createHaDevice(cre
             }
             return createJessicaExecutor({ registryConfig, policyConfig, store, ...startAuthority,
               async assertNotificationReady() { await loadNotificationSender(api.runtime); },
-              driver: deviceFor({ segments: rooms.map(r => r.segmentId), home: request.target.kind === 'home',
-                ...request.preferences ? { preferences:request.preferences, slugs:rooms.map(r => r.slug) } : {} }) });
+              driver: deviceFor(request.operation==='station'
+                ? {segments:[],station:{action:request.target.action,expiresAt:Date.parse(loadRegistry(registryConfig).underTest?.expiresAt ?? '') || 0}}
+                : { segments: rooms.map(r => r.segmentId), home: request.target.kind === 'home',
+                ...'preferences' in request && request.preferences ? { preferences:request.preferences, slugs:rooms.map(r => r.slug) } : {} }) });
           },
         },
         task,

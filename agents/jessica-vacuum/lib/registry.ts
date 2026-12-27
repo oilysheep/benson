@@ -102,6 +102,7 @@ export function loadRegistry(raw: unknown): Registry {
     if ('reviewedGeometrySha256' in scope) {
       if (scope.capability !== 'clean_home') valid &&= capability('clean_home')?.reviewedGeometrySha256 === scope.reviewedGeometrySha256;
     }
+    else if (scope.capability === 'station_action') valid &&= scope.maxDispatches === 1 || scope.action === 'start_drying';
     else if (scope.capability === 'clean_profiles') valid &&= scope.rooms.every(slug => enabled(slug) && cleanRooms.has(slug));
     else if (scope.capability === 'clean_settings') valid &&= enabled(scope.room) && cleanRooms.has(scope.room) &&
       !input.workflows.some(workflow => workflow.room === scope.room);

@@ -421,6 +421,12 @@
       "provenance": "Arbitrary subsets require acceptance on the reviewed map"
     },
     {
+      "name": "station_action",
+      "support": "reported",
+      "observedAt": null,
+      "provenance": "Directional station controls require the guarded b24 service and a separate supervised trial"
+    },
+    {
       "name": "clean_profiles",
       "support": "reported",
       "observedAt": null,
