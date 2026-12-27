@@ -297,7 +297,7 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
     return { entity_id: historyEntity, state: new Date(Math.max(...historyRows.keys()) * 1000).toISOString(), last_updated: published, attributes: attrs };
   }
   const idleState = (at: string) => dockState(at, controls);
-  let restores = 0, interrupted = false, statusReads = 0;
+  let restores = 0, interrupted = false, statusReads = 0, beforeClean = 0;
   const calls = { sockets: 0, credentials: 0 };
   const completionIO: IO = { async loadSocket() { calls.sockets++; return Socket as unknown as Awaited<ReturnType<NonNullable<IO['loadSocket']>>>; }, async readCredential() { calls.credentials++; return 'synthetic-only'; },
     observe(value) {
@@ -308,7 +308,7 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
     async post(path, input, guard) {
       if (!ha) { await guard.assertMutationCurrent(); guard.assertCurrent(); }
       restores++;
-      assert.equal(messages().length,interrupted ? 4 : warnings==='notify'?3:2);
+      assert.equal(messages().length,beforeClean + (interrupted ? 4 : warnings==='notify'?3:2));
       t.mock.timers.tick(10);
       if (ha) await ha.transport.post(path, input, guard);
       else if (profile === 'suction') {
@@ -435,11 +435,16 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
       sessions.push({ correlation: held.correlation, segment, dispatchedAt: iso() });
       // The action can outlive the inventory's 60s freshness window. A receipt
       // stays historical evidence and cannot substitute for effect verification.
+      beforeClean = messages().length;
       if (controls.loseStartAck) t.mock.timers.tick(61_000);
       if (controls.lockedRoute) updated = iso();
       if (!controls.omitTaskEvents) {
         if (home) serviceFrame('start', {entity_id:entity});
-        else serviceFrame('vacuum_clean_segment', { entity_id: entity, segments: segments.length > 1 ? segments : segment });
+        else {
+          const body = ha ? ha.starts.at(-1) : { entity_id: entity, segments: segments.length > 1 ? segments : segment };
+          assert(plain(body));
+          serviceFrame('vacuum_clean_segment', body);
+        }
         taskFrame(home ? 'CLEANING' : 'SEGMENT_CLEANING', false, segment);
       }
       // HA reported a pause with the previous idle sample while entering room cleaning.
@@ -986,32 +991,56 @@ test('private cleaning directives reach one offline WhatsApp receipt each withou
   assert.deepEqual(f.sessions[0]?.correlation.plan.rooms.map(r => r.slug), ['kitchen']);
 });
 
-for (const [command, room, segment, settings, changes, expected] of [
+for (const [command, room, segment, settings, changes, expected, question] of [
+  ['שטפי את המטבח עם רטיבות 28', 'kitchen', 12, {mode:'mopping',wetness:28}, 2, /המטבח.*שטיפה בלבד.*רטיבות 28/,
+    ['request', [['directive','שטפי את'],['room','המטבח'],['constraint','עם יותר מים']]]],
+  ['נקה את שירותי האורחים שלוש פעמים', 'guest_bathroom', 10, {repeats:3}, 0, /שירותי האורחים.*שלושה סבבים/,
+    ['clarify_room', [['directive','נקה את'],['unresolved','השירותים'],['constraint','שלוש פעמים']]]],
   ['נקה שירותי אורחים, שאיבה חלשה ללא שטיפה', 'guest_bathroom', 10,
     { mode:'sweeping', suction:'quiet' }, 2, /האורחים.*שאיבה בלבד.*שאיבה שקטה/],
   ['שלח את ג׳סיקה לנקות את המטבח במסלול מהיר שטיפה בלבד רטיבות 15', 'kitchen', 12,
     { route:'quick', mode:'mopping', wetness:15 }, 3, /המטבח.*שטיפה בלבד.*רטיבות 15.*מסלול מהיר/],
+  ['נקי מטבח עם שטיפת מטליות חסכונית במים ושטיפת מטליות כל 15 מ״ר', 'kitchen', 12,
+    { washLevel:'water_saving', wash:{by:'area',area:15} }, 2, /המטבח.*שטיפת מטליות חסכונית במים כל 15 מ״ר/],
   ['שלח את גסיקה לשאוב את הסלון שאיבה בינונית', 'living_room', 8,
     { mode:'sweeping', suction:'standard' }, 1, /הסלון.*שאיבה בלבד.*שאיבה רגילה/],
-] as const) test('private temporary profile reaches receipt, completion and restoration for ' + room, async t => {
+] as const) test('private temporary profile reaches receipt, completion and restoration for ' + room + ' / ' + command, async t => {
   const preferences = {lifetime:'temporary' as const,...settings};
   const f = await setup(t, {room,profile:{preferences,maxDispatches:2*changes+1}});
+  if (question) {
+    const [decision,parts] = question;
+    f.child(proposal('rooms','clean',decision,...parts));
+    const first = await f.reply('question',parts.map(([,text])=>text).join(' '),'none');
+    assert.match(first.text,/לא שלחתי.*בקשה מלאה/);
+    assert(f.taskResult.pendingContext);
+    assert.deepEqual(f.ha!.effects,[]);
+  }
   const answer = await f.reply('profile',command,'verified');
+  assert.equal(f.taskResult.pendingContext,null);
   assert.match(answer.text,expected);
   const session = f.sessions[0]!, ha = f.ha!;
   f.select(session);
   assert.deepEqual(session.correlation.plan.profile?.preferences,preferences);
-  assert.deepEqual(ha.starts,[{entity_id:entity,segments:segment}]);
+  assert.deepEqual(ha.starts,[{entity_id:entity,segments:segment,...'repeats' in settings && {repeats:settings.repeats}}]);
   assert.equal(ha.effects.length,changes+1);
+  if ('washLevel' in settings) {
+    assert.equal(ha.selectors['select.jesica_mop_wash_level']![0],'water_saving');
+    assert.equal(ha.selectors['number.jesica_self_clean_area']![0],'15');
+    assert.equal(ha.attrs.wetness_level,ha.original.wetness_level);
+  }
   assert.equal(f.restores,0);
   assert.deepEqual((await f.lookup('device:jessica-vacuum')).resource.owner,session.correlation.owner);
   f.terminal();
   const result = factData(await f.event());
   assert.equal(result.completion,'inferred');
   assert.equal(result.release,'released');
-  assert.equal(f.messages.length,2);
+  assert.equal(f.messages.length,question ? 3 : 2);
   assert.equal(f.restores,changes);
   assert.equal(ha.effects.length,2*changes+1);
+  if ('washLevel' in settings) {
+    assert.equal(ha.selectors['select.jesica_mop_wash_level']![0],'daily');
+    assert.equal(ha.selectors['number.jesica_self_clean_area']![0],'20');
+  }
   assert.deepEqual(ha.attrs,ha.original);
   assert.equal(ha.selectors['select.jesica_cleaning_route']![0],'standard');
   assert.equal((await f.lookup('device:jessica-vacuum')).resource.owner,null);

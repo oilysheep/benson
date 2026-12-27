@@ -497,6 +497,31 @@ for (const [command, room, segment, settings, changes] of [
   assert.equal(selectors['select.jesica_cleaning_route']![0], 'standard');
 });
 
+test('station wash level needs independent proof, compatible cleaning and reversible options', async () => {
+  const {f,registry,transport,selectors,observed,effects} = profileFixture();
+  const {request} = resolveJessicaRoomAction(registry,'Clean kitchen with water-saving mop washing');
+  const read = (sweep = false) => createHaDevice(transport, {segments:[12],slugs:['kitchen'],
+    preferences:{...request.preferences!, ...sweep && {mode:'sweeping' as const}}}, f.clock).read(f.authority);
+  const id = 'select.jesica_mop_wash_level';
+  const fields = (await read()).profile!.fields;
+  assert.deepEqual(fields.map(({key,previous,value})=>[key,previous,value]),[
+    ['washLevel','daily','water_saving'],['wetness',25,25]]);
+  await assert.rejects(read(true),{code:'SETTING_UNSUPPORTED'});
+  for (const level of [undefined,'deep','unknown']) {
+    observed.settings.washLevel = level;
+    await assert.rejects(read(),{code:'SETTING_UNSUPPORTED'});
+  }
+  delete observed.settings.washLevel;
+  for (const options of [['deep','daily'],['water_saving','deep']]) {
+    selectors[id]![1] = {options};
+    await assert.rejects(read(),{code:'SETTING_UNSUPPORTED'});
+  }
+  selectors[id]![1] = {options:['water_saving','daily','deep']};
+  selectors['switch.jesica_self_clean']![0] = 'off';
+  await assert.rejects(read(),{code:'SETTING_UNSUPPORTED'});
+  assert.deepEqual(effects,[]);
+});
+
 test('high wetness cannot leave the wash area above the coupled limit', async () => {
   const {f, registry, transport, selectors, effects} = profileFixture();
   selectors['number.jesica_self_clean_area']![0] = '25';

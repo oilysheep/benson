@@ -115,6 +115,9 @@ function preference(part: string): Partial<Preferences> | undefined {
     return { roomRoute: value === 'standard' || value === 'רגיל' ? 'standard' :
       value === 'deep' || value === 'עמוק' || value === 'עמוקה' ? 'deep' : 'intensive', ...mopping && { mode:'mopping' } };
   }
+  else if (['water-saving mop washing','water saving mop washing','שטיפת מטליות חסכונית במים'].includes(part)) return { washLevel:'water_saving' };
+  else if (['daily mop washing','שטיפת מטליות יומיומית'].includes(part)) return { washLevel:'daily' };
+  else if (['deep mop washing','שטיפת מטליות עמוקה'].includes(part)) return { washLevel:'deep' };
   else if (wash) return { wash: /minutes|דקות/u.test(wash[2]!) ? { by: 'time', minutes: Number(wash[1]) } : { by: 'area', area: Number(wash[1]) } };
   else if (['wash by area','wash mops by area','שטיפת מטליות לפי שטח'].includes(part)) return { wash: { by: 'area' } };
   else if (['wash by time','wash mops by time','שטיפת מטליות לפי זמן'].includes(part)) return { wash: { by: 'time' } };
@@ -188,7 +191,7 @@ function cleaningSelection(registry: Registry, input: string, verb?: RoomProfile
   if (!reviewedRooms(registry, rooms)) deny('ROOM_DISABLED', 'resolution', 'Room not reviewed');
   for (const [i, piece] of pieces.entries()) if (piece[1]) {
     const settings = parsePreferences(piece[1]);
-    if (settings.route || settings.wash) deny('SETTING_UNSUPPORTED', 'input', 'Invalid profile scope');
+    if (settings.route || settings.wash || settings.washLevel) deny('SETTING_UNSUPPORTED', 'input', 'Invalid profile scope');
     (prefs.profiles ??= []).push({ room: rooms[i]!.slug, settings });
   }
   const hasSettings = Object.keys(prefs).length > 1;

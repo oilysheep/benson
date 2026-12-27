@@ -273,9 +273,11 @@ function cleaningOptions(p: Partial<Preferences>) {
   if (p.roomRoute) parts.push('במסלול שטיפה ' + { standard:'רגיל', intensive:'אינטנסיבי', deep:'עמוק' }[p.roomRoute]);
   if (p.repeats) parts.push(['בסבב אחד','בשני סבבים','בשלושה סבבים'][p.repeats-1]!);
   const wash = p.wash;
-  if (wash) parts.push('עם שטיפת מטליות ' + (wash.by === 'room' ? 'אחרי כל חדר' :
+  const level = p.washLevel && { water_saving:'חסכונית במים', daily:'יומיומית', deep:'עמוקה' }[p.washLevel];
+  const interval = wash && (wash.by === 'room' ? 'אחרי כל חדר' :
     wash.by === 'area' ? (wash.area ? `כל ${wash.area} מ״ר` : 'לפי שטח') :
-      (wash.minutes ? `כל ${wash.minutes} דקות` : 'לפי זמן')));
+      (wash.minutes ? `כל ${wash.minutes} דקות` : 'לפי זמן'));
+  if (level || interval) parts.push('עם שטיפת מטליות ' + [level,interval].filter(Boolean).join(' '));
   return parts.length ? ' ' + hebrewList(parts) : '';
 }
 /** Carry only the approved display names and their bindings across Response preparation. */
@@ -322,7 +324,7 @@ function cleaningStart(data: ActionData, labels: unknown) {
   if (!p) return start;
   if (p.lifetime === 'persistent') return start + ' שמרתי את ההגדרות.';
   const names = { mode:'מצב הניקוי', suction:'עוצמת השאיבה', wetness:'רמת הרטיבות', route:'מסלול הניקוי',
-    roomRoute:'מסלול השטיפה בחדר', repeats:'מספר הסבבים', sequence:'סדר החדרים', frequency:'תדירות שטיפת המטליות',
+    roomRoute:'מסלול השטיפה בחדר', repeats:'מספר הסבבים', sequence:'סדר החדרים', washLevel:'עוצמת שטיפת המטליות', frequency:'תדירות שטיפת המטליות',
     area:'תדירות שטיפת המטליות', time:'תדירות שטיפת המטליות' };
   const changed = data.profileChanges?.filter(c => c.status === 'verified') ?? [];
   if (!changed.length) return start;
@@ -395,7 +397,7 @@ export function renderJessicaStartText(value: import('./results.js').Result, roo
   }
   if (value.data && 'profileChanges' in value.data && value.data.profileChanges?.length) {
     const labels = { mode:'מצב ניקוי', suction:'עוצמת שאיבה', wetness:'רטיבות', route:'מסלול', roomRoute:'מסלול שטיפה בחדר', repeats:'חזרות',
-      sequence:'סדר חדרים', frequency:'תדירות שטיפת מטליות', area:'שטח לשטיפה', time:'זמן לשטיפה' };
+      sequence:'סדר חדרים', washLevel:'עוצמת שטיפת מטליות', frequency:'תדירות שטיפת מטליות', area:'שטח לשטיפה', time:'זמן לשטיפה' };
     const changes = value.data.profileChanges.map(f => labels[f.key] +
       (f.segment === null ? '' : ' בחדר ' + f.segment) + ' (' + (f.status === 'verified' ? 'שינוי אומת' : 'שינוי אפשרי') + ')');
     return 'תחילת הניקוי לא אומתה. יש לבדוק את ההגדרות הבאות לפני ניסיון נוסף — ' + changes.join(', ') + '. המצב הנוכחי לא אומת.';

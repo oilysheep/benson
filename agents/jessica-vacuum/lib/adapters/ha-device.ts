@@ -8,7 +8,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { object, decode, TimestampSchema } from '../../../../integrations/openclaw/benson-routing/core/value.js';
 import { deny } from '../errors.js';
 import { VACUUM_ENTITY, profileFields as fields, profileEntityId as entityFor, deviceWarningsAt, projectStatus, projectMap } from '../ha-read.js';
-import { Nonempty, SafeInteger, Positive, SuctionSchema, ModeSchema, ProfileSchema, PreferencesSchema, RoomRoute, type Profile, type Preferences, type Field, type Settings } from '../schemas.js';
+import { Nonempty, SafeInteger, Positive, SuctionSchema, ModeSchema, ProfileSchema, PreferencesSchema, RoomRoute, WashLevel, type Profile, type Preferences, type Field, type Settings } from '../schemas.js';
 import { DeviceStepSchema, type JessicaDevice, type InvocationAuthority, type DeviceSnapshot } from '../ports.js';
 import { createHaReader, type HaTransport } from './ha-transport.js';
 
@@ -31,7 +31,7 @@ function unsupported(reason: string): never { return deny('SETTING_UNSUPPORTED',
 const cleaning = { mode:ModeSchema, suction:SuctionSchema, wetness:Type.Integer({minimum:1,maximum:32}) };
 const sample = { version:Type.Literal(1), source_read_at:TimestampSchema };
 const DeviceSettings = object({ ...sample, ...cleaning, customized:Type.Boolean(), cleangenius:Type.Literal('off'),
-  self_clean:Type.Boolean(), route:Type.Enum(['standard','quick','intensive','deep']),
+  self_clean:Type.Boolean(), washLevel:Type.Optional(WashLevel), route:Type.Enum(['standard','quick','intensive','deep']),
   frequency:Type.Enum(['by_room','by_time','by_area']), interval:Type.Integer({minimum:0,maximum:50}) });
 const RoomSettings = object({ ...sample, map_id:Positive,
   sequence:Type.Optional(Type.Array(Positive,{minItems:1,uniqueItems:true})),
@@ -133,10 +133,12 @@ async function readProfile(transport: HaTransport, authority: InvocationAuthorit
     ? baseline?.fields.find(f => f.key === 'wetness' && f.segment === null)?.previous ?? values.wetness : undefined;
   const highWetness = (prefs.wetness ?? 0) > 26 || typeof restoreWetness === 'number' && restoreWetness > 26 ||
     prefs.profiles?.some(p => (p.settings.wetness ?? 0) > 26);
+  if ((prefs.washLevel || prefs.wash || highWetness) &&
+      (await get('switch.jesica_self_clean',values.self_clean ? 'on' : 'off')).state !== 'on') unsupported('Automatic mop washing is disabled');
+  if (prefs.washLevel) await add('washLevel', prefs.washLevel);
   if (prefs.wash || highWetness) {
     const frequency = (await get('select.jesica_self_clean_frequency',values.frequency)).state;
     if (!['by_time','by_room','by_area'].includes(frequency)) unsupported('Unknown wash frequency');
-    if ((await get('switch.jesica_self_clean',values.self_clean ? 'on' : 'off')).state !== 'on') unsupported('Automatic mop washing is disabled');
     if (prefs.wash) {
       if (frequency !== 'by_' + prefs.wash.by && (highWetness || values.wetness > 26 || Number(state.attributes.wetness_level) > 26))
         unsupported('Changing the wash frequency may change the wash interval');
@@ -178,10 +180,10 @@ async function readProfile(transport: HaTransport, authority: InvocationAuthorit
     if (overrides && Object.entries(overrides).some(([key,value]) => Object.hasOwn(prefs,key) && prefs[key as keyof Preferences] !== value))
       unsupported('Conflicting global and room settings');
     const settings = { ...prefs, ...overrides };
-    if (!settings.mode && !settings.wetness && !settings.suction && !settings.repeats && !settings.roomRoute && !prefs.wash) continue;
+    if (!settings.mode && !settings.wetness && !settings.suction && !settings.repeats && !settings.roomRoute && !prefs.wash && !prefs.washLevel) continue;
     const mode = settings.mode ?? (await get(entityFor('mode', segment), confirmed('mode', segment), segment !== null)).state;
     if (!['sweeping','mopping','sweeping_and_mopping','mopping_after_sweeping'].includes(mode) ||
-        mode === 'sweeping' && (settings.wetness || prefs.wash) || mode === 'mopping' && settings.suction ||
+        mode === 'sweeping' && (settings.wetness || prefs.wash || prefs.washLevel) || mode === 'mopping' && settings.suction ||
         segment !== null && mode === 'mopping_after_sweeping') unsupported('Incompatible cleaning mode');
     if (settings.mode) await add('mode', settings.mode, segment);
     if (settings.roomRoute) {
@@ -191,6 +193,12 @@ async function readProfile(transport: HaTransport, authority: InvocationAuthorit
     }
     if (settings.suction) await add('suction', settings.suction, segment);
     if (settings.wetness) await add('wetness', settings.wetness, segment);
+    else if (prefs.washLevel) {
+      // A station wash setting must leave the effective floor wetness unchanged.
+      const wetness = confirmed('wetness', segment);
+      if (typeof wetness !== 'number') unsupported('Floor wetness unavailable');
+      await add('wetness', wetness, segment);
+    }
     if (settings.repeats && customizedRooms) await add('repeats', settings.repeats + 'x', segment);
   }
   const original = baseline ?? profile;
