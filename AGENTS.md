@@ -16,19 +16,19 @@ Current fact order: focused read-only runtime output → newest valid timestampe
 
 ## Risk classes and authorization
 
-Classify **risk/exposure**, not implementation complexity:
+Classify by risk and exposure. Risk sets the required assurance. Authority comes from the operator.
 
-- **SIGNIFICANT:** a change to architecture, ownership, public contract, persistent state/schema, security/authorization, native lifecycle/recovery, runtime instructions/policy, stage acceptance strategy or externally observable behavior. SIGNIFICANT determines the required assurance level, not whether fresh approval is necessary for an already approved exact change.
+- **SIGNIFICANT** changes affect architecture, ownership, public contracts, persistent state/schema, security/authorization, native lifecycle/recovery, runtime instructions/policy, stage acceptance strategy or externally observable behavior.
 
-- **ROUTINE:** bounded repairs/implementation within approved owners, contracts, exposure and recovery guarantees, with no new authority, irreversible effect or architectural boundary. Technical difficulty, number of files, failed tests and the need for multiple repair iterations do not by themselves change a ROUTINE repair into a new SIGNIFICANT decision.
+- **ROUTINE** work stays within approved owners, contracts, exposure and recovery guarantees, with no new authority, irreversible effect or boundary. Difficulty, file count, failures and repair iterations alone do not raise risk.
 
-- **EDITORIAL:** wording/format only, with no behavior, contract, policy or acceptance change. A policy text edit is not editorial. Unresolved classification is SIGNIFICANT.
+- **EDITORIAL** covers wording or format only, excluding behavior, contracts, policy and acceptance. Treat unresolved risk as SIGNIFICANT.
 
-**Approval inheritance:** An explicit bounded approval covers the entire authorized objective and risk envelope, including inspection, implementation iterations, diagnosis, focused repairs, tests, evidence updates, required review and acceptance. Even when a covered change is SIGNIFICANT for checkpoint/review purposes, do not request renewed approval for its mechanical implementation or local remediation. An intermediate PASS, reviewer finding or routine milestone is not a stopping condition. If the approved envelope is unclear, clarify only the missing authority rather than reapproving established work.
+**Goal-scoped engineering authorization.** Oren may explicitly authorize a bounded goal across stages, sessions and PRs. Record its scope and limits in the owning Plan. Reuse it through inspection, source changes, compatible contract refinements, diagnosis, repairs, tests, evidence, review and acceptance within that scope. Commits, feature-branch pushes and PR creation are covered only as expressly granted. Check scope and remaining gates before each action. Do not seek recurring approval for covered work, including SIGNIFICANT repairs. All checkpoint, validation, independent review and safety requirements still apply. The grant ends at completion, expiry or revocation and follows any narrowing of scope.
 
 ### Hard stops — explicit new operator decision required
 
-1. A new SIGNIFICANT objective/boundary outside approved scope: architecture, ownership, contracts, security, permissions, lifecycle or acceptance.
+1. Any SIGNIFICANT decision outside scope, including ownership, contracts, security, lifecycle or acceptance. A goal grant never covers architectural boundary changes or permission expansion.
 
 2. New infrastructure or registration (service/store/queue/scheduler/transport/plugin, MCP/A2A, orchestration framework), or an OpenClaw core modification, **unless that exact action was explicitly approved** within the current envelope. Core modifications require their own exact approval, version coupling and rollback; general stage approval is insufficient.
 
@@ -36,7 +36,7 @@ Classify **risk/exposure**, not implementation complexity:
 
 4. Failed required safety guard, unreconciled previous state-changing outcome, uncertain effect/authority, or inability to fail closed or recover safely.
 
-5. Push (Oren approval) and merge (Oren only); any stricter applicable canonical Plan or host/sandbox authorization gate remains binding.
+5. Git publication outside Oren's explicit grant. Only Oren may merge. Stricter Plan and host/sandbox gates remain binding.
 
 **Scoped operational authorization:** Request one action-time approval for a bounded E2E session when operational exposure is needed; include expected controlled Gateway starts/stops/restarts, reloads and specifically named canaries in that single envelope. State owner/channel/device, permitted effects, attempt/time limits, preconditions, stop conditions, recovery and expiry. Execute covered mechanical steps without repeated approval; before each state-changing retry reconcile previous effects and current state. Code-stage approval alone never authorizes production. No unlisted config, permissions, recipients, physical actions or higher-risk experiments.
 
@@ -64,7 +64,7 @@ Reuse when coverage/freshness/later changes are protected. Not one per repair/re
 
 **Risk-based validation:** Prove changed behavior and affected safety invariants with the smallest sufficient test set. For a defect, reproduce the failure, fix it, then rerun the failing case and only materially affected tests and mandatory safety negatives. Reuse accepted evidence while relevant code, contracts, dependencies and execution conditions remain unchanged; identify the concrete invalidation before rerunning a passed suite or E2E. Do not add tests for coverage counts, unrelated hypothetical edge cases or speculative OpenClaw internals; defer nonblocking cases to `PHASE2_BACKLOG.md`. Run representative approved E2E when required by the affected acceptance boundary, not after every local repair. Label source-only evidence honestly; unsupported verifier predicates are not product requirements.
 
-Finish the approved bounded objective rather than stopping at a subtask or PASS. Progress and interim PASS/BLOCKED reports are informational, not requests for permission to continue. When a genuine gate blocks one capability, continue only independent approved safe work. Update the existing canonical Plan at material decisions/closure, not every probe. For every required operator decision, identify the exact uncovered action/risk, why existing approval does not cover it, and the smallest sufficient approval envelope for the next measurable milestone and its expected routine iterations; do not ask merely whether to continue.
+Continue through milestones and review findings. A gate pauses only affected work. Continue independent authorized work safely. Update the owning Plan at material decisions and closure. Ask only for missing authority, identifying the uncovered action, risk, why it falls outside the grant and the smallest approval covering the next measurable milestone and routine iterations.
 
 ## E2E diagnosis and verifier discipline
 
@@ -110,7 +110,7 @@ Normally one SIGNIFICANT stage/branch/PR. Branch from accepted synchronized `mai
 
 Before push: accepted evidence, required review, Plan closure and a concise brief on working E2E, remaining gaps, risks and rollback.
 
-Push only an explicitly authorized feature branch. Never push to main or a PR base. Only Oren may merge. Never merge any branch, enable auto-merge, enqueue a merge, delegate merging or change branch protections. Leave the PR open for Oren.
+Push only feature branches covered by an explicit goal or branch grant. Never push to main or a PR base. Never merge, enable auto-merge, enqueue or delegate a merge, or change branch protections. Leave the PR open for Oren.
 
 For source work, use isolated build and test paths. Never write to production output or load deployed code as the test candidate. Verify the resolved paths before running scripts.
 
