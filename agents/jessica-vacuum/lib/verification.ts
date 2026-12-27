@@ -6,6 +6,8 @@ import type { Observation } from './results.js';
 import type { Active } from './operation-state.js';
 import type { DeviceSnapshot, DeviceStep } from './ports.js';
 
+// Options hidden by b24 at launch that still have independent grouped samples.
+export const sampledLocks = ['intensiveCarpet','carpetsFirst','cleangenius','extensionFrequency'] as const;
 export const CLEAN_START_WINDOW_MS = 240_000;
 export const READBACK_MS = 2_000;
 export const SETTING_READS = Math.ceil(15_000 / READBACK_MS);
@@ -165,6 +167,7 @@ function profileRevisionsMatch(active: Active, evidence: DeviceSnapshot, step?: 
     const live = evidence.profile?.fields[index]?.updatedAt;
     if (!time(revision) || !time(live)) return false;
     if (step?.kind === 'command' && (field.key === 'route' || field.key === 'frequency' ||
+        sampledLocks.some(key => key === field.key) ||
         field.key === 'mode' && (field.segment !== null || field.value === 'mopping_after_sweeping') ||
         field.key === 'repeats' && field.segment !== null) &&
         evidence.lockedProfileSelectors?.some(lock => lock.key === field.key && lock.segment === field.segment))

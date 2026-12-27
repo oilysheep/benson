@@ -11,6 +11,7 @@ import { createHaReader, createHaTransport, readHaCredential } from '../../../..
 import { createHaDevice, restoreProfile } from '../../../../../agents/jessica-vacuum/lib/adapters/ha-device.js';
 import { HaEntitySchema, projectMap, projectSensorCollection, projectStatus, selectSensors } from '../../../../../agents/jessica-vacuum/lib/ha-read.js';
 import { decode } from '../../../benson-routing/core/value.js';
+import type { Preferences } from '../../../../../agents/jessica-vacuum/lib/schemas.js';
 import type { MutationGuard } from '../../../../../agents/jessica-vacuum/lib/ports.js';
 import { fixture, profileFixture, deviceSettings } from './fixtures/domain-state.js';
 test('shared credential acquisition carries cancellation without reading a real secret', async () => {
@@ -497,6 +498,119 @@ for (const [command, room, segment, settings, changes] of [
   assert.equal(selectors['select.jesica_cleaning_route']![0], 'standard');
 });
 
+test('MopExtend uses independent options, requires active dependencies and never enables them implicitly', async () => {
+  const {f,registry,transport,selectors,observed,effects} = profileFixture();
+  const {request} = resolveJessicaRoomAction(registry,'Mop kitchen with intelligent mop extension frequency, gap extension');
+  const read = (preferences=request.preferences!) => createHaDevice(transport,{segments:[12],slugs:['kitchen'],preferences},f.clock).read(f.authority);
+  const {fields} = (await read()).profile!;
+  assert.deepEqual(fields.map(({key,previous,value})=>[key,previous,value]),[
+    ['mopExtend','on','on'],['gapExtension','off','on'],['extensionFrequency','high','intelligent'],['mode','sweeping_and_mopping','mopping']]);
+  for (const settings of [{mopExtend:false},{mode:'sweeping' as const}])
+    await assert.rejects(read({...request.preferences!,...settings}),{code:'SETTING_UNSUPPORTED'});
+  for (const key of ['gapExtension','mopExtend','extensionFrequency']) {
+    observed.settings[key] = undefined;
+    await assert.rejects(read(),{code:'SETTING_UNSUPPORTED'});
+    delete observed.settings[key];
+  }
+  selectors['select.jesica_mop_extend_frequency']![1] = {options:['high','standard']};
+  await assert.rejects(read(),{code:'SETTING_UNSUPPORTED'});
+  selectors['switch.jesica_mop_extend']![0] = 'off';
+  await assert.rejects(read({lifetime:'temporary',mopExtend:true,underFurniture:true}),{code:'SETTING_UNSUPPORTED'});
+  assert.deepEqual((await read({lifetime:'temporary',mopExtend:true})).profile!.fields[0]?.value,'on');
+  assert.deepEqual(effects,[]);
+});
+
+test('CleanGenius requires a live option, independent effective smart state and no exact overrides', async () => {
+  const {f,transport,selectors,observed,effects,attrs} = profileFixture();
+  const read = (preferences: Preferences) =>
+    createHaDevice(transport,{segments:[12],slugs:['kitchen'],preferences},f.clock).read(f.authority);
+  const wanted = {lifetime:'temporary',cleangenius:'deep_cleaning'} as const, stop = {code:'SETTING_UNSUPPORTED'};
+  const control = selectors['select.jesica_cleangenius']!;
+  await assert.rejects(read({...wanted,wetness:12}),stop);
+  observed.settings.customized = true;
+  await assert.rejects(read(wanted),stop);
+  delete observed.settings.customized;
+  observed.settings.cleangenius = 'deep_cleaning';
+  await assert.rejects(read(wanted),stop);
+  delete observed.settings.cleangenius;
+  control[0] = 'routine_cleaning';
+  await assert.rejects(read({lifetime:'temporary',suction:'quiet'}),stop);
+  Object.assign(attrs,{cleangenius_cleaning:false});
+  await assert.rejects(read(wanted),stop);
+  Object.assign(attrs,{cleangenius_cleaning:true});
+  control[1] = {options:['off','routine_cleaning']};
+  await assert.rejects(read(wanted),stop);
+  assert.deepEqual((await read({...wanted,cleangenius:'off'})).profile!.fields.map(f => [f.key,f.previous,f.value]),
+    [['cleangenius','routine_cleaning','off']]);
+  assert.deepEqual(effects,[]);
+});
+
+test('maximum suction requires separate evidence without changing ordinary suction or disabling avoidance', async () => {
+  const {f,transport,selectors,observed,attrs,effects} = profileFixture();
+  const read = (preferences: Preferences) =>
+    createHaDevice(transport,{segments:[12],slugs:['kitchen'],preferences},f.clock).read(f.authority);
+  const wanted = {lifetime:'temporary',maxSuction:true} as const;
+  const stop = {code:'SETTING_UNSUPPORTED'};
+  await assert.rejects(read(wanted),stop);
+  attrs.cleaning_mode = 'Sweeping';
+  selectors['select.jesica_cleaning_mode']![0] = 'sweeping';
+  assert.deepEqual((await read(wanted)).profile!.fields.map(field => field.key),['maxSuction','mode','suction']);
+  observed.settings.suction = 'strong';
+  await assert.rejects(read(wanted),stop);
+  delete observed.settings.suction;
+  assert.deepEqual((await read({...wanted,carpetBoost:true})).profile!.fields.map(f => [f.key,f.value]),
+    [['carpetBoost','on'],['maxSuction','on'],['mode','sweeping'],['suction','standard']]);
+  for (const conflict of [{mode:'mopping' as const},{suction:'turbo' as const},{collisionAvoidance:false},{obstacleAvoidance:false}])
+    await assert.rejects(read({...wanted,...conflict}),stop);
+  for (const key of ['maxSuction','collisionAvoidance','obstacleAvoidance'] as const) {
+    for (const stale of [undefined,true]) {
+      observed.settings[key] = stale;
+      await assert.rejects(read({...wanted,[key]:true}),stop);
+    }
+    delete observed.settings[key];
+  }
+  selectors['switch.jesica_max_suction_power']![0] = 'on';
+  await assert.rejects(read({lifetime:'temporary',suction:'turbo'}),stop);
+  const active = await read(wanted);
+  assert(active.profile!.fields.every(field => field.value === field.previous));
+  assert.deepEqual(effects,[]);
+});
+
+test('explicit room order requires compatible saved carpet priority before any effect', async () => {
+  const {f,transport,selectors,observed,effects} = profileFixture();
+  const read = () => createHaDevice(transport,{segments:[12,10],slugs:['kitchen','guest_bathroom'],
+    preferences:{lifetime:'temporary',ordered:true,mode:'sweeping',carpetBoost:true}},f.clock).read(f.authority);
+  assert((await read()).profile!.fields.some(field => field.key === 'sequence'));
+  selectors['switch.jesica_clean_carpets_first']![0] = 'on';
+  await assert.rejects(read(),{code:'SETTING_UNSUPPORTED'});
+  observed.settings.carpetsFirst = undefined;
+  await assert.rejects(read(),{code:'SETTING_UNSUPPORTED'});
+  assert.deepEqual(effects,[]);
+});
+
+test('carpet switches require independent evidence and a dry profile without changing global suction', async () => {
+  const {f,registry,transport,selectors,observed,effects} = profileFixture();
+  const {request} = resolveJessicaRoomAction(registry,'Vacuum kitchen with carpet boost, intensive carpet cleaning, carpets first');
+  const read = (preferences = request.preferences!) => createHaDevice(transport,
+    {segments:[12],slugs:['kitchen'],preferences},f.clock).read(f.authority);
+  assert.deepEqual((await read()).profile!.fields.map(({key,previous,value})=>[key,previous,value]),[
+    ['carpetBoost','off','on'],['intensiveCarpet','off','on'],['carpetsFirst','off','on'],
+    ['mode','sweeping_and_mopping','sweeping'],['suction','standard','standard']]);
+  await assert.rejects(read({...request.preferences!,mode:'mopping'}),{code:'SETTING_UNSUPPORTED'});
+  await assert.rejects(read({lifetime:'temporary',carpetBoost:true}),{code:'SETTING_UNSUPPORTED'});
+  await assert.rejects(read({...request.preferences!,ordered:true}),{code:'SETTING_UNSUPPORTED'});
+  for (const key of ['intensiveCarpet','carpetBoost','carpetsFirst']) {
+    for (const stale of [undefined,true]) {
+      observed.settings[key] = stale;
+      await assert.rejects(read(),{code:'SETTING_UNSUPPORTED'});
+    }
+    delete observed.settings[key];
+  }
+  selectors['switch.jesica_intensive_carpet_cleaning']![0] = 'unavailable';
+  await assert.rejects(read(),{code:'SETTING_UNSUPPORTED'});
+  assert.deepEqual(effects,[]);
+});
+
 test('station wash level needs independent proof, compatible cleaning and reversible options', async () => {
   const {f,registry,transport,selectors,observed,effects} = profileFixture();
   const {request} = resolveJessicaRoomAction(registry,'Clean kitchen with water-saving mop washing');
@@ -565,6 +679,7 @@ for (const locks of [false, true]) test('cleaning profile reads live options and
   assert.deepEqual(starts, [{entity_id:'vacuum.jesica_jesica',segments:[8,7],repeats:[2,2]}]);
   assert(result.data && 'operationId' in result.data);
   if (locks) {
+    Object.assign(activeOptions,{cleangenius:'Off',cleangenius_cleaning:false});
     for (const change of [{cleangenius:'Deep cleaning'}, {cleangenius_cleaning:true}, {cleaning_route:'Unknown'}]) {
       const previous = {...activeOptions};
       Object.assign(activeOptions, change);

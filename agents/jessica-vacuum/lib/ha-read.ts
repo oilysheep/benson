@@ -3,9 +3,9 @@ import { isDeepStrictEqual } from 'node:util';
 import Type, { type Static } from 'typebox';
 import { decode, object, plain, fail, freeze, timestamp } from '../../../integrations/openclaw/benson-routing/core/value.js';
 import { assertFreshMap, reviewedRooms, type Registry } from './registry.js';
-import { changedFields, CLEAN_START_WINDOW_MS } from './verification.js';
+import { changedFields, sampledLocks, CLEAN_START_WINDOW_MS } from './verification.js';
 import { MapSchema, Positive, SafeInteger, Nonempty, ShortcutTaskSchema, RECENT_HISTORY_LIMIT, type MapEvidence,
-  ScheduleEntry, RecoveryKinds, DEVICE_LIST_LIMIT } from './schemas.js';
+  ScheduleEntry, switchKeys, RecoveryKinds, DEVICE_LIST_LIMIT } from './schemas.js';
 import { deny } from './errors.js';
 import type { HistorySummary, Observation, ReadData, ReadItem } from './results.js';
 
@@ -522,17 +522,37 @@ interface ObservedCleaning {
   invalid: false | 'pause' | 'conflict'; sequenceChanged?: boolean; modeSelected?: boolean; serviceAt?: string; nativeStartAt?: string;
 }
 export const profileFields = { mode: 'cleaning_mode', suction: 'suction_level', wetness: 'wetness_level', route: 'cleaning_route', roomRoute: 'cleaning_route',
-  repeats: 'cleaning_times', washLevel: 'mop_wash_level', frequency: 'self_clean_frequency', area: 'self_clean_area', time: 'self_clean_time' } as const;
+  repeats: 'cleaning_times', carpetBoost:'carpet_boost', intensiveCarpet:'intensive_carpet_cleaning', carpetsFirst:'clean_carpets_first',
+  maxSuction:'max_suction_power', collisionAvoidance:'collision_avoidance', obstacleAvoidance:'obstacle_avoidance',
+  mopExtend:'mop_extend', gapExtension:'gap_cleaning_extension', underFurniture:'mopping_under_furnitures',
+  cleangenius:'cleangenius', extensionFrequency:'mop_extend_frequency', washLevel: 'mop_wash_level', frequency: 'self_clean_frequency', area: 'self_clean_area', time: 'self_clean_time' } as const;
 const roomFields = ['suction','mode','wetness','repeats','roomRoute'] as const;
 export function profileEntityId(key: keyof typeof profileFields, segment: number | null) {
   if (segment === null ? key === 'roomRoute' : !roomFields.some(field => field === key))
     throw new Error('Invalid room profile field');
-  const domain = ['wetness','area','time'].includes(key) ? 'number' : 'select';
+  const domain = switchKeys.some(k => k === key) ? 'switch' :
+    ['wetness','area','time'].includes(key) ? 'number' : 'select';
   return domain + '.jesica_' + (segment === null ? '' : 'room_' + segment + '_') + profileFields[key];
 }
+// Describe the exact HA request for both dispatch and event correlation.
+export function profileCommand({ key, segment, value }: import('./schemas.js').Field) {
+  if (key === 'sequence') return { path: '/api/services/dreame_vacuum/vacuum_set_cleaning_sequence',
+    body: { entity_id: VACUUM_ENTITY, cleaning_sequence: value } };
+  const entity_id = profileEntityId(key, segment);
+  if (entity_id.startsWith('switch.')) {
+    if (value !== 'on' && value !== 'off') deny('SETTING_UNSUPPORTED','precondition','Invalid switch value');
+    return {path:'/api/services/switch/turn_' + value, body:{entity_id}};
+  }
+  return typeof value === 'number' ? { path: '/api/services/number/set_value', body: { entity_id, value } } :
+    { path: '/api/services/select/select_option', body: { entity_id, option: value } };
+}
+
 const lockedSelectors = {route:profileEntityId('route',null),frequency:profileEntityId('frequency',null),mode:profileEntityId('mode',null)};
+const switchIds = new Set(switchKeys.map(key => profileEntityId(key,null)));
 function lockId({key,segment}: import('./schemas.js').Field) {
   if (segment !== null) return key === 'mode' || key === 'repeats' ? profileEntityId(key,segment) : undefined;
+  const locked = sampledLocks.find(option => option === key);
+  if (locked) return profileEntityId(locked,null);
   return key === 'route' || key === 'frequency' || key === 'mode' ? lockedSelectors[key] : undefined;
 }
 const taskAlias = 'vacuum.jesica';
@@ -623,7 +643,7 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
   }
   let history: CleaningHistory | undefined, authority: ReadAuthority | undefined, run: ObservedCleaning | undefined;
   let profileMarker: Pick<Dispatch, 'operationId'|'stepIndex'> | undefined;
-  let modeWrite: { operation: string; start: number; option: unknown; seen?: number } | undefined;
+  const selections = new Map<string, { operation: string; start: number; command: ReturnType<typeof profileCommand>; seen?: number }>();
   let historyUnavailableAt = 0;
   let idle: Static<typeof CompletionEventSchema> | undefined, readinessRevision = 0;
   let readyAttributes: Record<string, unknown> | undefined;
@@ -889,24 +909,28 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
       authority = bound; activityBarrier(now());
     },
     dispatch(active: Dispatch) {
-      // The selector can be reselected without advancing last_changed. Witness
-      // exactly one matching write from its marker until the launch takes over.
+      // Repeating a setting need not advance the HA revision.
+      // Keep exactly one service witness per write until launch takes over.
       const profile = active.plan.profile;
       if (profile && !active.plan.controlOf) {
         profileMarker = { operationId: active.operationId, stepIndex: active.stepIndex };
         const writes = changedFields(profile);
-        const mode = writes.find(f => f.key === 'mode' && f.segment === null);
-        if (mode && active.stepIndex === writes.indexOf(mode)) {
-          if (!timestamp(active.dispatchStartedAt)) fail('jessica_mode_marker_missing');
-          modeWrite = { operation: active.operationId, start: Date.parse(active.dispatchStartedAt), option: mode.value };
-        } else if (mode && active.stepIndex > writes.indexOf(mode)) {
-          const revision = active.before.profileUpdatedAt?.[profile.fields.indexOf(mode)];
-          if (modeWrite?.operation !== active.operationId || modeWrite.seen === undefined ||
-              !timestamp(revision) || modeWrite.seen > Date.parse(revision)) fail('jessica_mode_selection_unverified');
+        if (active.stepIndex === 0) selections.clear();
+        for (const [index,field] of writes.entries()) {
+          if (index > active.stepIndex) break;
+          const command = profileCommand(field), id = command.body.entity_id;
+          if (index === active.stepIndex) {
+            if (!timestamp(active.dispatchStartedAt)) fail('jessica_selection_marker_missing');
+            selections.set(id,{operation:active.operationId,start:Date.parse(active.dispatchStartedAt),command});
+          } else {
+            const write = selections.get(id), revision = active.before.profileUpdatedAt?.[profile.fields.indexOf(field)];
+            if (write?.operation !== active.operationId || write.seen === undefined ||
+                !timestamp(revision) || write.seen > Date.parse(revision)) fail('jessica_selection_unverified');
+          }
         }
         if (active.stepIndex < writes.length) return;
       }
-      modeWrite = undefined;
+      selections.clear();
       idle = undefined;
       if (active.plan.controlOf) {
         assertControlCurrent(active,'prepare');
@@ -930,11 +954,11 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
         const field = binding.plan.profile?.fields[i], key = field?.key;
         // last_changed alone cannot exclude a same-value selection across a gap.
         if (field?.key === 'mode' && field.segment === null && (!active || active.modeSelected)) return null;
-        const id = field && lockId(field);
-        if (!id || !field) return stamp;
-        const transition = active?.unlocks.get(id);
-        if (transition === null ||
-            (field.segment !== null || key === 'mode' && field.value === 'mopping_after_sweeping') && transition?.locked !== stamp) return null;
+        if (!field || field.key === 'sequence') return stamp;
+        const id = profileEntityId(field.key,field.segment), transition = active?.unlocks.get(id);
+        if (transition === null || !active && switchIds.has(id)) return null;
+        if (!lockId(field)) return stamp;
+        if ((field.segment !== null || key === 'mode' && field.value === 'mopping_after_sweeping') && transition?.locked !== stamp) return null;
         return transition?.locked === stamp ? transition.restored : stamp;
       });
     },
@@ -958,25 +982,28 @@ export function createJessicaCompositeSource(registry: Registry, subject: string
       profileMarker = undefined;
       // Profile writes are not robot starts. A restore after a terminal must
       // not require a second cleaning event to establish fresh readiness.
+      const switchWrite = d.domain === 'switch' && (d.service === 'turn_on' || d.service === 'turn_off') &&
+        plain(body) && Object.keys(body).length === 1 && typeof target === 'string' && switchIds.has(target);
       const setting = d.domain === 'number' && d.service === 'set_value' || d.domain === 'select' && d.service === 'select_option' ||
         d.domain === 'dreame_vacuum' && d.service === 'vacuum_set_cleaning_sequence';
-      if (d.domain === 'select') {
+      if (setting || d.domain === 'select' || d.domain === 'switch' || d.domain === 'number') {
         const includes = (id: string) => !targets.length || targets.includes('all') || targets.includes(id);
-        const mode = lockedSelectors.mode;
-        if (includes(mode)) {
-          if (run) run.modeSelected = true;
-          if (modeWrite) {
-            if (modeWrite.seen === undefined && d.service === 'select_option' && plain(body) &&
-                body.entity_id === mode && body.option === modeWrite.option && Object.keys(body).length === 2 &&
-                plain(raw.context) && typeof raw.context.user_id === 'string' && raw.context.user_id && raw.context.parent_id === null &&
-                timestamp(raw.time_fired) && Date.parse(raw.time_fired) >= modeWrite.start && Date.parse(raw.time_fired) <= now())
-              modeWrite.seen = Date.parse(raw.time_fired);
-            else modeWrite = undefined;
-          }
+        if (run && includes(lockedSelectors.mode)) run.modeSelected = true;
+        for (const [id,write] of selections) {
+          if (!includes(id)) continue;
+          // The HA ingress copies JSON records with a null prototype. Compare all own payload fields.
+          if (write.seen === undefined && write.command.path === '/api/services/' + d.domain + '/' + d.service &&
+              plain(body) && isDeepStrictEqual({...body},write.command.body) &&
+              plain(raw.context) && typeof raw.context.user_id === 'string' && raw.context.user_id && raw.context.parent_id === null &&
+              timestamp(raw.time_fired) && Date.parse(raw.time_fired) >= write.start && Date.parse(raw.time_fired) <= now())
+            write.seen = Date.parse(raw.time_fired);
+          else selections.delete(id);
         }
         if (run) for (const id of selectors) if (includes(id)) run.unlocks.set(id, null);
       }
-      if (setting && (!run || run.candidate || run.controlSeen && !activityPending)) {
+      // A targeted profile switch cannot start a task. An edit fences
+      // restoration above even while the terminal event is still in flight.
+      if (switchWrite || setting && (!run || run.candidate || run.controlSeen && !activityPending)) {
         if (run && d.service === 'vacuum_set_cleaning_sequence') run.sequenceChanged = true;
         readinessRevision++;
         return;

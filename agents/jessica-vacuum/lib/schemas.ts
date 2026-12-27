@@ -20,18 +20,31 @@ export const RoomRoute = Type.Enum(['standard','intensive','deep']);
 export const WashLevel = Type.Enum(['water_saving','daily','deep']);
 const RoomProfileSchema = object({ ...SettingsSchema.properties, repeats: Type.Optional(RepeatSchema), roomRoute: Type.Optional(RoomRoute) });
 export type RoomProfile = Static<typeof RoomProfileSchema>;
+const CarpetSettings = {
+  carpetBoost: Type.Optional(Type.Boolean()), intensiveCarpet: Type.Optional(Type.Boolean()), carpetsFirst: Type.Optional(Type.Boolean()),
+};
+export const carpetKeys = Object.keys(CarpetSettings) as (keyof typeof CarpetSettings)[];
+export const ProfileSwitches = { ...CarpetSettings, maxSuction:Type.Optional(Type.Boolean()),
+  collisionAvoidance:Type.Optional(Type.Boolean()), obstacleAvoidance:Type.Optional(Type.Boolean()), mopExtend:Type.Optional(Type.Boolean()),
+  gapExtension:Type.Optional(Type.Boolean()), underFurniture:Type.Optional(Type.Boolean()) };
+export const switchKeys = Object.keys(ProfileSwitches) as (keyof typeof ProfileSwitches)[];
+export const ExtensionFrequency = Type.Enum(['standard','intelligent','high']);
+export const CleanGenius = Type.Enum(['off','routine_cleaning','deep_cleaning']);
 export const PreferencesSchema = object({
   ...RoomProfileSchema.properties, lifetime: Type.Enum(['temporary', 'persistent']),
   ordered: Type.Optional(Type.Literal(true)), route: Type.Optional(Type.Enum(['quick', 'standard'])),
+  ...ProfileSwitches, cleangenius:Type.Optional(CleanGenius), extensionFrequency:Type.Optional(ExtensionFrequency),
   washLevel: Type.Optional(WashLevel),
   wash: Type.Optional(Type.Union([object({ by: Type.Literal('room') }),
     object({ by: Type.Literal('area'), area: Type.Optional(Positive) }), object({ by: Type.Literal('time'), minutes: Type.Optional(Positive) })])),
   profiles: Type.Optional(Type.Array(object({ room: RoomReference, settings: RoomProfileSchema }), { minItems: 1 })),
 });
 export type Preferences = Static<typeof PreferencesSchema>;
+export const smartConflict = (prefs: Preferences) => prefs.cleangenius !== undefined &&
+  Object.keys(prefs).some(key => key !== 'cleangenius' && key !== 'lifetime');
 // Only semantic device fields cross the operation boundary. No service names or HA entity IDs.
 export const ProfileValue = Type.Union([Nonempty, SafeInteger, Type.Array(Positive, { minItems: 1, uniqueItems: true })]);
-export const FieldSchema = object({ key: Type.Enum(['mode','suction','wetness','route','roomRoute','repeats','sequence','washLevel','frequency','area','time']),
+export const FieldSchema = object({ key: Type.Enum(['mode','suction','wetness','route','roomRoute','repeats','sequence',...switchKeys,'cleangenius','extensionFrequency','washLevel','frequency','area','time']),
   segment: nullable(Positive), value: ProfileValue });
 export type Field = Static<typeof FieldSchema>;
 export const ProfileSchema = object({ version: Type.Literal('1'), preferences: PreferencesSchema,

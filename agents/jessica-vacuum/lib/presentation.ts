@@ -267,11 +267,24 @@ function cleaningOptions(p: Partial<Preferences>) {
   const parts: string[] = [];
   if (p.mode) parts.push({ sweeping:'בשאיבה בלבד', mopping:'בשטיפה בלבד',
     sweeping_and_mopping:'בשאיבה ושטיפה', mopping_after_sweeping:'בשאיבה ואחריה שטיפה' }[p.mode]);
-  if (p.suction) parts.push('בעוצמת שאיבה ' + { quiet:'שקטה', standard:'רגילה', strong:'חזקה', turbo:'מקסימלית' }[p.suction]);
+  if (p.suction) parts.push('בעוצמת שאיבה ' + { quiet:'שקטה', standard:'רגילה', strong:'חזקה', turbo:'טורבו' }[p.suction]);
   if (p.wetness) parts.push('ברמת רטיבות ' + p.wetness);
   if (p.route) parts.push(p.route === 'standard' ? 'במסלול רגיל' : 'במסלול מהיר');
   if (p.roomRoute) parts.push('במסלול שטיפה ' + { standard:'רגיל', intensive:'אינטנסיבי', deep:'עמוק' }[p.roomRoute]);
   if (p.repeats) parts.push(['בסבב אחד','בשני סבבים','בשלושה סבבים'][p.repeats-1]!);
+  if (p.cleangenius) parts.push({ off:'ללא CleanGenius', routine_cleaning:'עם CleanGenius בניקוי רגיל',
+    deep_cleaning:'עם CleanGenius בניקוי עמוק' }[p.cleangenius]);
+  if (p.maxSuction !== undefined) parts.push((p.maxSuction ? 'עם' : 'ללא') + ' מצב שאיבה מקסימלית');
+  if (p.collisionAvoidance) parts.push('עם מניעת התנגשויות');
+  if (p.obstacleAvoidance) parts.push('עם הימנעות ממכשולים');
+  if (p.mopExtend !== undefined) parts.push((p.mopExtend ? 'עם' : 'ללא') + ' הארכת מטלית');
+  if (p.extensionFrequency) parts.push('בתדירות הארכת מטלית ' +
+    {standard:'רגילה',intelligent:'חכמה',high:'גבוהה'}[p.extensionFrequency]);
+  if (p.gapExtension !== undefined) parts.push((p.gapExtension ? 'עם' : 'ללא') + ' שטיפת מרווחים');
+  if (p.underFurniture !== undefined) parts.push((p.underFurniture ? 'עם' : 'ללא') + ' שטיפה מתחת לרהיטים');
+  if (p.carpetsFirst !== undefined) parts.push((p.carpetsFirst ? 'עם' : 'ללא') + ' קדימות לשטיחים');
+  if (p.carpetBoost !== undefined) parts.push((p.carpetBoost ? 'עם' : 'ללא') + ' הגברת שאיבה בשטיחים');
+  if (p.intensiveCarpet !== undefined) parts.push((p.intensiveCarpet ? 'עם' : 'ללא') + ' ניקוי שטיחים אינטנסיבי');
   const wash = p.wash;
   const level = p.washLevel && { water_saving:'חסכונית במים', daily:'יומיומית', deep:'עמוקה' }[p.washLevel];
   const interval = wash && (wash.by === 'room' ? 'אחרי כל חדר' :
@@ -324,7 +337,10 @@ function cleaningStart(data: ActionData, labels: unknown) {
   if (!p) return start;
   if (p.lifetime === 'persistent') return start + ' שמרתי את ההגדרות.';
   const names = { mode:'מצב הניקוי', suction:'עוצמת השאיבה', wetness:'רמת הרטיבות', route:'מסלול הניקוי',
-    roomRoute:'מסלול השטיפה בחדר', repeats:'מספר הסבבים', sequence:'סדר החדרים', washLevel:'עוצמת שטיפת המטליות', frequency:'תדירות שטיפת המטליות',
+    roomRoute:'מסלול השטיפה בחדר', repeats:'מספר הסבבים', sequence:'סדר החדרים',
+    cleangenius:'מצב CleanGenius', maxSuction:'מצב השאיבה המקסימלית', collisionAvoidance:'מניעת ההתנגשויות', obstacleAvoidance:'ההימנעות ממכשולים',
+    mopExtend:'הארכת המטלית', extensionFrequency:'תדירות הארכת המטלית', gapExtension:'שטיפת המרווחים', underFurniture:'שטיפה מתחת לרהיטים',
+    carpetBoost:'הגברת השאיבה בשטיחים', intensiveCarpet:'ניקוי שטיחים אינטנסיבי', carpetsFirst:'קדימות לשטיחים', washLevel:'עוצמת שטיפת המטליות', frequency:'תדירות שטיפת המטליות',
     area:'תדירות שטיפת המטליות', time:'תדירות שטיפת המטליות' };
   const changed = data.profileChanges?.filter(c => c.status === 'verified') ?? [];
   if (!changed.length) return start;
@@ -397,7 +413,10 @@ export function renderJessicaStartText(value: import('./results.js').Result, roo
   }
   if (value.data && 'profileChanges' in value.data && value.data.profileChanges?.length) {
     const labels = { mode:'מצב ניקוי', suction:'עוצמת שאיבה', wetness:'רטיבות', route:'מסלול', roomRoute:'מסלול שטיפה בחדר', repeats:'חזרות',
-      sequence:'סדר חדרים', washLevel:'עוצמת שטיפת מטליות', frequency:'תדירות שטיפת מטליות', area:'שטח לשטיפה', time:'זמן לשטיפה' };
+      cleangenius:'מצב CleanGenius', maxSuction:'מצב שאיבה מקסימלית', collisionAvoidance:'מניעת התנגשויות', obstacleAvoidance:'הימנעות ממכשולים',
+      mopExtend:'הארכת מטלית', extensionFrequency:'תדירות הארכת מטלית', gapExtension:'שטיפת מרווחים', underFurniture:'שטיפה מתחת לרהיטים',
+      sequence:'סדר חדרים', carpetBoost:'הגברת שאיבה בשטיחים', intensiveCarpet:'ניקוי שטיחים אינטנסיבי', carpetsFirst:'קדימות לשטיחים',
+      washLevel:'עוצמת שטיפת מטליות', frequency:'תדירות שטיפת מטליות', area:'שטח לשטיפה', time:'זמן לשטיפה' };
     const changes = value.data.profileChanges.map(f => labels[f.key] +
       (f.segment === null ? '' : ' בחדר ' + f.segment) + ' (' + (f.status === 'verified' ? 'שינוי אומת' : 'שינוי אפשרי') + ')');
     return 'תחילת הניקוי לא אומתה. יש לבדוק את ההגדרות הבאות לפני ניסיון נוסף — ' + changes.join(', ') + '. המצב הנוכחי לא אומת.';
