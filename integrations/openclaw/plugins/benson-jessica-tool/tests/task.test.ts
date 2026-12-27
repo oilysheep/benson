@@ -222,6 +222,10 @@ test('natural cleaning requests keep exact modes, lifetimes, ranges and ordered 
   assert.throws(() => parse('Vacuum kitchen twice with strong suction, once'));
   assert.deepEqual(parse('Clean kitchen with wash every 15 minutes and save settings').preferences,
     {lifetime:'persistent',wash:{by:'time',minutes:15}});
+  for (const [label, washLevel] of Object.entries({'water-saving':'water_saving', daily:'daily', deep:'deep'}))
+    assert.deepEqual(parse('Clean kitchen with ' + label + ' mop washing').preferences, {lifetime:'temporary',washLevel});
+  assert.throws(() => parse('Clean kitchen with deep mop washing, daily mop washing'));
+  assert.throws(() => parse('Clean kitchen: deep mop washing, hallway'));
   for (const by of ['room', 'area', 'time'])
     assert.deepEqual(parse('Clean kitchen with wash by ' + by).preferences?.wash, {by});
   assert.deepEqual(parse('Clean the living room, kitchen and hallway').target,

@@ -522,7 +522,7 @@ interface ObservedCleaning {
   invalid: false | 'pause' | 'conflict'; sequenceChanged?: boolean; modeSelected?: boolean; serviceAt?: string; nativeStartAt?: string;
 }
 export const profileFields = { mode: 'cleaning_mode', suction: 'suction_level', wetness: 'wetness_level', route: 'cleaning_route', roomRoute: 'cleaning_route',
-  repeats: 'cleaning_times', frequency: 'self_clean_frequency', area: 'self_clean_area', time: 'self_clean_time' } as const;
+  repeats: 'cleaning_times', washLevel: 'mop_wash_level', frequency: 'self_clean_frequency', area: 'self_clean_area', time: 'self_clean_time' } as const;
 const roomFields = ['suction','mode','wetness','repeats','roomRoute'] as const;
 export function profileEntityId(key: keyof typeof profileFields, segment: number | null) {
   if (segment === null ? key === 'roomRoute' : !roomFields.some(field => field === key))
