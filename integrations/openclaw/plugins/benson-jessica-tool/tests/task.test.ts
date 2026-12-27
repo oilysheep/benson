@@ -513,7 +513,7 @@ function fixture() {
 for (const fault of ['none', 'forged-intent', 'foreign-source', 'foreign-caller', 'missing-caller', 'changed-source',
   'changed-caller', 'cancelled', 'retired-after-effect', 'changed-at-serialization', 'duplicate',
   'pending', 'pending-possible-effects', 'pending-multiple', 'pending-wrong-target', 'pending-v1', 'pending-null', 'pending-stale', 'pending-expired',
-  'pending-replayed', 'pending-missing-history'] as const) {
+  'pending-replayed', 'pending-missing-history', 'pending-restatement'] as const) {
   test(`Main intent entry retains original Jessica mutation custody: ${fault}`, async () => {
     const f = domainFixture(); let changed = false, effects = 0, taskLive = true;
     let retainedCompletion: (() => void) | undefined;
@@ -524,7 +524,8 @@ for (const fault of ['none', 'forged-intent', 'foreign-source', 'foreign-caller'
     const expiresAt = new Date(f.clock().getTime() + (fault === 'pending-expired' ? -1 : 600_000)).toISOString();
     const prior = validateDomainResult({ schemaVersion: 2, kind: 'benson.domain-result', domain: 'jessica-vacuum',
       domainSchemaVersion: '1', executionMode: 'agentic', operation: 'clean', outcome: { disposition: 'handled', status: 'clarification_required' },
-      facts: { verified: false, verificationScope: [], data: { question: 'Which room did you mean?', candidates: [
+      facts: { verified: false, verificationScope: [], data: { question: 'Which room did you mean?',
+        ...(fault === 'pending-restatement' ? { restate: 'target' } : {}), candidates: [
         { room: fault === 'pending-wrong-target' ? 'hallway' : 'living_room', label: 'Living room' }] } },
       evidence: { observations: [], gaps: [] }, warnings: [], failures: { domain: null, handling: null },
       effects: fault === 'pending-possible-effects' ? { status: 'possible', refs: [], details: [], reconciliation: { required: true, reason: 'UNRESOLVED_DISPATCH' } } : { status: 'none', refs: [], details: [], reconciliation: { required: false, reason: null } }, uncertainty: fault === 'pending-possible-effects' ? [{ code: 'UNRESOLVED_DISPATCH' }] : [],
@@ -559,6 +560,8 @@ for (const fault of ['none', 'forged-intent', 'foreign-source', 'foreign-caller'
           assertCurrent() { f.authority.assertCurrent(); }, assertAuthorized() { f.authority.assertCurrent(); } }),
         async run(_request, work) {
           assert.equal(work.execution.requestEpoch, 'original-input'); assert.deepEqual(work.execution.identity, f.identity);
+          if (fault === 'pending') assert.throws(() => work.pending!.assertRequest({
+            ...f.request, preferences: { lifetime: 'temporary', repeats: 2 } }), /jessica_pending_request_mismatch/);
           if (fault === 'changed-source') changed = true;
           if (fault === 'changed-caller') context.sessionId = 'replacement';
           if (fault === 'cancelled') f.abort.abort();

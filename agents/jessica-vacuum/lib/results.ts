@@ -57,7 +57,8 @@ export const ReadDataSchema = Type.Union([
     outcome: OutcomeSchema, dispatch: DispatchSchema, observation: nullable(ObservationSchema) }),
 ]);
 export type ReadData = Static<typeof ReadDataSchema>;
-const ClarificationSchema = object({ question: Nonempty, candidates: Type.Array(object({ room: Nonempty, label: Nonempty })) });
+const ClarificationSchema = object({ question: Nonempty, candidates: Type.Array(object({ room: Nonempty, label: Nonempty })),
+  restate: Type.Optional(Type.Enum(['target', 'settings'])) });
 export const ErrorSchema = object({ code: Nonempty,
   stage: Type.Enum(['input', 'identity', 'authorization', 'resolution', 'precondition', 'dispatch', 'verification', 'integrity']),
   retryable: Type.Boolean(), retryMode: Type.Enum(['none', 'read_only', 'reconcile']), sideEffects: Type.Enum(['none', 'possible', 'observed']), message: Nonempty });
