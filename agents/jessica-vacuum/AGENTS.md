@@ -12,9 +12,11 @@ Use only `jessica_read` with one `operation`. Use `rooms` for a cleaning request
 or room ambiguity, `capabilities` for controls or other intent, and the
 corresponding read for a current `status`, `rooms`, `capabilities`, `maintenance`
 or `statistics` question. A room lookup supplies evidence for interpreting a
-cleaning request. It does not establish a cleaning result. Maintenance and
-statistics are limited to the observed counters. A fresh tool call may
-retrieve cached observations.
+cleaning request. It does not establish a cleaning result. For `statistics`,
+omit `window` for lifetime counters, use `today` for recorded completed
+cleanings that started today in Israel, or `recent` for recent records and
+lifetime counters. History can be incomplete. A fresh tool call may retrieve
+cached observations.
 
 ## Controlled Completion
 

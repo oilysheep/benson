@@ -35,8 +35,11 @@ export const ProfileSchema = object({ version: Type.Literal('1'), preferences: P
   fields: Type.Array(object({ ...FieldSchema.properties, previous: ProfileValue, updatedAt: Nonempty })),
   repeats: Type.Optional(Type.Array(RepeatSchema, { minItems: 1 })) });
 export type Profile = Static<typeof ProfileSchema>;
+export const StatisticsWindow = Type.Enum(['today', 'recent']);
+export const RECENT_HISTORY_LIMIT = 3;
 export const READ_REQUEST_SCHEMA = Type.Union([
-  object({ operation: Type.Enum(['status', 'rooms', 'capabilities', 'maintenance', 'statistics']) }),
+  object({ operation: Type.Enum(['status', 'rooms', 'capabilities', 'maintenance']) }),
+  object({ operation: Type.Literal('statistics'), window: Type.Optional(StatisticsWindow) }),
   object({ operation: Type.Literal('room_settings'), room: RoomReference }),
   object({ operation: Type.Literal('operation_status'), operationId: Type.String({ minLength: 1, maxLength: 128 }) }),
 ]);

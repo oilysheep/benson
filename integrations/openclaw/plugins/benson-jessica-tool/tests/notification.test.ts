@@ -68,7 +68,8 @@ type Config = { completionAuthority?: { subject: string; sourceRef: string; noti
 type Session = { correlation: Extract<OperationCorrelation,{version:'2'}>; segment: number; dispatchedAt: string; published?: boolean; startAt?: string };
 type Fields = Record<string, unknown>;
 type ReadView = { schemaVersion: number; facts: Fields };
-type ChildReply = { read: string; report: Fields | ((view: ReadView) => unknown); extraRead?: string };
+type ChildReply = { read: string; window?: 'today'|'recent'; receiptWindow?: 'today'|'recent';
+  report: Fields | ((view: ReadView) => unknown); extraRead?: string };
 function finalReport(facts: Fields) {
   return { schemaVersion:6, kind:'domain-task', facts,
     userResponse:{state:'unavailable',reason:{code:'DOMAIN_RENDERING_REQUIRED',detail:'Render verified domain facts.'}} };
@@ -203,14 +204,17 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
       child = {agentId,runId,sessionKey,sessionId};
       const ctx = {...child,delegatedRequester:{...requesterDelegation,child},assertInvocationCurrent:assertCurrent};
       assert.equal(tools.get('jessica_execute').create(ctx),null);
-      const name = 'jessica_read', calls = [], operations = [childReply.read];
-      if (childReply.extraRead) operations.push(childReply.extraRead);
-      for (const [index,operation] of operations.entries()) {
+      const name = 'jessica_read', calls = [], requests = [{operation:childReply.read,
+        ...childReply.window ? {window:childReply.window} : {}}];
+      if (childReply.extraRead) requests.push({operation:childReply.extraRead});
+      for (const [index,request] of requests.entries()) {
         const callId = 'read-'+runId+'-'+index;
-        const value = await tools.get(name).create(ctx).execute(callId,{operation},lifetime.signal);
+        const value = await tools.get(name).create(ctx).execute(callId,request,lifetime.signal);
         calls.push({tool:{callId,name},after:{value}});
       }
-      evidence = unitToolEvidence({binding:child,preceding:calls},(_,index)=>({operation:operations[index]}));
+      const { receiptWindow } = childReply;
+      evidence = unitToolEvidence({binding:child,preceding:calls},(_,index)=>
+        receiptWindow ? { ...requests[index]!, window:receiptWindow } : requests[index]!);
       const { report } = childReply;
       if (typeof report === 'function') {
         const result = calls[0]!.after.value;
@@ -1688,6 +1692,10 @@ test('a room lookup alone, conflicting evidence or an altered final report canno
     const answer = await f.reply('bad-read-'+f.messages.length,text,'none');
     assert.match(answer.text,/לא הצלחתי לאמת את פירוש הבקשה.*לא שלחתי/);
   }
+  const delivered = f.messages.length;
+  f.child({read:'statistics',receiptWindow:'today',report:readAnswer});
+  await assert.rejects(f.reply('wrong-window','כמה הספיקה גסיקה לנקות מהבוקר?','none'),/jessica_native_read_unverified/);
+  assert.equal(f.messages.length,delivered);
   assert.deepEqual(f.dispatched,[]);
   await assert.rejects(f.lookup('device:jessica-vacuum'),/missing native state row/);
 });
@@ -1728,6 +1736,35 @@ test('private maintenance preserves device conditions and ambiguous tank evidenc
   assert.match(second.text,/מכל מים נקיים — לא מותקן, מכל מים מלוכלכים — לא ידוע/);
   assert.deepEqual(f.dispatched,[]);
   assert.equal(f.messages.length,2);
+});
+
+test('bounded statistics survive direct and semantic private responses without dispatch', async t => {
+  const f = await setup(t);
+  t.mock.timers.setTime(new Date().setUTCHours(12,0,0,0) + 86400000);
+  const timestamp = Date.now()/1000 - 600, at = new Date(timestamp*1000).toISOString();
+  f.controls.sensors = [
+    {entity_id:'sensor.jesica_cleaning_history',state:at,last_updated:iso(),attributes:{
+      [at.slice(0,16).replace('T',' ')]:{timestamp,cleaned_area:'7 m²',cleaning_time:'3 min',completed:true,private_note:'private text'}}},
+    {entity_id:'sensor.jesica_total_cleaned_area',state:'340',attributes:{},last_updated:iso()},
+  ];
+  const daily = await f.reply('daily','כמה ג׳סיקה ניקתה היום?', 'verified');
+  assert.match(daily.text,/היום.*7 מ״ר.*3 דקות.*חלקית.*30 רשומות.*ניקוי פעיל/);
+  assert.doesNotMatch(daily.text,/340|private text/);
+  const recent = await f.reply('recent','Show recent cleaning history and lifetime totals.', 'verified');
+  assert.match(recent.text,/עד 3 רשומות אחרונות.*חלקית.*עד 30 רשומות[\s\S]*הושלם.*7 מ״ר[\s\S]*סך הכול.*340 מ״ר/);
+  assert.doesNotMatch(recent.text,/private text/);
+  for (const [window,question,expected] of [['today','כמה הספיקה גסיקה לנקות מהבוקר?',daily],
+    ['recent','אפשר את הניקויים האחרונים של ג׳סיקה ואת הסיכום הכולל?',recent]] as const) {
+    f.child({read:'statistics',window,report:readAnswer});
+    assert.equal((await f.reply('semantic-'+window,question,'verified')).text,expected.text);
+    assert.deepEqual(f.taskResult.facts.verificationScope,['statistics_read']);
+  }
+  f.controls.sensors = [];
+  const empty = await f.reply('empty','How much has Jessica cleaned today?', 'verified');
+  assert.match(empty.text,/לא הצלחתי לאמת/);
+  assert.doesNotMatch(empty.text,/0 מ״ר|סך הכול|חלקית/);
+  assert.equal(f.statusReads,5);
+  assert.deepEqual(f.dispatched,[]);
 });
 
 test('private Jessica inventory reads keep map, availability and lifetime limits without dispatch', async t => {

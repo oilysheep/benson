@@ -1,7 +1,8 @@
 import { assertInvocationCurrent } from '../../../integrations/openclaw/benson-routing/core/invocation.js';
 import { createDomainCore } from './domain-core.js';
 import { DomainError } from './errors.js';
-import { projectMap, projectStatus, projectHealth, projectSensorCollection, type HaEntity } from './ha-read.js';
+import { projectMap, projectStatus, projectHealth, projectSensorCollection, projectCleaningHistory,
+  COMPLETION_HISTORY_ENTITY, type HaEntity } from './ha-read.js';
 import { validateResult, type ReadData } from './results.js';
 import { parseReadRequest, READ_OPERATIONS } from './schemas.js';
 import { plain } from '../../../integrations/openclaw/benson-routing/core/value.js';
@@ -10,7 +11,7 @@ import type { OperationState } from './operation-state.js';
 import { authorize, loadPolicy } from './policy.js';
 export interface JessicaReadSource {
   readState(authority: InvocationAuthority): Promise<{ state: HaEntity; observedAt: string }>;
-  readSensors(authority: InvocationAuthority): Promise<ReadonlyMap<string, HaEntity>>;
+  readSensors(authority: InvocationAuthority, includeHistory?: boolean): Promise<ReadonlyMap<string, HaEntity>>;
 }
 export function createJessicaReader({ registryConfig, policyConfig, source, operationState, clock = () => new Date() }:
   { registryConfig: unknown; policyConfig: unknown; source: JessicaReadSource; operationState?: OperationState; clock?: () => Date }) {
@@ -42,10 +43,13 @@ export function createJessicaReader({ registryConfig, policyConfig, source, oper
           data = { kind: 'capabilities', observedAt: clock().toISOString(), sourceUpdatedAt: null, freshness: 'fresh', capabilities: plan.capabilityInventory ?? [], inventoryScope: 'accepted_registry_only', liveAvailability: 'not_checked' }; break;
         }
         case 'maintenance': case 'statistics': {
-          const sensors = await source.readSensors(authority); current(); const observedAt = clock().toISOString();
-          const collection = projectSensorCollection(sensors, request.operation, observedAt);
+          const window = request.operation === 'statistics' ? request.window : undefined;
+          const sensors = await source.readSensors(authority, !!window); current(); const observedAt = clock().toISOString();
+          const collection = window === 'today' ? [] : projectSensorCollection(sensors, request.operation, observedAt);
           data = request.operation === 'maintenance' ? { kind: 'maintenance', observedAt, sourceUpdatedAt: null, freshness: 'fresh', items: collection } :
-            { kind: 'statistics', observedAt, sourceUpdatedAt: null, freshness: 'fresh', metrics: collection }; break;
+            { kind: 'statistics', observedAt, freshness: 'fresh', metrics: collection, ...window
+              ? { sourceKind: 'ha_cached_entity', ...projectCleaningHistory(sensors.get(COMPLETION_HISTORY_ENTITY), window, observedAt) }
+              : { sourceUpdatedAt: null } }; break;
         }
         case 'operation_status': {
           if (!operationState) throw new DomainError('READ_UNAVAILABLE', 'verification', 'Native operation store is unavailable');

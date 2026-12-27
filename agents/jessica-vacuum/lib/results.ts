@@ -1,9 +1,9 @@
 import { isDeepStrictEqual } from 'node:util';
 import Type, { type Static } from 'typebox';
-import { object, nullable, decode } from '../../../integrations/openclaw/benson-routing/core/value.js';
+import { object, nullable, decode, plain } from '../../../integrations/openclaw/benson-routing/core/value.js';
 import { deny } from './errors.js';
 import { Nonempty, Positive, SafeInteger, SuctionSchema, ModeSchema, SettingsSchema, CapabilitySchema,
-  PreferencesSchema, ProfileSchema, FieldSchema, EXECUTE_OPERATIONS, READ_OPERATIONS } from './schemas.js';
+  PreferencesSchema, ProfileSchema, FieldSchema, EXECUTE_OPERATIONS, READ_OPERATIONS, StatisticsWindow, RECENT_HISTORY_LIMIT } from './schemas.js';
 import { validCapability } from './registry.js';
 
 export const OutcomeSchema = Type.Enum(['not_sent', 'accepted', 'preparing', 'started', 'paused', 'stopped', 'returning', 'docked', 'completed', 'unknown']);
@@ -32,6 +32,17 @@ const EvidenceBase = { observedAt: Nonempty, sourceUpdatedAt: nullable(Nonempty)
 const StatusBase = { kind: Type.Literal('status'), ...EvidenceBase, state: Nonempty,
   batteryLevel: nullable(Type.Integer({ minimum: 0, maximum: 100 })), activeSegments: nullable(Type.Array(Positive)), currentSegment: nullable(Positive) };
 const CapabilitiesBase = { kind: Type.Literal('capabilities'), ...EvidenceBase, capabilities: Type.Array(CapabilitySchema) };
+const Quantity = Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER });
+const StatisticsBase = { kind: Type.Literal('statistics'), ...EvidenceBase, metrics: Type.Array(ReadItemSchema) };
+const HistorySchema = Type.Union([
+  object({ window: StatisticsWindow, coverage: Type.Literal('unavailable') }),
+  object({ window: Type.Literal('today'), coverage: Type.Literal('partial'),
+    completed: Positive, areaM2: Quantity, minutes: Quantity }),
+  object({ window: Type.Literal('recent'), coverage: Type.Literal('partial'),
+    entries: Type.Array(object({ startedAt: Nonempty, completed: nullable(Type.Boolean()),
+      areaM2: nullable(Quantity), minutes: nullable(Quantity) }), { minItems: 1, maxItems: RECENT_HISTORY_LIMIT }) }),
+]);
+export type HistorySummary = Static<typeof HistorySchema>;
 export const ReadDataSchema = Type.Union([
   object(StatusBase), object({ ...StatusBase, sourceKind: Type.Literal('ha_cached_entity'),
     locationMeaning: Type.Enum(['map_localization', 'reported_current_segment']), health: Type.Array(ReadItemSchema) }),
@@ -39,7 +50,7 @@ export const ReadDataSchema = Type.Union([
     rooms: Type.Array(object({ slug: Nonempty, label: Nonempty, segmentId: SafeInteger, enabled: Type.Boolean() })) }),
   object(CapabilitiesBase), object({ ...CapabilitiesBase, inventoryScope: Type.Literal('accepted_registry_only'), liveAvailability: Type.Literal('not_checked') }),
   object({ kind: Type.Literal('maintenance'), ...EvidenceBase, items: Type.Array(ReadItemSchema) }),
-  object({ kind: Type.Literal('statistics'), ...EvidenceBase, metrics: Type.Array(ReadItemSchema) }),
+  object(StatisticsBase), object({ ...StatisticsBase, sourceKind: Type.Literal('ha_cached_entity'), history: HistorySchema }),
   object({ kind: Type.Literal('room_settings'), ...EvidenceBase, room: Nonempty,
     suction: nullable(SuctionSchema), mode: nullable(ModeSchema), wetness: nullable(SafeInteger) }),
   object({ kind: Type.Literal('operation_status'), ...EvidenceBase, operationId: Nonempty,
@@ -57,6 +68,14 @@ export const ResultSchema = object({ schemaVersion: Type.Literal('1'), status: T
   pendingContext: nullable(object({ version: Type.Literal('1'),
     clarificationId: Type.String({ pattern: '^[A-Za-z0-9_-]{1,64}$' }), expiresAt: Nonempty })) });
 export type Result = Static<typeof ResultSchema>;
+// A lifetime read and a history read share an operation, but cannot settle each other's request.
+export function matchesJessicaRequest(request: { operation: string; window?: string },
+  result: { operation: string | null; data: unknown }) {
+  if (request.operation !== result.operation) return false;
+  if (request.operation !== 'statistics' || result.data === null) return true;
+  const history = plain(result.data) && result.data.history;
+  return request.window === (plain(history) ? history.window : undefined);
+}
 const PlanEvidenceSchema = Type.Object({ controlOf: Type.Optional(Nonempty), profile: Type.Optional(ProfileSchema), operation: Type.Enum(EXECUTE_OPERATIONS),
   rooms: Type.Array(Type.Object({ slug: Nonempty, segmentId: Type.Optional(Positive) })), settings: nullable(SettingsSchema),
   roomTaskSignal: Type.Optional(Type.Boolean()), targetKind: Type.Optional(nullable(Type.Enum(['rooms', 'home']))),
@@ -82,6 +101,12 @@ function assertRead(data: ReadData): void {
     data.kind === 'status' && 'health' in data ? data.health : [];
   if (!assertReadItems(collection, data.observedAt) || (data.kind === 'capabilities' && !data.capabilities.every(validCapability))) deny('INVALID_RESULT', 'integrity', 'Read collection is invalid');
   if (data.kind === 'operation_status' && data.observation) assertObservation(data.observation);
+  if (data.kind === 'statistics' && 'history' in data && data.history.coverage === 'partial') {
+    const history = data.history, updated = data.sourceUpdatedAt;
+    if (!updated || history.window === 'recent' && history.entries.some((entry, i) =>
+      !validBefore(entry.startedAt, updated) || i > 0 && Date.parse(entry.startedAt) >= Date.parse(history.entries[i - 1]!.startedAt)))
+      deny('INVALID_RESULT', 'integrity', 'Invalid history evidence');
+  }
 }
 function assertActionSuccess(result: Result, data: ActionData, expected: unknown, now: Date): void {
   let plan;

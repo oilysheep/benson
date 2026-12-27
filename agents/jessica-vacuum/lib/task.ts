@@ -15,9 +15,9 @@ import { readDomainFactsData, withDomainPending, validateDomainResultEnvelope } 
 import { createNoRunDomainResult, NATIVE_READ_OUTCOME_VERSION, RESPONSE_CONTRACT_VERSION } from '../../../integrations/openclaw/benson-routing/core/envelope.js';
 import { controlReadResponse, controlActionResponse, controlNotificationResponse } from '../../../integrations/openclaw/benson-routing/core/response-control.js';
 import { renderJessicaReadText, renderJessicaStartText, renderJessicaCompletionText, renderJessicaWarning, renderRoomQuestion, interpretationUnavailable, previousRequestUnavailable, startRoomLabels } from './presentation.js';
-import { validateResult, type Observation, type Result } from './results.js';
+import { matchesJessicaRequest, validateResult, type Observation, type Result } from './results.js';
 import { changedFields } from './verification.js';
-import { IdentitySchema, parseExecuteRequest, type Preferences, type RoomProfile, type ExecuteRequest } from './schemas.js';
+import { IdentitySchema, parseExecuteRequest, type Preferences, type RoomProfile, type ExecuteRequest, type ReadRequest } from './schemas.js';
 import type { InvocationAuthority } from './ports.js';
 import { loadPolicy, authorize } from './policy.js';
 import { assertRosterPolicyAgreement, resolveTrustedIdentity, type FamilyRoutes } from './identity.js';
@@ -31,16 +31,20 @@ export const JESSICA_TASK_SCHEMA = object({ operation: Type.Literal('status') })
 
 // Complete, current-only questions about an existing read. A compound request,
 // time window or follow-up still needs its original interpretation path.
-export function jessicaCurrentRead(text: string) {
+export function jessicaCurrentRead(text: string): ReadRequest | null {
   const input = text.trim().toLowerCase().replace(/\s+/gu,' ').replace(/[.?]$/u,'')
     .replace(/ג['׳]?סיקה/gu,'jessica');
   if (/^(?:מה (?:הסטטוס|המצב) של jessica|מה מצב(?:ה של)? jessica|כמה סוללה (?:יש|נשארה) לjessica)$/u.test(input) ||
-      /^(?:(?:what is |what's )?jessica(?:['’]s)? status|how much battery is left)$/u.test(input)) return 'status';
-  if (/^(?:(?:which|what) rooms can jessica clean|(?:אילו|איזה) חדרים jessica יכולה לנקות|רשימת החדרים של jessica)$/u.test(input)) return 'rooms';
-  if (/^(?:what can jessica do|מה jessica (?:יכולה לעשות|יודעת לעשות))$/u.test(input)) return 'capabilities';
+      /^(?:(?:what is |what's )?jessica(?:['’]s)? status|how much battery is left)$/u.test(input)) return { operation: 'status' };
+  if (/^(?:(?:which|what) rooms can jessica clean|(?:אילו|איזה) חדרים jessica יכולה לנקות|רשימת החדרים של jessica)$/u.test(input)) return { operation: 'rooms' };
+  if (/^(?:what can jessica do|מה jessica (?:יכולה לעשות|יודעת לעשות))$/u.test(input)) return { operation: 'capabilities' };
   if (/^(?:how much life is left on the (?:filter|main brush|side brush)|show brush and sensor life|is the (?:clean[- ]water tank|dust bag) installed)$/u.test(input) ||
-      /^(?:(?:show )?jessica maintenance|מצב התחזוקה של jessica|מה מצב (?:המסנן|הפילטר|המברשות|שקית האבק|מכל המים) של jessica)$/u.test(input)) return 'maintenance';
-  if (/^(?:(?:show )?(?:jessica )?(?:lifetime (?:cleaning )?totals|cleaning statistics)|סטטיסטיקות (?:הניקוי )?של jessica)$/u.test(input)) return 'statistics';
+      /^(?:(?:show )?jessica maintenance|מצב התחזוקה של jessica|מה מצב (?:המסנן|הפילטר|המברשות|שקית האבק|מכל המים) של jessica)$/u.test(input)) return { operation: 'maintenance' };
+  if (/^(?:how much (?:has jessica cleaned|did jessica clean) today|כמה (?:שטח |זמן )?jessica ניקתה היום)$/u.test(input))
+    return { operation: 'statistics', window: 'today' };
+  if (/^(?:(?:show )?recent cleaning history(?: and lifetime totals)?|היסטוריית הניקוי של jessica(?: וסך הכול)?)$/u.test(input))
+    return { operation: 'statistics', window: 'recent' };
+  if (/^(?:(?:show )?(?:jessica )?(?:lifetime (?:cleaning )?totals|cleaning statistics)|סטטיסטיקות (?:הניקוי )?של jessica)$/u.test(input)) return { operation: 'statistics' };
   return null;
 }
 
@@ -311,7 +315,7 @@ function resolveJessicaMeaning(result: AnyDomainResult, witness: Result, source:
 export function selectJessicaMode(task: TaskEnvelope, config: unknown) {
   if (task.version === 1 && config !== undefined) {
     const read = jessicaCurrentRead(task.request);
-    if (read) return { kind: 'read', read } as const;
+    if (read) return { kind: 'read', read: read.operation } as const;
     if (isJessicaRoomActionRequest(task.request)) {
       const action = selectAction(loadRegistry(config), task.request);
       if (!('rejection' in action) || ['ROOM_DISABLED', 'DUPLICATE_ROOM', 'SETTING_UNSUPPORTED'].includes(action.rejection.error!.code))
@@ -431,7 +435,7 @@ export async function executeJessicaRoomTask(raw: unknown, deps: {
   };
   if (readOperation) {
     if (!deps.readInvocation) fail('jessica_read_invocation_required');
-    const result = await executeRead(deps.readInvocation.callId, { operation: readOperation }, { identity, clock,
+    const result = await executeRead(deps.readInvocation.callId, readOperation, { identity, clock,
       read: deps.readInvocation.read, authority: { signal: deps.authority.signal, assertCurrent: current } });
     deps.retainResult?.(retained);
     return result;
@@ -1025,13 +1029,13 @@ type ReadSource = string | { controller: SourceAdmissionController<NativeDispatc
 export async function executeJessicaStatusTask(source: ReadSource, raw: unknown, deps: ReadDependencies) {
   return executeRead(source, decode(JESSICA_TASK_SCHEMA, raw, 'jessica_task_intent_invalid'), deps);
 }
-async function executeRead(source: ReadSource, raw: {operation: NonNullable<ReturnType<typeof jessicaCurrentRead>>},
+async function executeRead(source: ReadSource, raw: ReadRequest,
   { identity, authority, read, clock = () => new Date() }: ReadDependencies) {
   const trusted = decode(IdentitySchema, identity, 'jessica_task_identity_invalid');
   const controller: SourceAdmissionController = typeof source === 'string' ? createSourceAdmissionController({ invocation: { callId: source, domain: 'jessica-vacuum', subject: trusted.senderId }, now: () => clock().getTime(),
     assertCurrent() { authority.signal.throwIfAborted(); assertInvocationCurrent(authority); }, assertDomainOutcome(outcome) {
       const facts = validateResult(outcome.evidence.facts, null, clock());
-      if (facts.operation !== raw.operation || outcome.disposition !== (facts.status === 'success' ? 'handled' : 'failed') ||
+      if (!matchesJessicaRequest(raw, facts) || outcome.disposition !== (facts.status === 'success' ? 'handled' : 'failed') ||
         outcome.evidence.observedAt !== (facts.data && 'observedAt' in facts.data ? facts.data.observedAt : null)) throw new Error('jessica_task_evidence_mismatch');
     } }) : source.controller;
   const admission = typeof source === 'string' ? controller.admit({ schemaVersion: NATIVE_READ_ADMISSION_VERSION, kind: 'benson.source-input', domain: 'jessica-vacuum', scope: 'read', request: JSON.stringify(raw) }) : source.admission;
@@ -1040,7 +1044,7 @@ async function executeRead(source: ReadSource, raw: {operation: NonNullable<Retu
   controller.assertCurrent(admission);
   authority.signal.throwIfAborted(); assertInvocationCurrent(authority);
   const facts = await read(raw, trusted, { signal: authority.signal, assertCurrent: () => controller.assertCurrent(admission) });
-  if (facts.operation !== raw.operation) fail('jessica_task_evidence_mismatch');
+  if (!matchesJessicaRequest(raw, facts)) fail('jessica_task_evidence_mismatch');
   const data = facts.data && 'kind' in facts.data && facts.data.kind === raw.operation ? facts.data : null;
   const correlation = admission.schemaVersion === 3 ? { schemaVersion: 3 as const,
     admission: { authorityKind: admission.authority.kind, requestId: admission.requestId, domain: admission.domain, subject: admission.authority.subject } } :

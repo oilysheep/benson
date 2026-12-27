@@ -13,7 +13,7 @@ import { createHaReader, createHaTransport } from '../../../../../agents/jessica
 import { authorize, authorizeSubject, loadPolicy } from '../../../../../agents/jessica-vacuum/lib/policy.js';
 import { resolveTrustedIdentity } from '../../../../../agents/jessica-vacuum/lib/identity.js';
 import { IdentitySchema, parseReadRequest } from '../../../../../agents/jessica-vacuum/lib/schemas.js';
-import { ResultSchema } from '../../../../../agents/jessica-vacuum/lib/results.js';
+import { matchesJessicaRequest, ResultSchema } from '../../../../../agents/jessica-vacuum/lib/results.js';
 import { createJessicaExecutor } from '../../../../../agents/jessica-vacuum/lib/executor.js';
 import { CLEAN_START_WINDOW_MS } from '../../../../../agents/jessica-vacuum/lib/verification.js';
 import { createJessicaCompositeSource } from '../../../../../agents/jessica-vacuum/lib/ha-read.js';
@@ -273,7 +273,7 @@ export function createJessicaToolEntry({ deviceFor = scope => createHaDevice(cre
           // freshness once. Retained evidence stays bound to the sealed bytes.
           const value = decode(ResultSchema, receiptDomainValue(receipt), 'jessica_native_read_unverified');
           if (!['status','rooms','capabilities','maintenance','statistics'].includes(request.operation) ||
-            value.operation !== request.operation || value.pendingContext !== null ||
+            !matchesJessicaRequest(request, value) || value.pendingContext !== null ||
             (value.error && value.error.sideEffects !== 'none')) throw new Error('jessica_native_read_unverified');
           return value;
         } } }) : undefined;

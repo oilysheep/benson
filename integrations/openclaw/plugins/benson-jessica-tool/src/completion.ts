@@ -1,7 +1,7 @@
 import { JessicaMeaningSchema, type JessicaMeaning } from '../../../../../agents/jessica-vacuum/lib/task.js';
 import Type from 'typebox';
 import { parseReadRequest, parseExecuteRequest, EXECUTE_OPERATIONS } from '../../../../../agents/jessica-vacuum/lib/schemas.js';
-import { validateResult, type Result } from '../../../../../agents/jessica-vacuum/lib/results.js';
+import { matchesJessicaRequest, validateResult, type Result } from '../../../../../agents/jessica-vacuum/lib/results.js';
 import type { Facts } from '../../../benson-routing/core/contracts.js';
 import type { CurrentRequestProjection } from '../../../benson-routing/core/conversation-context.js';
 import { isDeepStrictEqual as same } from 'node:util';
@@ -175,7 +175,7 @@ export function normalizeJessicaCompletion(input: Omit<NativeDomainCompletionInp
     const request = tool.name === 'jessica_read' ? parseReadRequest(receipt.executionArgs) : parseExecuteRequest(receipt.executionArgs);
     if (observed.status !== 'success' && facts.status === 'success') fail('jessica_domain_outcome_omitted');
     if (observed.warnings.some(warning => !facts.warnings.some(retained => same(boundedCopy(warning), boundedCopy(retained))))) fail('jessica_domain_warning_omitted');
-    if (request.operation !== observed.operation) fail('jessica_native_arguments_mismatch');
+    if (!matchesJessicaRequest(request, observed)) fail('jessica_native_arguments_mismatch');
     if (tool.name === 'jessica_read' && input.validateTool) assertion(input.validateTool(tool, receipt), 'jessica_read_evidence_async');
     if (tool.name === 'jessica_execute') {
       if (!input.validateTool) fail('jessica_operation_evidence_missing');
