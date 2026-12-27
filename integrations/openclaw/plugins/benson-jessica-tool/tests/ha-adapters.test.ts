@@ -42,6 +42,9 @@ test('HA status and maintenance retain typed values, source time and unavailable
   assert.ok('locationMeaning' in status);
   assert.equal(status.locationMeaning, 'map_localization');
   assert.equal(status.sourceUpdatedAt, old);
+  // b24 publishes zero when it has no current room. Preserve the action fence.
+  const unknown = { ...vacuum, attributes: { ...vacuum.attributes, current_segment: 0 } };
+  assert.throws(() => projectStatus(unknown, observedAt), { code: 'READ_INVALID' });
   assert.throws(() => projectStatus({ ...vacuum, last_updated: future }, observedAt), { code: 'READ_INVALID' });
 
   const filter = { entity_id: 'sensor.jesica_filter_left', state: '16', attributes: {}, last_updated: old };

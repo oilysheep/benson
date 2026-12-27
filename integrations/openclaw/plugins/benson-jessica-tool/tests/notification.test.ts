@@ -69,6 +69,7 @@ type Session = { correlation: Extract<OperationCorrelation,{version:'2'}>; segme
 type Fields = Record<string, unknown>;
 type ReadView = { schemaVersion: number; facts: Fields };
 type ChildReply = { read: string; window?: 'today'|'recent'; receiptWindow?: 'today'|'recent';
+  detail?: 'location'|'map'|'backups'|'schedules'; receiptDetail?: 'location'|'map';
   report: Fields | ((view: ReadView) => unknown); extraRead?: string };
 function finalReport(facts: Fields) {
   return { schemaVersion:6, kind:'domain-task', facts,
@@ -205,16 +206,17 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
       const ctx = {...child,delegatedRequester:{...requesterDelegation,child},assertInvocationCurrent:assertCurrent};
       assert.equal(tools.get('jessica_execute').create(ctx),null);
       const name = 'jessica_read', calls = [], requests = [{operation:childReply.read,
-        ...childReply.window ? {window:childReply.window} : {}}];
+        ...childReply.window ? {window:childReply.window} : {},
+        ...childReply.detail ? {detail:childReply.detail} : {}}];
       if (childReply.extraRead) requests.push({operation:childReply.extraRead});
       for (const [index,request] of requests.entries()) {
         const callId = 'read-'+runId+'-'+index;
         const value = await tools.get(name).create(ctx).execute(callId,request,lifetime.signal);
         calls.push({tool:{callId,name},after:{value}});
       }
-      const { receiptWindow } = childReply;
-      evidence = unitToolEvidence({binding:child,preceding:calls},(_,index)=>
-        receiptWindow ? { ...requests[index]!, window:receiptWindow } : requests[index]!);
+      const { receiptWindow, receiptDetail } = childReply;
+      evidence = unitToolEvidence({binding:child,preceding:calls},(_,index)=>({
+        ...requests[index]!, ...receiptWindow ? {window:receiptWindow} : {}, ...receiptDetail ? {detail:receiptDetail} : {} }));
       const { report } = childReply;
       if (typeof report === 'function') {
         const result = calls[0]!.after.value;
@@ -1791,6 +1793,45 @@ test('bounded statistics survive direct and semantic private responses without d
   assert.doesNotMatch(empty.text,/0 מ״ר|סך הכול|חלקית/);
   assert.equal(f.statusReads,5);
   assert.deepEqual(f.dispatched,[]);
+});
+
+test('private Jessica location and map reads bind the requested detail through completion without dispatch', async t => {
+  const f = await setup(t);
+  f.controls.dockFields = {...profileFixture().attrs,current_segment:0,battery:100};
+  const selected = await f.reply('selected-map','איזו מפה נבחרה לג׳סיקה?', 'verified');
+  assert.match(selected.text,/המפה.*הבית.*Home Assistant/);
+  assert.equal(f.runs.length,0);
+  f.child({read:'rooms',detail:'location',report:readAnswer});
+  const position = await f.reply('locate','איפה נמצאת גסיקה כרגע?', 'verified');
+  assert.match(position.text,/עמדת הטעינה.*Home Assistant/);
+  assert.deepEqual(f.taskResult.facts.verificationScope,['rooms_read']);
+  assert.equal(f.runs.length,1);
+  f.child({read:'rooms',detail:'map',receiptDetail:'location',report:readAnswer});
+  await assert.rejects(f.reply('wrong-detail','מה המפה שבשימוש אצל גסיקה?', 'none'),/jessica_native_read_unverified/);
+  assert.equal(f.messages.length,2);
+  assert.deepEqual(f.dispatched,[]);
+  await assert.rejects(f.lookup('device:jessica-vacuum'),/missing native state row/);
+});
+
+test('private Jessica schedule and backup reads bind the reported detail through completion without dispatch', async t => {
+  const f = await setup(t);
+  f.controls.dockFields = { ...profileFixture().attrs, current_segment: 0, battery: 100,
+    schedule: [{ time:'07:00', enabled:true, once:false, invalid:false }],
+    maps: [{ id:1, name:'הבית', recovery_map:['12/16/26 07:00:00: Map1 (Backup)'] }] };
+  assert.match((await f.reply('schedules','אילו תזמוני ניקוי שמורים אצל ג׳סיקה?', 'verified')).text,/07:00.*פעיל.*חלקית/);
+  assert.match((await f.reply('backups','אילו גיבויים יש למפה של ג׳סיקה?', 'verified')).text,/גיבוי.*לא אומתה/);
+  assert.equal(f.runs.length,0);
+  const question = 'מה כבר מתוזמן לנקיון אצל גסיקה?';
+  f.child({ ...proposal('status','status','read',['directive',question]), detail:'schedules' });
+  assert.match((await f.reply('jobs',question, 'verified')).text,/07:00.*פעיל.*חלקית/);
+  assert.deepEqual(f.taskResult.facts.verificationScope,['status_read']);
+  f.child({read:'rooms',detail:'backups',report:readAnswer});
+  assert.match((await f.reply('recovery','יש לגסיקה גרסאות שמורות של המפה?', 'verified')).text,/גיבוי.*לא אומתה/);
+  assert.deepEqual(f.taskResult.facts.verificationScope,['rooms_read']);
+  assert.equal(f.runs.length,2);
+  assert.equal(f.messages.length,4);
+  assert.deepEqual(f.dispatched,[]);
+  await assert.rejects(f.lookup('device:jessica-vacuum'),/missing native state row/);
 });
 
 test('private Jessica inventory reads keep map, availability and lifetime limits without dispatch', async t => {

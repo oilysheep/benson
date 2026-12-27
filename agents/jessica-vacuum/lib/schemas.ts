@@ -37,8 +37,14 @@ export const ProfileSchema = object({ version: Type.Literal('1'), preferences: P
 export type Profile = Static<typeof ProfileSchema>;
 export const StatisticsWindow = Type.Enum(['today', 'recent']);
 export const RECENT_HISTORY_LIMIT = 3;
+export const DEVICE_LIST_LIMIT = 10;
+export const ScheduleEntry = object({ time: Type.String({ pattern: '^(?:[01][0-9]|2[0-3]):[0-5][0-9]$' }),
+  enabled: Type.Boolean(), invalid: Type.Boolean(), once: Type.Boolean() });
+export const RecoveryKinds = ['Backup', 'Edited', 'Original'] as const;
 export const READ_REQUEST_SCHEMA = Type.Union([
-  object({ operation: Type.Enum(['status', 'rooms', 'capabilities', 'maintenance']) }),
+  object({ operation: Type.Enum(['capabilities', 'maintenance']) }),
+  object({ operation: Type.Literal('status'), detail: Type.Optional(Type.Literal('schedules')) }),
+  object({ operation: Type.Literal('rooms'), detail: Type.Optional(Type.Enum(['map', 'location', 'backups'])) }),
   object({ operation: Type.Literal('statistics'), window: Type.Optional(StatisticsWindow) }),
   object({ operation: Type.Literal('room_settings'), room: RoomReference }),
   object({ operation: Type.Literal('operation_status'), operationId: Type.String({ minLength: 1, maxLength: 128 }) }),

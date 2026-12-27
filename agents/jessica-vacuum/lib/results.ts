@@ -3,7 +3,8 @@ import Type, { type Static } from 'typebox';
 import { object, nullable, decode, plain } from '../../../integrations/openclaw/benson-routing/core/value.js';
 import { deny } from './errors.js';
 import { Nonempty, Positive, SafeInteger, SuctionSchema, ModeSchema, SettingsSchema, CapabilitySchema,
-  PreferencesSchema, ProfileSchema, FieldSchema, EXECUTE_OPERATIONS, READ_OPERATIONS, StatisticsWindow, RECENT_HISTORY_LIMIT } from './schemas.js';
+  PreferencesSchema, ProfileSchema, FieldSchema, EXECUTE_OPERATIONS, READ_OPERATIONS, StatisticsWindow, RECENT_HISTORY_LIMIT,
+  ScheduleEntry, RecoveryKinds, DEVICE_LIST_LIMIT } from './schemas.js';
 import { validCapability } from './registry.js';
 
 export const OutcomeSchema = Type.Enum(['not_sent', 'accepted', 'preparing', 'started', 'paused', 'stopped', 'returning', 'docked', 'completed', 'unknown']);
@@ -45,8 +46,13 @@ const HistorySchema = Type.Union([
 export type HistorySummary = Static<typeof HistorySchema>;
 export const ReadDataSchema = Type.Union([
   object(StatusBase), object({ ...StatusBase, sourceKind: Type.Literal('ha_cached_entity'),
-    locationMeaning: Type.Enum(['map_localization', 'reported_current_segment']), health: Type.Array(ReadItemSchema) }),
+    locationMeaning: Type.Enum(['map_localization', 'reported_current_segment']), health: Type.Array(ReadItemSchema),
+    detail: Type.Optional(object({ kind: Type.Literal('schedules'),
+      entries: nullable(Type.Array(ScheduleEntry, { maxItems: DEVICE_LIST_LIMIT })) })) }),
   object({ kind: Type.Literal('rooms'), ...EvidenceBase, mapFingerprint: Type.String({ pattern: '^[a-f0-9]{64}$' }),
+    detail: Type.Optional(Type.Union([object({ kind: Type.Literal('map'), id: Positive, name: Nonempty }),
+      object({ kind: Type.Literal('backups'), entries: nullable(Type.Array(Type.Enum([...RecoveryKinds]), { maxItems: DEVICE_LIST_LIMIT })) }),
+      object({ kind: Type.Literal('location'), position: nullable(Type.Union([Type.Literal('dock'), Positive])) })])),
     rooms: Type.Array(object({ slug: Nonempty, label: Nonempty, segmentId: SafeInteger, enabled: Type.Boolean() })) }),
   object(CapabilitiesBase), object({ ...CapabilitiesBase, inventoryScope: Type.Literal('accepted_registry_only'), liveAvailability: Type.Literal('not_checked') }),
   object({ kind: Type.Literal('maintenance'), ...EvidenceBase, items: Type.Array(ReadItemSchema) }),
@@ -69,11 +75,16 @@ export const ResultSchema = object({ schemaVersion: Type.Literal('1'), status: T
   pendingContext: nullable(object({ version: Type.Literal('1'),
     clarificationId: Type.String({ pattern: '^[A-Za-z0-9_-]{1,64}$' }), expiresAt: Nonempty })) });
 export type Result = Static<typeof ResultSchema>;
-// A lifetime read and a history read share an operation, but cannot settle each other's request.
-export function matchesJessicaRequest(request: { operation: string; window?: string },
+// A receipt must cover the requested detail, even when reads share an operation.
+export function matchesJessicaRequest(request: { operation: string; window?: string; detail?: string },
   result: { operation: string | null; data: unknown }) {
   if (request.operation !== result.operation) return false;
-  if (request.operation !== 'statistics' || result.data === null) return true;
+  if (result.data === null) return true;
+  if (request.operation === 'rooms' || request.operation === 'status') {
+    const detail = plain(result.data) && result.data.detail;
+    return request.detail === (plain(detail) ? detail.kind : undefined);
+  }
+  if (request.operation !== 'statistics') return true;
   const history = plain(result.data) && result.data.history;
   return request.window === (plain(history) ? history.window : undefined);
 }
