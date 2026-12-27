@@ -4,7 +4,8 @@ import Type, { type Static } from 'typebox';
 import { decode, object, plain, fail, freeze, timestamp } from '../../../integrations/openclaw/benson-routing/core/value.js';
 import { assertFreshMap, type Registry } from './registry.js';
 import { changedFields, CLEAN_START_WINDOW_MS } from './verification.js';
-import { MapSchema, Positive, SafeInteger, Nonempty, ShortcutTaskSchema, RECENT_HISTORY_LIMIT, type MapEvidence } from './schemas.js';
+import { MapSchema, Positive, SafeInteger, Nonempty, ShortcutTaskSchema, RECENT_HISTORY_LIMIT, type MapEvidence,
+  ScheduleEntry, RecoveryKinds, DEVICE_LIST_LIMIT } from './schemas.js';
 import { deny } from './errors.js';
 import type { HistorySummary, Observation, ReadData, ReadItem } from './results.js';
 
@@ -158,15 +159,69 @@ export function projectMap(raw: unknown, observedAt: string): MapEvidence {
   } catch { return deny('INVALID_MAP', 'precondition', 'Selected Home Assistant map is unavailable'); }
 }
 const StatusAttributes = Type.Object({ battery: Type.Optional(Type.Union([Type.Null(), Type.Integer({ minimum: 0, maximum: 100 })])),
-  active_segments: Type.Optional(Type.Union([Type.Null(), Type.Array(Positive)])), current_segment: Type.Optional(Type.Union([Type.Null(), Positive])) });
-export function projectStatus(raw: unknown, observedAt: string): Extract<ReadData, { kind: 'status' }> {
+  active_segments: Type.Optional(Type.Union([Type.Null(), Type.Array(Positive)])), current_segment: Type.Optional(Type.Union([Type.Null(), Type.Literal(0), Positive])) });
+export function projectStatus(raw: unknown, observedAt: string, purpose: 'read' | 'action' = 'action'): Extract<ReadData, { kind: 'status'; sourceKind: 'ha_cached_entity' }> {
   try {
     const state = decode(HaEntitySchema, raw, 'ha_entity_invalid'), attrs = decode(StatusAttributes, state.attributes, 'ha_status_invalid');
+    // Dreame reports zero when it cannot localize. Preserve the stricter action snapshot.
+    if (attrs.current_segment === 0 && purpose !== 'read') throw new Error('missing action location');
     if (state.last_updated !== undefined && (!Number.isFinite(Date.parse(state.last_updated)) || Date.parse(state.last_updated) > Date.parse(observedAt))) throw new Error('invalid timestamp');
     return { kind: 'status', observedAt, sourceUpdatedAt: state.last_updated ?? null, freshness: 'fresh', state: state.state,
-      batteryLevel: attrs.battery ?? null, activeSegments: attrs.active_segments ?? null, currentSegment: attrs.current_segment ?? null,
+      batteryLevel: attrs.battery ?? null, activeSegments: attrs.active_segments ?? null, currentSegment: attrs.current_segment || null,
       sourceKind: 'ha_cached_entity', locationMeaning: state.state === 'docked' ? 'map_localization' : 'reported_current_segment', health: [] };
   } catch { return deny('READ_INVALID', 'verification', 'Home Assistant status values are invalid'); }
+}
+
+export function requireReportedState(state: HaEntity) {
+  if (!state.last_updated || !['idle', 'cleaning', 'returning', 'paused', 'docked', 'stopped', 'error'].includes(state.state))
+    deny('READ_UNAVAILABLE', 'verification', 'Device metadata is unavailable');
+}
+
+/** An empty cached schedule is not proof that no device jobs exist. */
+export function projectSchedules(state: HaEntity) {
+  requireReportedState(state);
+  const entries = state.attributes.schedule;
+  if (!Array.isArray(entries) || entries.length > DEVICE_LIST_LIMIT) return null;
+  try {
+    return entries.map(item => {
+      if (!plain(item) || item.enabled && item.invalid) throw new Error('invalid schedule');
+      const { time, enabled, invalid, once } = item;
+      return decode(ScheduleEntry, { time, enabled, invalid, once }, 'invalid_schedule');
+    });
+  } catch { return null; }
+}
+
+function selectedSavedMap(state: HaEntity, map: MapEvidence) {
+  const maps = state.attributes.maps;
+  if (!Array.isArray(maps)) return null;
+  const selected = maps.filter(plain).filter(item => item.id === map.mapId);
+  return selected.length === 1 && selected[0]?.name === map.mapName ? selected[0] : null;
+}
+
+/** Dreame's recovery names include locale-dependent dates. Expose only indexed types. */
+export function projectBackups(state: HaEntity, map: MapEvidence) {
+  const entries = selectedSavedMap(state, map)?.recovery_map;
+  if (!Array.isArray(entries) || entries.length > DEVICE_LIST_LIMIT) return null;
+  const kinds: (typeof RecoveryKinds[number])[] = [];
+  for (const [i, entry] of entries.entries()) {
+    const kind = RecoveryKinds.find(name => typeof entry === 'string' && entry.endsWith(': Map' + (i + 1) + ' (' + name + ')'));
+    if (!kind) return null;
+    kinds.push(kind);
+  }
+  return kinds;
+}
+
+/** The robot position comes from the current map, which can differ from the selected saved map. */
+export function projectLocation(state: HaEntity, observedAt: string, map: MapEvidence) {
+  const status = projectStatus(state, observedAt, 'read'), attrs = state.attributes;
+  if (!status.sourceUpdatedAt) return null;
+  if (status.state === 'docked') return attrs.docked === false || status.activeSegments?.length ? null : 'dock' as const;
+  if (!['idle', 'cleaning', 'returning', 'paused', 'error'].includes(status.state) || attrs.docked === true ||
+      !status.currentSegment || attrs.has_temporary_map !== false || !Array.isArray(attrs.maps) ||
+      typeof attrs.selected_map_index !== 'number' || !Number.isSafeInteger(attrs.selected_map_index) || attrs.selected_map_index <= 0) return null;
+  const current = attrs.maps.filter(item => plain(item) && item.index === attrs.selected_map_index);
+  return current.length === 1 && current[0] === selectedSavedMap(state, map) &&
+    map.rooms.some(room => room.id === status.currentSegment) ? status.currentSegment : null;
 }
 
 /** Private completion projection. HA context/task booleans are observations,

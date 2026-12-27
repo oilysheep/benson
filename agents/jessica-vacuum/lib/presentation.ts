@@ -20,7 +20,18 @@ export function renderJessicaStatusText(raw: unknown, now: Date): string {
   if (facts.operation !== 'status') throw new Error('jessica_status_presentation_operation');
   const data = facts.data && 'kind' in facts.data && facts.data.kind === 'status' ? facts.data : null;
   if (!data || facts.status !== 'success') return 'לא ניתן לאמת כעת את מצב Jessica. לא בוצעה פעולה במכשיר.';
-  const health = facts.data && 'health' in facts.data ? facts.data.health : [];
+  const retrieved = formatUserDatetime(data.observedAt, 'Asia/Jerusalem', { now });
+  const cached = facts.data && 'health' in facts.data ? facts.data : null;
+  if (cached?.detail?.kind === 'schedules') {
+    const entries = cached.detail.entries;
+    const list = entries === null ? 'רשימת תזמוני הניקוי במכשיר אינה זמינה'
+      : !entries.length ? 'לא דווחו תזמוני ניקוי במכשיר'
+      : 'תזמוני הניקוי שדווחו במכשיר לפי שעון המכשיר\n' + entries.map(item =>
+        [item.time, item.once ? 'חד־פעמי' : 'חוזר', item.invalid ? 'לא תקין' : item.enabled ? 'פעיל' : 'כבוי'].join(' · ')).join('\n');
+    return list + sourceNote(data.sourceUpdatedAt, retrieved, now) + '. לפי נתוני Home Assistant שנקראו ' + retrieved +
+      '. ייתכן שהרשימה חלקית. ימי ההפעלה וההפעלה הבאה לא אומתו.';
+  }
+  const health = cached?.health ?? [];
   // Dreame also maps dock washing to cleaning. Older sensor readings cannot
   // explain a newer vacuum state.
   const reports = (name: string, value: string) => health.some(item =>
@@ -30,7 +41,6 @@ export function renderJessicaStatusText(raw: unknown, now: Date): string {
     reports('chargingStatus', 'charging') && reports('taskStatus', 'completed')
     ? 'בטעינה. המשימה מסומנת כהושלמה ואין דיווח על חדר פעיל. ייתכן שמתבצעת שטיפת מטליות בעמדה'
     : ['docked', 'idle', 'cleaning', 'returning', 'paused', 'stopped', 'error'].includes(data.state) ? data.state : 'לא ידוע';
-  const retrieved = formatUserDatetime(data.observedAt, 'Asia/Jerusalem', { now });
   // Sensor states use Dreame's translation keys. Render only the matching
   // sensor's known conditions, with that sensor's own update time.
   const warnings = health.flatMap(item => {
@@ -51,6 +61,24 @@ export function renderJessicaReadText(facts: Result, now: Date): string {
   if (facts.status === 'failure') return 'לא הצלחתי לאמת את המידע המבוקש על ג׳סיקה. לא נשלחה פקודה.';
   if (!facts.verified || !data || !('kind' in data) || data.kind !== facts.operation) throw new Error('jessica_read_unverified');
   if (data.kind === 'rooms') {
+    if (data.detail) {
+      const retrieved = formatUserDatetime(data.observedAt, 'Asia/Jerusalem', { now });
+      const source = sourceNote(data.sourceUpdatedAt, retrieved, now) + '. לפי נתוני Home Assistant שנקראו ' + retrieved + '.';
+      if (data.detail.kind === 'map') return validRoomLabel(data.detail.name)
+        ? 'המפה שנבחרה לג׳סיקה היא ' + data.detail.name + source : 'לא הצלחתי לאמת את שם המפה.';
+      if (data.detail.kind === 'backups') {
+        const labels = { Backup: 'גיבוי', Edited: 'גרסה ערוכה', Original: 'מקור' };
+        const entries = data.detail.entries;
+        return (entries === null ? 'מידע על גיבויי המפה שנבחרה אינו זמין' : !entries.length ? 'לא דווחו גיבויים למפה שנבחרה'
+          : 'נקודות השחזור שדווחו למפה שנבחרה הן ' + entries.map((kind, i) => (i + 1) + '. ' + labels[kind]).join(', ')) +
+          source + ' לא אומתה אפשרות השחזור.';
+      }
+      const position = data.detail.position;
+      if (position === 'dock') return 'ג׳סיקה בעמדת הטעינה' + source;
+      const room = data.rooms.find(item => item.enabled && item.segmentId === position);
+      return (room && validRoomLabel(room.label) ? 'המיקום של ג׳סיקה לפי המפה הוא ' + room.label
+        : 'המיקום של ג׳סיקה לא ידוע') + source;
+    }
     const labels = data.rooms.filter(room => room.enabled).map(room => room.label);
     if (!labels.length || !labels.every(validRoomLabel)) return 'לא הצלחתי לאמת את רשימת החדרים.';
     return 'החדרים המאושרים במפה הם ' + hebrewList(labels) + '.';
@@ -412,8 +440,8 @@ export function renderJessicaPresentation(raw: unknown, language: 'en' | 'he'): 
     rendered("I couldn't verify whether Jessica started cleaning. The command may have had an effect, so I won't retry it before checking the current state.") : unsupported();
   if (raw.status !== 'success' || raw.verified !== true || !plain(data)) return unsupported('unverified_result');
   const clean = Array.isArray(raw.warnings) && !raw.warnings.length && raw.error === null && raw.pendingContext === null;
-  if (raw.operation === 'status' && language === 'en' && clean && data.kind === 'status' && data.state === 'docked' && typeof data.batteryLevel === 'number' && Number.isSafeInteger(data.batteryLevel) && data.batteryLevel >= 0 && data.batteryLevel <= 100) return rendered(`Jessica is docked with ${data.batteryLevel}% battery.`);
-  if (raw.operation === 'rooms' && language === 'he' && clean && data.kind === 'rooms' && Array.isArray(data.rooms) && data.rooms.length > 0) {
+  if (raw.operation === 'status' && language === 'en' && clean && data.kind === 'status' && data.detail === undefined && data.state === 'docked' && typeof data.batteryLevel === 'number' && Number.isSafeInteger(data.batteryLevel) && data.batteryLevel >= 0 && data.batteryLevel <= 100) return rendered(`Jessica is docked with ${data.batteryLevel}% battery.`);
+  if (raw.operation === 'rooms' && language === 'he' && clean && data.kind === 'rooms' && data.detail === undefined && Array.isArray(data.rooms) && data.rooms.length > 0) {
     const labels: string[] = [];
     for (const room of data.rooms) { if (!plain(room) || !text(room.label) || typeof room.enabled !== 'boolean') return unsupported(); labels.push(`${room.label.trim()} (${room.enabled ? 'פעיל' : 'לא פעיל'})`); }
     return rendered(`החדרים במפה: ${labels.join(', ')}.`);

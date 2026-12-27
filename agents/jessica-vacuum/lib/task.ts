@@ -34,6 +34,13 @@ export const JESSICA_TASK_SCHEMA = object({ operation: Type.Literal('status') })
 export function jessicaCurrentRead(text: string): ReadRequest | null {
   const input = text.trim().toLowerCase().replace(/\s+/gu,' ').replace(/[.?]$/u,'')
     .replace(/ג['׳]?סיקה/gu,'jessica');
+  if (input === 'where is jessica' || input === 'איפה jessica') return { operation: 'rooms', detail: 'location' };
+  if (input === 'which map is selected' || input === 'איזו מפה נבחרה לjessica')
+    return { operation: 'rooms', detail: 'map' };
+  if (input === 'show available map backups' || input === 'אילו גיבויים יש למפה של jessica')
+    return { operation: 'rooms', detail: 'backups' };
+  if (input === 'what cleaning schedules are already on the robot' || input === 'אילו תזמוני ניקוי שמורים אצל jessica')
+    return { operation: 'status', detail: 'schedules' };
   if (/^(?:מה (?:הסטטוס|המצב) של jessica|מה מצב(?:ה של)? jessica|כמה סוללה (?:יש|נשארה) לjessica)$/u.test(input) ||
       /^(?:(?:what is |what's )?jessica(?:['’]s)? status|how much battery is left)$/u.test(input)) return { operation: 'status' };
   if (/^(?:(?:which|what) rooms can jessica clean|(?:אילו|איזה) חדרים jessica יכולה לנקות|רשימת החדרים של jessica)$/u.test(input)) return { operation: 'rooms' };

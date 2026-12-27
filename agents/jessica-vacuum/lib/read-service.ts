@@ -1,8 +1,8 @@
 import { assertInvocationCurrent } from '../../../integrations/openclaw/benson-routing/core/invocation.js';
 import { createDomainCore } from './domain-core.js';
 import { DomainError } from './errors.js';
-import { projectMap, projectStatus, projectHealth, projectSensorCollection, projectCleaningHistory,
-  COMPLETION_HISTORY_ENTITY, type HaEntity } from './ha-read.js';
+import { projectMap, projectStatus, projectLocation, projectHealth, projectSensorCollection, projectCleaningHistory,
+  projectSchedules, projectBackups, requireReportedState, COMPLETION_HISTORY_ENTITY, type HaEntity } from './ha-read.js';
 import { validateResult, type ReadData } from './results.js';
 import { parseReadRequest, READ_OPERATIONS } from './schemas.js';
 import { plain } from '../../../integrations/openclaw/benson-routing/core/value.js';
@@ -29,14 +29,25 @@ export function createJessicaReader({ registryConfig, policyConfig, source, oper
       switch (request.operation) {
         case 'status': {
           const { state, observedAt } = await source.readState(authority); current();
-          const status = projectStatus(state, observedAt), sensors = await source.readSensors(authority); current();
-          data = { ...status, sourceKind: 'ha_cached_entity', locationMeaning: state.state === 'docked' ? 'map_localization' : 'reported_current_segment', health: projectHealth(sensors, clock().toISOString()) }; break;
+          const status = projectStatus(state, observedAt, 'read');
+          if (request.detail === 'schedules') {
+            data = { ...status, detail: { kind: 'schedules', entries: projectSchedules(state) } }; break;
+          }
+          const sensors = await source.readSensors(authority); current();
+          data = { ...status, health: projectHealth(sensors, clock().toISOString()) }; break;
         }
         case 'rooms': {
+          if (request.detail === 'location') core.prepareRead({ operation: 'status' }, identity, {}, clock());
           const { state, observedAt } = await source.readState(authority); current();
-          const plan = core.prepareRead(request, identity, { map: projectMap(state, observedAt) }, clock());
+          const map = projectMap(state, observedAt);
+          const plan = core.prepareRead(request, identity, { map }, clock());
           if (!plan.mapFingerprint || !plan.roomInventory) throw new Error('Jessica room inventory unavailable');
-          data = { kind: 'rooms', observedAt, sourceUpdatedAt: state.last_updated ?? null, freshness: 'fresh', mapFingerprint: plan.mapFingerprint, rooms: plan.roomInventory }; break;
+          if (request.detail === 'map' || request.detail === 'backups') requireReportedState(state);
+          data = { kind: 'rooms', observedAt, sourceUpdatedAt: state.last_updated ?? null, freshness: 'fresh',
+            mapFingerprint: plan.mapFingerprint, rooms: plan.roomInventory, ...(request.detail === 'location'
+              ? { detail: { kind: 'location', position: projectLocation(state, observedAt, map) } }
+              : request.detail === 'backups' ? { detail: { kind: 'backups', entries: projectBackups(state, map) } }
+              : request.detail === 'map' ? { detail: { kind: 'map', id: map.mapId, name: map.mapName } } : {}) }; break;
         }
         case 'capabilities': {
           const plan = core.prepareRead(request, identity, {}, clock());

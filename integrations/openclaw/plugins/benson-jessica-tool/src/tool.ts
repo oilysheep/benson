@@ -115,7 +115,7 @@ export function createJessicaReadToolFactory(options: {
   return context => {
     if (context.agentId !== 'jessica-vacuum' || typeof context.assertInvocationCurrent !== 'function') return null;
     return { name: 'jessica_read', label: 'Jessica read', catalogMode: 'direct-only',
-      description: 'Read Jessica status, rooms, accepted capabilities, maintenance, statistics or a known dispatch operation. Statistics defaults to lifetime totals. Window today covers observed completed starts in Israel today. Window recent includes the latest records and lifetime totals. No device action.',
+      description: 'Read Jessica status, rooms, accepted capabilities, maintenance, statistics or a known dispatch operation. Status detail schedules lists reported robot schedules. Rooms defaults to the approved list. Details map, backups and location report the selected map, its recovery entries and cached position respectively. Position is independent of the cleaning target. Statistics defaults to lifetime totals. Window today covers observed completed starts in Israel today. Window recent includes the latest records and lifetime totals. No device action.',
       parameters, executionMode: 'sequential',
       async execute(callId, raw, signal) {
         const authority = { signal: AbortSignal.any([...(signal ? [signal] : []), ...(options.source ? [options.source.authority.signal] : [])]),
