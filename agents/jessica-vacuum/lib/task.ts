@@ -17,7 +17,7 @@ import { controlReadResponse, controlActionResponse, controlNotificationResponse
 import { renderJessicaReadText, renderJessicaStartText, renderJessicaCompletionText, renderJessicaWarning, renderRoomQuestion, interpretationUnavailable, previousRequestUnavailable, startRoomLabels } from './presentation.js';
 import { matchesJessicaRequest, validateResult, type Observation, type Result } from './results.js';
 import { changedFields } from './verification.js';
-import { IdentitySchema, parseExecuteRequest, type Preferences, type RoomProfile, type ExecuteRequest, type ReadRequest } from './schemas.js';
+import { IdentitySchema, parseExecuteRequest, smartConflict, switchKeys, type Preferences, type RoomProfile, type ExecuteRequest, type ReadRequest } from './schemas.js';
 import type { InvocationAuthority } from './ports.js';
 import { loadPolicy, authorize } from './policy.js';
 import { assertRosterPolicyAgreement, resolveTrustedIdentity, type FamilyRoutes } from './identity.js';
@@ -115,6 +115,28 @@ function preference(part: string): Partial<Preferences> | undefined {
     return { roomRoute: value === 'standard' || value === 'רגיל' ? 'standard' :
       value === 'deep' || value === 'עמוק' || value === 'עמוקה' ? 'deep' : 'intensive', ...mopping && { mode:'mopping' } };
   }
+  else if (['cleangenius routine cleaning','cleangenius בניקוי רגיל','cleangenius רגיל'].includes(part)) return { cleangenius:'routine_cleaning' };
+  else if (['cleangenius deep cleaning','cleangenius בניקוי עמוק','cleangenius עמוק'].includes(part)) return { cleangenius:'deep_cleaning' };
+  else if (['cleangenius off','cleangenius כבוי','ללא cleangenius'].includes(part)) return { cleangenius:'off' };
+  else if (['maximum suction mode','max suction mode','מצב שאיבה מקסימלית','מצב שאיבה מרבית'].includes(part)) return { maxSuction:true };
+  else if (['maximum suction mode off','מצב שאיבה מקסימלית כבוי'].includes(part)) return { maxSuction:false };
+  else if (['collision avoidance','מניעת התנגשויות','הימנעות מהתנגשויות'].includes(part)) return { collisionAvoidance:true };
+  else if (['obstacle avoidance','הימנעות ממכשולים'].includes(part)) return { obstacleAvoidance:true };
+  else if (['mopextend','הארכת מטלית'].includes(part)) return { mopExtend:true };
+  else if (['mopextend off','הארכת מטלית כבויה'].includes(part)) return { mopExtend:false };
+  else if (['gap extension','שטיפת מרווחים'].includes(part)) return { gapExtension:true };
+  else if (['gap extension off','שטיפת מרווחים כבויה'].includes(part)) return { gapExtension:false };
+  else if (['mopping under furniture','שטיפה מתחת לרהיטים'].includes(part)) return { underFurniture:true };
+  else if (['mopping under furniture off','שטיפה מתחת לרהיטים כבויה'].includes(part)) return { underFurniture:false };
+  else if (['standard mop extension frequency','תדירות הארכת מטלית רגילה'].includes(part)) return { extensionFrequency:'standard' };
+  else if (['intelligent mop extension frequency','תדירות הארכת מטלית חכמה'].includes(part)) return { extensionFrequency:'intelligent' };
+  else if (['high mop extension frequency','תדירות הארכת מטלית גבוהה'].includes(part)) return { extensionFrequency:'high' };
+  else if (['carpets first','קדימות לשטיחים'].includes(part)) return { carpetsFirst:true };
+  else if (['carpets first off','קדימות לשטיחים כבויה'].includes(part)) return { carpetsFirst:false };
+  else if (['carpet boost','הגברת שאיבה בשטיחים'].includes(part)) return { carpetBoost:true };
+  else if (['carpet boost off','הגברת שאיבה בשטיחים כבויה'].includes(part)) return { carpetBoost:false };
+  else if (['intensive carpet cleaning','ניקוי שטיחים אינטנסיבי'].includes(part)) return { intensiveCarpet:true };
+  else if (['intensive carpet cleaning off','ניקוי שטיחים אינטנסיבי כבוי'].includes(part)) return { intensiveCarpet:false };
   else if (['water-saving mop washing','water saving mop washing','שטיפת מטליות חסכונית במים'].includes(part)) return { washLevel:'water_saving' };
   else if (['daily mop washing','שטיפת מטליות יומיומית'].includes(part)) return { washLevel:'daily' };
   else if (['deep mop washing','שטיפת מטליות עמוקה'].includes(part)) return { washLevel:'deep' };
@@ -129,7 +151,9 @@ function preference(part: string): Partial<Preferences> | undefined {
 function namedSetting(input: string) {
   const joined = input.startsWith('ו') ? input.slice(1) : input;
   const text = joined.startsWith('ב') ? joined.slice(1) : joined;
-  return ['מסלול','שאיבה','עוצמת שאיבה','רטיבות','רמת רטיבות','שטיפה','ללא','שטיפת מטליות']
+  return ['מסלול','שאיבה','עוצמת שאיבה','רטיבות','רמת רטיבות','שטיפה','ללא','שטיפת מטליות',
+    'מצב שאיבה','מניעת התנגשויות','הימנעות מהתנגשויות','הימנעות ממכשולים',
+    'cleangenius','mopextend','הארכת מטלית','תדירות הארכת מטלית','שטיפת מרווחים','קדימות לשטיחים','הגברת שאיבה בשטיחים','ניקוי שטיחים אינטנסיבי']
     .some(key => text === key || text.startsWith(key + ' ') || text.startsWith(key + ',')) ? text : undefined;
 }
 function parsePreferences(input: string): Partial<Preferences> {
@@ -191,9 +215,11 @@ function cleaningSelection(registry: Registry, input: string, verb?: RoomProfile
   if (!reviewedRooms(registry, rooms)) deny('ROOM_DISABLED', 'resolution', 'Room not reviewed');
   for (const [i, piece] of pieces.entries()) if (piece[1]) {
     const settings = parsePreferences(piece[1]);
-    if (settings.route || settings.wash || settings.washLevel) deny('SETTING_UNSUPPORTED', 'input', 'Invalid profile scope');
+    if (settings.route || settings.wash || settings.washLevel || settings.cleangenius || settings.extensionFrequency || switchKeys.some(key => settings[key] !== undefined))
+      deny('SETTING_UNSUPPORTED', 'input', 'Invalid profile scope');
     (prefs.profiles ??= []).push({ room: rooms[i]!.slug, settings });
   }
+  if (smartConflict(prefs)) deny('SETTING_UNCLEAR','input','CleanGenius controls its own cleaning profile');
   const hasSettings = Object.keys(prefs).length > 1;
   if (!hasSettings && lifetime === 'persistent') deny('SETTING_UNCLEAR', 'input', 'Missing setting');
   return cleaningAction(rooms, home, hasSettings ? prefs : undefined);

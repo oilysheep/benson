@@ -215,6 +215,19 @@ test('natural cleaning requests keep exact modes, lifetimes, ranges and ordered 
   for (const n of [1,2,3]) assert.equal(parse('Clean kitchen with '+n+'x').preferences?.repeats, n);
   for (const value of ['wetness 0','wetness 33','wetness 1.5','1','repeat 4','twice, twice','mop only, vacuum only'])
     assert.throws(() => parse('Clean kitchen with '+value));
+  assert.deepEqual(parse('נקי את המטבח עם CleanGenius בניקוי עמוק').preferences,
+    { lifetime:'temporary',cleangenius:'deep_cleaning' });
+  assert.deepEqual(parse('Clean kitchen with CleanGenius routine cleaning and save settings').preferences,
+    { lifetime:'persistent',cleangenius:'routine_cleaning' });
+  for (const request of ['Vacuum kitchen with CleanGenius deep cleaning','נקי מטבח עם CleanGenius עמוק ורטיבות 12',
+    'Clean kitchen twice with CleanGenius routine cleaning','Clean kitchen then hallway with CleanGenius deep cleaning'])
+    assert.throws(() => parse(request),{code:'SETTING_UNCLEAR'});
+  assert.deepEqual(parse('שאבי מטבח עם מצב שאיבה מקסימלית ומניעת התנגשויות והימנעות ממכשולים').preferences,
+    { lifetime:'temporary',mode:'sweeping',maxSuction:true,collisionAvoidance:true,obstacleAvoidance:true });
+  assert.deepEqual(parse('Vacuum kitchen with maximum suction mode off and save settings').preferences,
+    { lifetime:'persistent',mode:'sweeping',maxSuction:false });
+  assert.throws(() => parse('Clean kitchen: collision avoidance, hallway'));
+  assert.throws(() => parse('Clean kitchen with obstacle avoidance, obstacle avoidance'));
   assert.deepEqual(parse('נקי את כל הבית').target,{kind:'home'});
   assert.deepEqual(parse('נקי את המטבח פעמיים').preferences,{lifetime:'temporary',repeats:2});
   assert.deepEqual(parse('שלח את גסיקה לשאוב את הסלון פעמיים שאיבה חזקה').preferences,
@@ -222,6 +235,15 @@ test('natural cleaning requests keep exact modes, lifetimes, ranges and ordered 
   assert.throws(() => parse('Vacuum kitchen twice with strong suction, once'));
   assert.deepEqual(parse('Clean kitchen with wash every 15 minutes and save settings').preferences,
     {lifetime:'persistent',wash:{by:'time',minutes:15}});
+  assert.deepEqual(parse('שאבי מטבח עם קדימות לשטיחים והגברת שאיבה בשטיחים כבויה וניקוי שטיחים אינטנסיבי ושמרי כברירת מחדל').preferences,
+    {lifetime:'persistent',mode:'sweeping',carpetBoost:false,intensiveCarpet:true,carpetsFirst:true});
+  assert.deepEqual(parse('Vacuum kitchen with carpet boost, intensive carpet cleaning off, carpets first off').preferences,
+    {lifetime:'temporary',mode:'sweeping',carpetBoost:true,intensiveCarpet:false,carpetsFirst:false});
+  for (const text of ['Clean the carpets more strongly', 'Vacuum kitchen with carpet boost, carpet boost off',
+    'Clean kitchen: carpet boost off, hallway']) assert.throws(() => parse(text));
+  assert.deepEqual(parse('Mop kitchen with MopExtend, gap extension off, standard mop extension frequency and save settings').preferences,
+    {lifetime:'persistent',mode:'mopping',mopExtend:true,gapExtension:false,extensionFrequency:'standard'});
+  assert.throws(() => parse('Clean kitchen: MopExtend off, hallway'));
   for (const [label, washLevel] of Object.entries({'water-saving':'water_saving', daily:'daily', deep:'deep'}))
     assert.deepEqual(parse('Clean kitchen with ' + label + ' mop washing').preferences, {lifetime:'temporary',washLevel});
   assert.throws(() => parse('Clean kitchen with deep mop washing, daily mop washing'));

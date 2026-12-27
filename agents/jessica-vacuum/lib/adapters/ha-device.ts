@@ -1,14 +1,14 @@
 import Type from 'typebox';
 import { assertRestorationScope } from '../domain-core.js';
 import { assertFreshMap, type Registry } from '../registry.js';
-import { profileMatches, changedFields, freshRead, READBACK_MS, SETTING_READS, waitForReadback } from '../verification.js';
+import { profileMatches, changedFields, sampledLocks, freshRead, READBACK_MS, SETTING_READS, waitForReadback } from '../verification.js';
 import type { ExecutePlan } from '../schemas.js';
 import type { MutationGuard } from '../ports.js';
 import { isDeepStrictEqual } from 'node:util';
 import { object, decode, TimestampSchema } from '../../../../integrations/openclaw/benson-routing/core/value.js';
 import { deny } from '../errors.js';
-import { VACUUM_ENTITY, profileFields as fields, profileEntityId as entityFor, deviceWarningsAt, projectStatus, projectMap } from '../ha-read.js';
-import { Nonempty, SafeInteger, Positive, SuctionSchema, ModeSchema, ProfileSchema, PreferencesSchema, RoomRoute, WashLevel, type Profile, type Preferences, type Field, type Settings } from '../schemas.js';
+import { VACUUM_ENTITY, profileCommand, profileFields as fields, profileEntityId as entityFor, deviceWarningsAt, projectStatus, projectMap } from '../ha-read.js';
+import { Nonempty, SafeInteger, Positive, SuctionSchema, ModeSchema, ProfileSchema, PreferencesSchema, RoomRoute, WashLevel, ProfileSwitches, ExtensionFrequency, CleanGenius, smartConflict, switchKeys, carpetKeys, type Profile, type Preferences, type Settings } from '../schemas.js';
 import { DeviceStepSchema, type JessicaDevice, type InvocationAuthority, type DeviceSnapshot } from '../ports.js';
 import { createHaReader, type HaTransport } from './ha-transport.js';
 
@@ -30,7 +30,8 @@ function unsupported(reason: string): never { return deny('SETTING_UNSUPPORTED',
 
 const cleaning = { mode:ModeSchema, suction:SuctionSchema, wetness:Type.Integer({minimum:1,maximum:32}) };
 const sample = { version:Type.Literal(1), source_read_at:TimestampSchema };
-const DeviceSettings = object({ ...sample, ...cleaning, customized:Type.Boolean(), cleangenius:Type.Literal('off'),
+const DeviceSettings = object({ ...sample, ...cleaning, customized:Type.Boolean(), cleangenius:CleanGenius,
+  ...ProfileSwitches, extensionFrequency:Type.Optional(ExtensionFrequency),
   self_clean:Type.Boolean(), washLevel:Type.Optional(WashLevel), route:Type.Enum(['standard','quick','intensive','deep']),
   frequency:Type.Enum(['by_room','by_time','by_area']), interval:Type.Integer({minimum:0,maximum:50}) });
 const RoomSettings = object({ ...sample, map_id:Positive,
@@ -40,6 +41,9 @@ const RoomSettings = object({ ...sample, map_id:Positive,
 function observedSettings(state: { attributes:Record<string,unknown>; last_updated?:string }, now:Date, prefs?:Preferences) {
   try {
     const values = decode(DeviceSettings, state.attributes.settings_device_observation, 'settings_device_invalid');
+    if (!prefs?.cleangenius && values.cleangenius !== 'off') unsupported('Smart cleaning controls its own settings');
+    // Changing ordinary suction can implicitly disable an active SuctionMax.
+    if (values.maxSuction && prefs?.maxSuction === undefined) unsupported('Maximum suction mode already active');
     const map = prefs && (prefs.ordered || values.customized) ?
       decode(RoomSettings, state.attributes.room_settings_device_observation, 'room_settings_invalid') : undefined;
     const stamps = [values.source_read_at, ...map ? [map.source_read_at] : []];
@@ -56,6 +60,8 @@ async function readProfile(transport: HaTransport, authority: InvocationAuthorit
   baseline:Profile|undefined) {
   const profile: Profile = { version: '1', preferences: prefs, fields: [] };
   const {values, map, settingsReadAt} = observedSettings(state, now, prefs);
+  const smartReported = state.attributes.cleangenius_cleaning === (values.cleangenius !== 'off') &&
+    typeof state.attributes.cleangenius === 'string' && state.attributes.cleangenius.toLowerCase().replaceAll(' ', '_') === values.cleangenius;
   const lockedProfileSelectors: NonNullable<DeviceSnapshot['lockedProfileSelectors']> = [];
   const get = async (id: string, expected: string | number | undefined, roomLock = false) => {
     const item = { ...decode(profileEntity, await transport.get('/api/states/' + id, authority), 'profile_entity_invalid') };
@@ -69,8 +75,10 @@ async function readProfile(transport: HaTransport, authority: InvocationAuthorit
       if (roomLock && values.customized && typeof expected === 'string') item.state = expected;
       if (id === 'switch.jesica_customized_cleaning' && typeof a.customized_cleaning === 'boolean')
         item.state = a.customized_cleaning ? 'on' : 'off';
-      if (id === 'select.jesica_cleangenius' && a.cleangenius === 'Off' && a.cleangenius_cleaning === false)
-        item.state = 'off';
+      if (id === entityFor('cleangenius',null)) {
+        if (smartReported) item.state = values.cleangenius;
+      } else if (sampledLocks.some(key => entityFor(key,null) === id) && typeof expected === 'string')
+        item.state = expected;
       if (id === entityFor('route', null) && typeof a.cleaning_route === 'string')
         item.state = a.cleaning_route.toLowerCase();
       if (id === entityFor('frequency', null) && typeof a.self_clean_frequency === 'string')
@@ -91,7 +99,8 @@ async function readProfile(transport: HaTransport, authority: InvocationAuthorit
       return key === 'mode' || key === 'suction' || key === 'wetness' || key === 'repeats' || key === 'roomRoute' ? room?.[key] : undefined;
     }
     if (key === 'area' || key === 'time') return values.frequency === 'by_' + key ? values.interval : undefined;
-    return key === 'repeats' || key === 'roomRoute' ? undefined : values[key];
+    const value = key === 'repeats' || key === 'roomRoute' ? undefined : values[key];
+    return typeof value === 'boolean' ? (value ? 'on' : 'off') : value;
   }
   const add = async (key: keyof typeof fields, value: string | number, segment: number | null = null) => {
     const item = await get(entityFor(key, segment), confirmed(key, segment),
@@ -99,7 +108,7 @@ async function readProfile(transport: HaTransport, authority: InvocationAuthorit
     const previous = typeof value === 'number' ? Number(item.state) : item.state;
     const allowed = (n: string | number) => typeof n === 'number' ?
       a.min !== undefined && a.max !== undefined && !!a.step && Number.isSafeInteger(n) && n >= a.min && n <= a.max &&
-        (n - a.min) % a.step === 0 : a.options?.includes(n);
+        (n - a.min) % a.step === 0 : item.entity_id.startsWith('switch.') ? n === 'on' || n === 'off' : a.options?.includes(n);
     const rollback = scope.restoring?.fields.find(f => f.key === key && f.segment === segment);
     if (scope.restoring && (!rollback || Array.isArray(rollback.previous) ||
         typeof rollback.previous !== typeof value || !allowed(rollback.previous))) unsupported('Original setting no longer supported');
@@ -114,6 +123,15 @@ async function readProfile(transport: HaTransport, authority: InvocationAuthorit
     if (!updatedAt || !(Date.parse(updatedAt) <= Date.parse(item.last_updated))) return unsupported('Invalid setting revision: ' + key);
     profile.fields.push({ key, segment, value, previous, updatedAt });
   };
+  const finish = () => ({ profile: decode(ProfileSchema, profile, 'profile_snapshot_invalid'), settingsReadAt,
+    ...(lockedProfileSelectors.length ? { lockedProfileSelectors } : {}) });
+  if (prefs.cleangenius) {
+    // The customized selector itself locks in SmartHost. Check its independent device bit.
+    if (smartConflict(prefs) || values.customized || !smartReported || state.attributes.scheduled_clean === true)
+      unsupported('CleanGenius unavailable or inconsistent');
+    await add('cleangenius',prefs.cleangenius);
+    return finish();
+  }
   const customized = (await get('switch.jesica_customized_cleaning',values.customized ? 'on' : 'off')).state;
   const smart = await get('select.jesica_cleangenius',values.cleangenius);
   if (!['on','off'].includes(customized) || smart.state !== 'off' || !smart.attributes.options?.includes('off') || state.attributes.clean_genius === true || state.attributes.scheduled_clean === true)
@@ -135,6 +153,23 @@ async function readProfile(transport: HaTransport, authority: InvocationAuthorit
     prefs.profiles?.some(p => (p.settings.wetness ?? 0) > 26);
   if ((prefs.washLevel || prefs.wash || highWetness) &&
       (await get('switch.jesica_self_clean',values.self_clean ? 'on' : 'off')).state !== 'on') unsupported('Automatic mop washing is disabled');
+  const maximum = prefs.maxSuction !== undefined;
+  const dry = maximum || carpetKeys.some(key => prefs[key] !== undefined);
+  if (maximum && (values.customized || values.mode !== 'sweeping' || prefs.suction || prefs.profiles))
+    unsupported('Maximum suction mode requires independent vacuum-only settings');
+  if (prefs.collisionAvoidance === false || prefs.obstacleAvoidance === false)
+    unsupported('Cleaning cannot disable avoidance');
+  if (prefs.ordered && (prefs.carpetsFirst ?? values.carpetsFirst) !== false)
+    unsupported('Carpet priority could change the requested room order');
+  const dependent = prefs.gapExtension !== undefined || prefs.underFurniture !== undefined || !!prefs.extensionFrequency;
+  const extension = dependent || prefs.mopExtend !== undefined;
+  if (dependent && (!values.mopExtend || prefs.mopExtend === false))
+    unsupported('MopExtend must already be active for its dependent settings');
+  for (const key of switchKeys) {
+    const value = key === 'mopExtend' && dependent ? true : prefs[key];
+    if (value !== undefined) await add(key, value ? 'on' : 'off');
+  }
+  if (prefs.extensionFrequency) await add('extensionFrequency',prefs.extensionFrequency);
   if (prefs.washLevel) await add('washLevel', prefs.washLevel);
   if (prefs.wash || highWetness) {
     const frequency = (await get('select.jesica_self_clean_frequency',values.frequency)).state;
@@ -180,18 +215,24 @@ async function readProfile(transport: HaTransport, authority: InvocationAuthorit
     if (overrides && Object.entries(overrides).some(([key,value]) => Object.hasOwn(prefs,key) && prefs[key as keyof Preferences] !== value))
       unsupported('Conflicting global and room settings');
     const settings = { ...prefs, ...overrides };
-    if (!settings.mode && !settings.wetness && !settings.suction && !settings.repeats && !settings.roomRoute && !prefs.wash && !prefs.washLevel) continue;
+    if (!settings.mode && !settings.wetness && !settings.suction && !settings.repeats && !settings.roomRoute && !prefs.wash && !prefs.washLevel && !dry && !extension) continue;
     const mode = settings.mode ?? (await get(entityFor('mode', segment), confirmed('mode', segment), segment !== null)).state;
     if (!['sweeping','mopping','sweeping_and_mopping','mopping_after_sweeping'].includes(mode) ||
-        mode === 'sweeping' && (settings.wetness || prefs.wash || prefs.washLevel) || mode === 'mopping' && settings.suction ||
+        dry && mode !== 'sweeping' || mode === 'sweeping' && (settings.wetness || prefs.wash || prefs.washLevel || extension) ||
+        mode === 'mopping' && settings.suction ||
         segment !== null && mode === 'mopping_after_sweeping') unsupported('Incompatible cleaning mode');
-    if (settings.mode) await add('mode', settings.mode, segment);
+    if (settings.mode || dry || extension) await add('mode', mode, segment);
     if (settings.roomRoute) {
       // A disabled selector cannot supply a reversible baseline before a mode change.
       if (mode !== 'mopping' || confirmed('mode', segment) !== 'mopping') unsupported('Room route requires active mop-only settings');
       await add('roomRoute', settings.roomRoute, segment);
     }
     if (settings.suction) await add('suction', settings.suction, segment);
+    else if (dry) {
+      const suction = confirmed('suction',segment);
+      if (typeof suction !== 'string') unsupported('Suction unavailable');
+      await add('suction',suction,segment);
+    }
     if (settings.wetness) await add('wetness', settings.wetness, segment);
     else if (prefs.washLevel) {
       // A station wash setting must leave the effective floor wetness unchanged.
@@ -207,16 +248,7 @@ async function readProfile(transport: HaTransport, authority: InvocationAuthorit
     const route = original.fields.find(f => f.key === 'route')?.previous ?? (await get(entityFor('route', null),values.route)).state;
     if (route !== 'standard') unsupported('Changing mode may reset the saved route');
   }
-  return { profile: decode(ProfileSchema, profile, 'profile_snapshot_invalid'), settingsReadAt,
-    ...(lockedProfileSelectors.length ? { lockedProfileSelectors } : {}) };
-}
-
-function profileCommand({ key, segment, value }: Field) {
-  if (key === 'sequence') return { path: '/api/services/dreame_vacuum/vacuum_set_cleaning_sequence',
-    body: { entity_id: VACUUM_ENTITY, cleaning_sequence: value } };
-  const entity_id = entityFor(key, segment);
-  return typeof value === 'number' ? { path: '/api/services/number/set_value', body: { entity_id, value } } :
-    { path: '/api/services/select/select_option', body: { entity_id, option: value } };
+  return finish();
 }
 
 // Called only by the device owner while it holds a durable, single-use

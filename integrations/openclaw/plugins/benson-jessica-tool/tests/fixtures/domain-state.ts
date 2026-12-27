@@ -64,12 +64,19 @@ export function profileFixture(locks = false, f = fixture(), advance = f.tick) {
     cleaning_mode: 'Sweeping and mopping', wetness_level: 25, suction_level: 'Standard',
     cleaning_sequence: map.rooms.map(r => r.id).sort((a,b) => a-b) };
   const original = structuredClone(attrs);
-  const activeOptions = { customized_cleaning:false, cleangenius:'Off', cleangenius_cleaning:false,
+  const activeOptions = { customized_cleaning:false,
     cleaning_route:'Quick', self_clean_frequency:'By area' };
   const selectors: Record<string, [string, object]> = {
     'select.jesica_cleangenius': ['off',{options:['off','routine_cleaning','deep_cleaning']}],
     'switch.jesica_customized_cleaning': ['off', {}], 'switch.jesica_self_clean': ['on', {}],
     'select.jesica_cleaning_mode': ['sweeping_and_mopping', {options:['sweeping','mopping','sweeping_and_mopping','mopping_after_sweeping']}],
+    'switch.jesica_mop_extend': ['on',{}], 'switch.jesica_gap_cleaning_extension': ['off',{}],
+    'switch.jesica_mopping_under_furnitures': ['on',{}],
+    'select.jesica_mop_extend_frequency': ['high',{options:['standard','intelligent','high']}],
+    'switch.jesica_clean_carpets_first': ['off',{}],
+    'switch.jesica_max_suction_power':['off',{}],
+    'switch.jesica_collision_avoidance':['off',{}], 'switch.jesica_obstacle_avoidance':['off',{}],
+    'switch.jesica_carpet_boost': ['off',{}], 'switch.jesica_intensive_carpet_cleaning': ['off',{}],
     'select.jesica_mop_wash_level': ['daily', {options:['water_saving','daily','deep']}],
     'select.jesica_self_clean_frequency': ['by_area', {options:['by_area','by_time','by_room']}],
     'number.jesica_self_clean_area': ['20', { min:10, max:35, step:1 }],
@@ -80,13 +87,16 @@ export function profileFixture(locks = false, f = fixture(), advance = f.tick) {
   const effects: string[] = [];
   const starts: unknown[] = [];
   const timestamps = new Map<string,string>(), initial = f.clock().toISOString();
-  const roomLock = /^select\.jesica_room_\d+_cleaning_(mode|times)$/u;
+  const launchLock = /^(?:switch\.jesica_(?:intensive_carpet_cleaning|clean_carpets_first)|select\.jesica_(?:mop_extend_frequency|cleangenius)|select\.jesica_room_\d+_cleaning_(mode|times))$/u;
   const observed = { settings: {} as Record<string, unknown>, rooms: {} as Record<string, unknown> };
   const transport = {
     async get(path: string) {
       const entity_id = path.slice('/api/states/'.length), last_updated = f.clock().toISOString();
       const cleaning = !!attrs.active_segments.length;
-      if (entity_id === entity) return { entity_id, last_updated, attributes: { ...structuredClone(attrs),
+      const smart = selectors['select.jesica_cleangenius']![0];
+      if (entity_id === entity) return { entity_id, last_updated, attributes: {
+        cleangenius:smart[0]!.toUpperCase()+smart.slice(1).replaceAll('_',' '), cleangenius_cleaning:smart !== 'off',
+        ...structuredClone(attrs),
         room_settings_device_observation:{version:1,source_read_at:last_updated,map_id:map.mapId,sequence:[...attrs.cleaning_sequence],
           rooms:map.rooms.map(({id}) => ({ id, mode:selectors['select.jesica_room_'+id+'_cleaning_mode']?.[0] ?? 'sweeping_and_mopping',
             suction:selectors['select.jesica_room_'+id+'_suction_level']?.[0] ?? 'standard',
@@ -97,6 +107,16 @@ export function profileFixture(locks = false, f = fixture(), advance = f.tick) {
           mode:selectors['select.jesica_cleaning_mode']![0],suction:selectors['select.jesica_suction_level']![0],
           wetness:Number(selectors['number.jesica_wetness_level']![0]),route:selectors['select.jesica_cleaning_route']![0],
           customized:selectors['switch.jesica_customized_cleaning']![0] === 'on',cleangenius:selectors['select.jesica_cleangenius']![0],
+          mopExtend:selectors['switch.jesica_mop_extend']![0] === 'on',
+          gapExtension:selectors['switch.jesica_gap_cleaning_extension']![0] === 'on',
+          underFurniture:selectors['switch.jesica_mopping_under_furnitures']![0] === 'on',
+          extensionFrequency:selectors['select.jesica_mop_extend_frequency']![0],
+          carpetsFirst:selectors['switch.jesica_clean_carpets_first']![0] === 'on',
+          maxSuction:selectors['switch.jesica_max_suction_power']![0] === 'on',
+          collisionAvoidance:selectors['switch.jesica_collision_avoidance']![0] === 'on',
+          obstacleAvoidance:selectors['switch.jesica_obstacle_avoidance']![0] === 'on',
+          carpetBoost:selectors['switch.jesica_carpet_boost']![0] === 'on',
+          intensiveCarpet:selectors['switch.jesica_intensive_carpet_cleaning']![0] === 'on',
           washLevel:selectors['select.jesica_mop_wash_level']![0],
           self_clean:selectors['switch.jesica_self_clean']![0] === 'on',frequency:selectors['select.jesica_self_clean_frequency']![0],
           interval:Number(selectors['number.jesica_self_clean_'+selectors['select.jesica_self_clean_frequency']![0].slice(3)]?.[0] ?? 0),
@@ -105,7 +125,7 @@ export function profileFixture(locks = false, f = fixture(), advance = f.tick) {
         ...(cleaning ? { ...activeOptions, current_segment:attrs.active_segments[0] } : {}) }, state: cleaning ? 'cleaning' : 'docked' };
       if (entity_id === 'sensor.jesica_task_status') return { entity_id, last_updated, state: cleaning ? 'room_cleaning' : 'completed' };
       const [state, attributes] = selectors[entity_id]!;
-      if (cleaning && roomLock.test(entity_id))
+      if (cleaning && launchLock.test(entity_id))
         return {entity_id,state:'unavailable',attributes,last_updated:timestamps.get(entity_id)!};
       if (entity_id === 'select.jesica_cleaning_mode') {
         const last_changed = timestamps.get(entity_id) ?? initial;
@@ -117,7 +137,7 @@ export function profileFixture(locks = false, f = fixture(), advance = f.tick) {
         return { entity_id, state, last_changed, last_updated: starts.length ? last_updated : last_changed,
           attributes: {options: restricted ? options.filter(v => v !== 'mopping_after_sweeping') : options} };
       }
-      if (locks && cleaning && ['switch.jesica_customized_cleaning','select.jesica_cleangenius','select.jesica_cleaning_route',
+      if (locks && cleaning && ['switch.jesica_customized_cleaning','select.jesica_cleaning_route',
         'select.jesica_self_clean_frequency'].includes(entity_id)) return {entity_id,state:'unavailable',attributes,last_updated};
       return { entity_id, last_updated:timestamps.get(entity_id) ?? initial, state, attributes };
     },
@@ -128,13 +148,13 @@ export function profileFixture(locks = false, f = fixture(), advance = f.tick) {
       if (path.endsWith('vacuum_clean_segment')) {
         starts.push(input);
         attrs.active_segments = [body.segments].flat();
-        for (const id of Object.keys(selectors)) if (roomLock.test(id)) timestamps.set(id, f.clock().toISOString());
+        for (const id of Object.keys(selectors)) if (launchLock.test(id)) timestamps.set(id, f.clock().toISOString());
         if (selectors['select.jesica_cleaning_mode']![0] === 'mopping_after_sweeping')
           timestamps.set('select.jesica_cleaning_mode', f.clock().toISOString());
       } else if (path.endsWith('vacuum_set_cleaning_sequence')) attrs.cleaning_sequence = body.cleaning_sequence;
       else {
         timestamps.set(body.entity_id, f.clock().toISOString());
-        selectors[body.entity_id]![0] = String(body.option ?? body.value);
+        selectors[body.entity_id]![0] = path.endsWith('/turn_on') ? 'on' : path.endsWith('/turn_off') ? 'off' : String(body.option ?? body.value);
         if (body.entity_id === 'number.jesica_wetness_level') attrs.wetness_level = body.value;
         if (body.entity_id === 'select.jesica_cleaning_mode') {
           attrs.cleaning_mode = body.option[0]!.toUpperCase() + body.option.slice(1).replaceAll('_', ' ');

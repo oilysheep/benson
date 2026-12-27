@@ -85,7 +85,7 @@ function proposal(read: string, operation: JessicaMeaning['operation'], decision
 type Controls = { loseStartAck?: boolean; controlFault?: 'missing' | 'replacement' | 'expire'; lockedRoute?: boolean; resetRoute?: boolean; editBetweenWrites?: boolean; loseRestoreAck?: boolean; editDuringRestore?: boolean; ready: boolean | 'stale' | 'revoke-during-read'; proof: boolean; duringRead?: () => void; duringDock?: () => void; duringStop?: () => void; historyOffset?: number } &
   Partial<Record<'omitTaskEvents' | 'preServiceTask' | 'resetProgress' | 'remapRoom' | 'extraRow' | 'rewriteRow' | 'republish' | 'omitDock' | 'dockFirst' | 'sensorTimeout', boolean>> &
   Partial<Record<'progressFields' | 'returningFields' | 'dockFields' | 'terminalFields' | 'rowFields',Fields>> &
-  { sensors?: Fields[]; pending?: Fields | null; modeService?: 'duplicate' | 'missing' };
+  { sensors?: Fields[]; pending?: Fields | null; selection?: {id:string; fault:'duplicate' | 'missing'} };
 
 function dockState(at: string, controls: Pick<Controls,'ready'|'dockFields'>) {
   return { entity_id: entity, state: controls.ready === false ? 'cleaning' : 'docked', last_updated: at, attributes: { selected_map_id: 1, has_error: false,
@@ -373,6 +373,21 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
       rooms:{[device.map!.mapName]:device.map!.rooms},shortcuts:Object.fromEntries(device.map!.shortcuts.map(s=>[String(s.id),{id:s.id,map_id:s.mapId,tasks:s.tasks}]))});
     return state;
   } } };
+  if (ha) {
+    const post = ha.transport.post;
+    ha.transport.post = async (path,body,guard) => {
+      const result = await post(path,body,guard);
+      const [domain,service] = path.split('/').slice(-2);
+      if (domain && service && (['select','switch','number'].includes(domain) || service === 'vacuum_set_cleaning_sequence')) {
+        assert(plain(body));
+        if (domain === 'switch') assert.deepEqual(Object.keys(body),['entity_id']);
+        const fault = controls.selection?.id === body.entity_id ? controls.selection?.fault : undefined;
+        if (fault !== 'missing') serviceFrame(service,body,domain);
+        if (fault === 'duplicate') serviceFrame(service,body,domain);
+      }
+      return result;
+    };
+  }
   const dispatched: string[] = [];
   const deviceFor: NonNullable<Host['deviceFor']> = scope => {
     const driver = ha && createHaDevice(ha.transport, scope, f.clock);
@@ -391,14 +406,6 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
       if (scope.control && controls.controlFault === 'expire') t.mock.timers.tick(900_001);
       if (driver) {
         const result = await driver.dispatch(step,guard);
-        if (step.kind === 'setting' && step.name === 'profile' && step.value.key === 'mode' && step.value.segment === null) {
-          const selection = {entity_id:'select.jesica_cleaning_mode',option:step.value.value};
-          if (controls.modeService !== 'missing') serviceFrame('select_option',selection,'select');
-          if (controls.modeService === 'duplicate') {
-            t.mock.timers.tick(1);
-            serviceFrame('select_option',selection,'select');
-          }
-        }
         if (step.kind === 'setting') return result;
         assert(result.accepted);
       } else { await guard.assertMutationCurrent(); guard.assertCurrent(); }
@@ -407,9 +414,15 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
         t.mock.timers.tick(10);
         if (step.name === 'profile' && step.value.key === 'suction') {
           assert.equal(step.value.value,'standard'); assert.equal(suction,'quiet');
+          serviceFrame('select_option',{entity_id:'select.jesica_suction_level',option:'standard'},'select');
           suction = 'standard'; updated = iso();
-        } else if (step.name === 'profile' && step.value.key === 'wetness') { wetness = 20; wetAt = iso(); }
-        else { route = 'quick'; updated = iso(); }
+        } else if (step.name === 'profile' && step.value.key === 'wetness') {
+          serviceFrame('set_value',{entity_id:'number.jesica_wetness_level',value:20},'number');
+          wetness = 20; wetAt = iso();
+        } else {
+          serviceFrame('select_option',{entity_id:'select.jesica_cleaning_route',option:'quick'},'select');
+          route = 'quick'; updated = iso();
+        }
         return { accepted: true };
       }
       assert.equal(step.kind, 'command'); assert.deepEqual(scope.segments, segments);
@@ -1045,6 +1058,141 @@ for (const [command, room, segment, settings, changes, expected, question] of [
   assert.equal(ha.selectors['select.jesica_cleaning_route']![0],'standard');
   assert.equal((await f.lookup('device:jessica-vacuum')).resource.owner,null);
 });
+test('CleanGenius effective setting survives the launch lock and reverts after verified cleaning', async t => {
+  const preferences = {lifetime:'temporary',cleangenius:'deep_cleaning'} as const;
+  const f = await setup(t,{room:'kitchen',profile:{preferences,maxDispatches:3}});
+  const ha = f.ha!, entity_id = 'select.jesica_cleangenius';
+  const before = structuredClone(ha.selectors);
+  const answer = await f.reply('smart','נקי את המטבח עם CleanGenius בניקוי עמוק','verified');
+  assert.match(answer.text,/המטבח.*CleanGenius בניקוי עמוק/);
+  assert.equal(ha.selectors[entity_id]![0],'deep_cleaning');
+  assert.deepEqual(ha.starts,[{entity_id:entity,segments:12}]);
+  f.select(f.sessions[0]!);
+  const locked = ha.timestamps.get(entity_id)!;
+  f.terminal();
+  ha.timestamps.set(entity_id,iso());
+  f.stateFrame({entity_id,state:'deep_cleaning',last_updated:iso()},{entity_id,state:'unavailable',last_updated:locked});
+  const result = factData(await f.event());
+  assert.equal(result.completion,'inferred');
+  assert.equal(result.release,'released');
+  assert.deepEqual(ha.selectors,before);
+  assert.equal(ha.effects.length,3);
+  assert.equal(f.messages.length,2);
+  assert.equal((await f.lookup('device:jessica-vacuum')).resource.owner,null);
+});
+
+test('distinct maximum power, collision and obstacle switches preserve normal suction through private completion', async t => {
+  const preferences = {lifetime:'temporary',mode:'sweeping',maxSuction:true,collisionAvoidance:true,obstacleAvoidance:true} as const;
+  const f = await setup(t,{room:'kitchen',profile:{preferences,maxDispatches:7}});
+  const ha = f.ha!;
+  ha.attrs.cleaning_mode = 'Sweeping';
+  ha.selectors['select.jesica_cleaning_mode']![0] = 'sweeping';
+  const before = structuredClone(ha.selectors);
+  const reply = await f.reply('switches','שלח את גסיקה לשאוב מטבח עם מצב שאיבה מקסימלית והימנעות מהתנגשויות והימנעות ממכשולים','verified');
+  assert.match(reply.text,/מצב שאיבה מקסימלית.*מניעת התנגשויות.*הימנעות ממכשולים/);
+  assert.doesNotMatch(reply.text,/טורבו/);
+  for (const suffix of ['max_suction_power','collision_avoidance','obstacle_avoidance'])
+    assert.equal(ha.selectors['switch.jesica_' + suffix]![0],'on');
+  assert.deepEqual(ha.starts,[{entity_id:entity,segments:12}]);
+  assert.equal(ha.attrs.suction_level,'Standard');
+  f.select(f.sessions[0]!);
+  f.terminal();
+  const result = factData(await f.event());
+  assert.equal(result.completion,'inferred');
+  assert.equal(result.release,'released');
+  assert.deepEqual(ha.selectors,before);
+  assert.equal(ha.effects.length,7);
+  assert.equal(f.messages.length,2);
+  assert.equal((await f.lookup('device:jessica-vacuum')).resource.owner,null);
+});
+
+test('MopExtend keeps independent controls through one private start, completion and reversal', async t => {
+  const preferences = {lifetime:'temporary',mode:'mopping',mopExtend:true,gapExtension:true,underFurniture:true,extensionFrequency:'intelligent'} as const;
+  const f = await setup(t,{room:'kitchen',profile:{preferences,maxDispatches:9}});
+  const ha = f.ha!, entity_id = 'select.jesica_mop_extend_frequency', furniture = 'switch.jesica_mopping_under_furnitures';
+  ha.selectors[furniture]![0] = 'off';
+  const before = structuredClone(ha.selectors);
+  const answer = await f.reply('extend','שטפי מטבח עם הארכת מטלית ושטיפה מתחת לרהיטים ושטיפת מרווחים ותדירות הארכת מטלית חכמה','verified');
+  assert.match(answer.text,/המטבח.*שטיפה בלבד.*הארכת מטלית.*חכמה.*שטיפת מרווחים.*שטיפה מתחת לרהיטים/);
+  assert.deepEqual(ha.starts,[{entity_id:entity,segments:12}]);
+  assert.equal(ha.selectors[entity_id]![0],'intelligent');
+  assert.equal(ha.selectors[furniture]![0],'on');
+  assert.equal(ha.selectors['switch.jesica_gap_cleaning_extension']![0],'on');
+  assert.equal(ha.effects.length,5);
+  f.select(f.sessions[0]!);
+  const locked = ha.timestamps.get(entity_id)!;
+  f.terminal();
+  ha.timestamps.set(entity_id,iso());
+  f.stateFrame({entity_id,state:'intelligent',last_updated:iso()},{entity_id,state:'unavailable',last_updated:locked});
+  const result = factData(await f.event());
+  assert.equal(f.messages.length,2);
+  assert.equal(result.completion,'inferred');
+  assert.equal(result.release,'released');
+  assert.deepEqual(ha.selectors,before);
+  assert.equal(ha.effects.length,9);
+  assert.equal((await f.lookup('device:jessica-vacuum')).resource.owner,null);
+});
+
+test('a repeated frequency selection before launch cannot be overwritten by restoration', async t => {
+  const preferences = {lifetime:'temporary',mode:'mopping',extensionFrequency:'intelligent'} as const;
+  const f = await setup(t,{room:'kitchen',profile:{preferences,maxDispatches:5}});
+  const id = 'select.jesica_mop_extend_frequency';
+  f.controls.selection = {id,fault:'duplicate'};
+  await f.reply('frequency','שטפי מטבח עם תדירות הארכת מטלית חכמה','possible');
+  assert.equal(f.ha!.selectors[id]![0],'intelligent');
+  assert.deepEqual(f.ha!.effects,['/api/services/select/select_option']);
+  assert.equal(f.ha!.starts.length,0);
+  assert((await f.lookup('device:jessica-vacuum')).resource.owner);
+});
+
+for (const service of ['duplicate','missing'] as const)
+test('switch write requires one witness before the next mutation, service=' + service, async t => {
+  const preferences = {lifetime:'temporary',mode:'sweeping',carpetBoost:true} as const;
+  const f = await setup(t,{profile:{preferences,maxDispatches:5}});
+  f.controls.selection = {id:'switch.jesica_carpet_boost',fault:service};
+  await f.reply('switch','שאבי את שירותי האורחים עם הגברת שאיבה בשטיחים','possible');
+  assert.deepEqual(f.ha!.effects,['/api/services/switch/turn_on']);
+  assert.equal(f.ha!.starts.length,0);
+  assert((await f.lookup('device:jessica-vacuum')).resource.owner);
+});
+
+for (const edit of ['none','boost','intensive'] as const)
+test('carpet switches keep separate write and restoration authority, edit=' + edit, async t => {
+  const preferences = {lifetime:'temporary',mode:'sweeping',carpetBoost:true,intensiveCarpet:true,carpetsFirst:true} as const;
+  const f = await setup(t,{room:'kitchen',profile:{preferences,maxDispatches:9}});
+  const ha = f.ha!, before = structuredClone(ha.selectors);
+  const boost = 'switch.jesica_carpet_boost', intensive = 'switch.jesica_intensive_carpet_cleaning', first = 'switch.jesica_clean_carpets_first';
+  const answer = await f.reply('carpet','שלח את גסיקה לשאוב את המטבח עם קדימות לשטיחים והגברת שאיבה בשטיחים וניקוי שטיחים אינטנסיבי','verified');
+  assert.match(answer.text,/המטבח.*שאיבה בלבד.*קדימות לשטיחים.*הגברת שאיבה בשטיחים.*ניקוי שטיחים אינטנסיבי/);
+  assert.deepEqual(ha.starts,[{entity_id:entity,segments:12}]);
+  assert.deepEqual(ha.effects.slice(0,3),Array(3).fill('/api/services/switch/turn_on'));
+  assert.equal(ha.selectors[first]![0],'on');
+  assert.equal(ha.selectors[boost]![0],'on');
+  assert.equal(ha.selectors[intensive]![0],'on');
+  assert.equal(ha.attrs.suction_level,ha.original.suction_level);
+  f.select(f.sessions[0]!);
+  f.terminal();
+  for (const entity_id of [intensive,first]) {
+    const locked = ha.timestamps.get(entity_id)!;
+    ha.timestamps.set(entity_id,iso());
+    f.stateFrame({entity_id,state:'on',last_updated:iso()},{entity_id,state:'unavailable',last_updated:locked});
+  }
+  if (edit !== 'none') f.serviceFrame('turn_on',{entity_id:edit === 'boost' ? boost : intensive},'switch');
+  const result = factData(await f.event());
+  assert.equal(f.messages.length,2);
+  assert.equal(result.completion,'inferred');
+  const {owner} = (await f.lookup('device:jessica-vacuum')).resource;
+  if (edit !== 'none') {
+    assert.equal(result.release,'conflict');
+    assert.equal(ha.effects.length,5);
+    assert(owner);
+    return;
+  }
+  assert.equal(result.release,'released');
+  assert.deepEqual(ha.effects.slice(6),Array(3).fill('/api/services/switch/turn_off'));
+  assert.deepEqual(ha.selectors,before);
+  assert.equal(owner,null);
+});
 for (const unlock of ['observed','missing','edited','app-launch','app-restore','restart','app-restart',
   'withdrawn-restart','room-restart','option-restart','budget-restart'] as const)
 test('private deep room mopping fences room restoration, unlock=' + unlock, async t => {
@@ -1231,7 +1379,7 @@ test('a setting edit at the final restoration fence prevents POST, ' + entity_id
 for (const modeService of ['duplicate','missing'] as const)
 test('temporary mode requires one witnessed selection before launch, service=' + modeService, async t => {
   const f = await setup(t, {profile:{preferences:{lifetime:'temporary',mode:'sweeping'},maxDispatches:3}});
-  f.controls.modeService = modeService;
+  f.controls.selection = {id:'select.jesica_cleaning_mode',fault:modeService};
   const ha = f.ha!, read = ha.transport.get;
   ha.transport.get = async path => {
     const row = await read(path);
