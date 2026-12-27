@@ -154,9 +154,7 @@ export function renderJessicaDomainResult(raw: AnyDomainResult, options: { langu
         !value.evidence.gaps.length && !value.uncertainty.length && !value.warnings.length && !value.failures.domain &&
         !value.failures.handling && options.now && Date.parse(value.pendingContext.expiresAt) > Date.parse(options.now)) {
       const data = readDomainFactsData(value.facts.data).value;
-      if (plain(data) && typeof data.question === 'string' && Array.isArray(data.candidates) && data.candidates.length &&
-          data.candidates.every(item => plain(item) && validRoomLabel(item.label)) &&
-          data.question === renderRoomQuestion(data.candidates))
+      if (plain(data) && typeof data.question === 'string' && validQuestion(data))
         return rendered(data.question, value.pendingContext);
     }
   }
@@ -308,9 +306,21 @@ function roomQuestion(choices: {label: string}[]) {
   return 'לא זיהיתי את החדר בוודאות. אפשר לשלוח בקשה מלאה חדשה עם הפעולה ושם חדר מהרשימה? ' +
     choices.map(item => item.label).join(', ') + '.';
 }
-export function renderRoomQuestion(choices: unknown) {
+function validQuestion(data: Record<string,unknown>) {
+  return (data.restate === undefined || data.restate === 'settings' || data.restate === 'target') &&
+    Array.isArray(data.candidates) && data.candidates.length > 0 &&
+    data.candidates.every(item => plain(item) && validRoomLabel(item.label)) &&
+    data.question === renderRoomQuestion(data.candidates, data.restate);
+}
+export function renderRoomQuestion(choices: unknown, restate?: 'target' | 'settings') {
   if (!Array.isArray(choices) || !choices.length || !choices.every(item => plain(item) && validRoomLabel(item.label)))
     throw new Error('jessica_room_candidates_invalid');
+  if (restate) {
+    const question = restate === 'settings'
+      ? 'חלק מהתנאים לא ברורים. לא שלחתי פקודה. אפשר לשלוח בקשה מלאה עם הפעולה, החדר וכל ההגדרות במדויק? לשאיבה אפשר לבחור שקטה, רגילה, חזקה או טורבו, ולרטיבות ערך בין 1 ל־32.'
+      : 'לא שלחתי פקודה. אפשר לשלוח בקשה מלאה עם הפעולה, כל ההגדרות ושם חדר מהרשימה?';
+    return question + ' ' + choices.map(item => item.label).join(', ') + '.';
+  }
   return 'לא שלחתי פקודה. ' + roomQuestion(choices);
 }
 export function renderJessicaStartText(value: import('./results.js').Result, roomLabels: unknown = []): string {
@@ -392,7 +402,10 @@ export function renderJessicaPresentation(raw: unknown, language: 'en' | 'he'): 
   if (raw.schemaVersion !== '1') return unsupported('unsupported_schema');
   const data = raw.data;
   if (raw.status === 'clarification_required') {
-    if (language !== 'he' || raw.verified !== false || raw.error !== null || !plain(data) || Object.keys(data).sort().join(',') !== 'candidates,question' || !text(data.question) || !Array.isArray(data.candidates) || !plain(raw.pendingContext)) return unsupported();
+    if (language !== 'he' || raw.verified !== false || raw.error !== null || !plain(data) || !text(data.question) ||
+        !Array.isArray(data.candidates) || !plain(raw.pendingContext)) return unsupported();
+    const keys = Object.keys(data).sort().join(',');
+    if (keys !== 'candidates,question' && !(keys === 'candidates,question,restate' && validQuestion(data))) return unsupported();
     return rendered(data.question, raw.pendingContext);
   }
   if (raw.status === 'failure') return language === 'en' && raw.operation === 'clean' && raw.verified === false && data === null && plain(raw.error) && raw.error.sideEffects === 'possible' && raw.error.retryMode === 'reconcile' ?

@@ -76,7 +76,7 @@ function finalReport(facts: Fields) {
 }
 const readAnswer = (view: ReadView) => finalReport(view.facts);
 function proposal(read: string, operation: JessicaMeaning['operation'], decision: JessicaMeaning['data']['decision'],
-  ...parts: [JessicaMeaning['data']['parts'][number]['role'],string][]) {
+  ...parts: (readonly [JessicaMeaning['data']['parts'][number]['role'],string])[]) {
   return { read, report: finalReport({ domain:'jessica-vacuum', domainSchemaVersion:'1',
     operation, status:'partial', verified:false, verificationScope:[], data:{ decision, parts:parts.map(([role,text])=>({role,text})) },
     warnings:[], error:null, effects:[], uncertainty:[], pendingContext:null }) };
@@ -680,8 +680,34 @@ async function setup(t: TestContext, { warnings, allowRelease = true, configure,
     revokeNotify() { writePolicy({ ...policy, rules: policy.rules.filter(rule => rule.actionClass !== 'notify') }); } };
 }
 
-// Replay the two original TaskEnvelope texts and the blind Hebrew model's
-// reports. A free fixture can verify a start. A second request cannot take over.
+const members = (fixture().policy as Policy).rules.filter(rule => rule.actionClass === 'read').map(rule => rule.subject);
+for (const [i, member] of members.entries()) test('a constrained clarification needs a full new request, private slot ' + i, async t => {
+  const peer = member === subject ? target : '+1202555020' + i;
+  const f = await setup(t, { expectedPeer: peer });
+  f.controls.dockFields = profileFixture().attrs;
+  for (const [decision, parts, expected] of [
+    ['clarify_room', [['directive','Clean the'],['unresolved','bathroom'],['constraint','three times.']], /חדר.*שירותי אורחים/],
+    ['clarify_room', [['directive','נקה את'],['unresolved','השירותים'],['constraint','שלוש פעמים']], /חדר.*שירותי אורחים/],
+    ['clarify_room', [['directive','Vacuum'],['constraint','first and then mop.']], /חדר.*מטבח/],
+    ['request', [['directive','Mop the'],['room','kitchen'],['constraint','with more water.']], /רטיבות.*1.*32/],
+    ['request', [['directive','שטפי את'],['room','המטבח'],['constraint','עם יותר מים']], /רטיבות.*1.*32/],
+  ] as const) {
+    f.child(proposal('rooms','clean',decision,...parts));
+    const text = parts.map(([,span]) => span).join(' ');
+    const answer = await f.reply('clarify-' + f.messages.length, text, 'none', peer);
+    assert.match(answer.text, /לא שלחתי.*בקשה מלאה.*ההגדרות/);
+    assert.match(answer.text, expected);
+    assert.equal(f.taskResult.outcome.status, 'clarification_required');
+    assert.deepEqual(f.taskResult.facts.verificationScope, []);
+    const pending = f.taskResult.pendingContext;
+    assert(pending && plain(pending.value));
+    assert.equal(pending.binding.requesterId, peer);
+    assert.equal(Date.parse(pending.expiresAt) - Date.now(), 30 * 60_000);
+  }
+  assert.deepEqual(f.dispatched, []);
+  await assert.rejects(f.lookup('device:jessica-vacuum'), /missing native state row/);
+});
+
 test('semantic recovery cannot open a room-only continuation for unsupported cleaning constraints', async t => {
   const peer = '+12025550204';
   const f = await setup(t,{expectedPeer:peer});

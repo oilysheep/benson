@@ -257,12 +257,9 @@ function resolveJessicaMeaning(result: AnyDomainResult, witness: Result, source:
   if (decision === 'read' && operation === read.operation) return finish(read);
   if (decision === 'no_action') return reject('NO_ACTION_REQUESTED');
   if (decision === 'unsupported') return reject('CAPABILITY_UNSUPPORTED');
-  // A room-only answer cannot satisfy or discard an unsupported constraint.
   const constrained = parts.some(p => p.role === 'constraint');
   const references = parts.filter(p => p.role === 'room').map(p => p.text);
   const unresolved = parts.filter(p => p.role === 'unresolved');
-  if (constrained && (decision !== 'request' || operation !== 'clean' || unresolved.length || !references.length))
-    return reject('CONSTRAINT_UNSUPPORTED');
   if (conversation.kind !== 'direct' || parts.filter(p => p.role === 'directive').length !== 1)
     return reject('JESSICA_INTERPRETATION_UNAVAILABLE');
   if (decision === 'request' && parts.some(p => p.role !== 'constraint' && /\p{Number}/u.test(p.text)))
@@ -274,7 +271,16 @@ function resolveJessicaMeaning(result: AnyDomainResult, witness: Result, source:
     return reject('JESSICA_INTERPRETATION_UNAVAILABLE');
   const enabled = inventory.rooms.filter(r => r.enabled && registry.rooms.some(known => known.enabled &&
     known.slug === r.slug && known.label === r.label && known.segmentId === r.segmentId));
-  if (decision === 'clarify_room' && unresolved.length) {
+  // Only the host can distinguish a missing target or imprecise setting from
+  // an unsupported constraint. A restatement never authorizes a short answer.
+  const parsed = constrained && cleaningCommand(current.text) ? selectAction(registry, current.text) : null;
+  const issue = parsed && 'rejection' in parsed ? parsed.rejection.error!.code : null;
+  const settings = references.length > 0 && (issue === 'SETTING_UNCLEAR' || issue === 'SUCTION_UNCLEAR');
+  const missing = !references.length && !unresolved.length;
+  const target = decision === 'clarify_room' && (missing || (unresolved.length > 0 &&
+    (!constrained || issue === 'UNKNOWN_ROOM' || issue === 'AMBIGUOUS_ROOM')));
+  if (target || settings) {
+    const restate = settings ? 'settings' : constrained || missing ? 'target' : undefined;
     let candidates = enabled.map(({ slug: room, label }) => ({ room, label }));
     if (unresolved.length === 1) {
       try { resolveRooms(registry, [unresolved[0]!.text]); }
@@ -288,9 +294,12 @@ function resolveJessicaMeaning(result: AnyDomainResult, witness: Result, source:
     const expiresAt = new Date(now.getTime() + 30 * 60_000).toISOString();
     const clarificationId = createHash('sha256').update(current.entryId!).digest('hex');
     return finish({ schemaVersion: '1', domain: 'jessica-vacuum', operation, status: 'clarification_required',
-      verified: false, error: null, warnings: [], data: { question: renderRoomQuestion(candidates), candidates },
+      verified: false, error: null, warnings: [], data: { question: renderRoomQuestion(candidates, restate), candidates,
+        ...(restate ? { restate } : {}) },
       pendingContext: { version: '1', clarificationId, expiresAt } });
   }
+  if (constrained && (decision !== 'request' || unresolved.length || !references.length))
+    return reject('CONSTRAINT_UNSUPPORTED');
   if (decision !== 'request' || unresolved.length || !references.length ||
       parts.some((p,i) => p.role === 'join' && (parts[i-1]?.role !== 'room' || parts[i+1]?.role !== 'room' ||
         (' ' + p.text + ' ').split(roomSeparator).some(s => s.trim()))))
@@ -999,10 +1008,10 @@ export function bindJessicaTaskPending(task: TaskEnvelope, history: Parameters<t
     assertRequest(raw: unknown) {
       binding.assertCurrent(); if (!selected) return;
       const request = parseExecuteRequest(raw), data = readDomainFactsData(selected.result.facts.data).value;
-      if (request.operation !== 'clean' || request.target.kind !== 'rooms' || request.settings !== undefined ||
+      if (request.operation !== 'clean' || request.target.kind !== 'rooms' || request.settings !== undefined || request.preferences !== undefined ||
         request.target.rooms.length !== 1) fail('jessica_pending_request_mismatch');
       const room = request.target.rooms[0];
-      if (!data || typeof data !== 'object' || Array.isArray(data) ||
+      if (!data || typeof data !== 'object' || Array.isArray(data) || data.restate !== undefined ||
         !Array.isArray(data.candidates) || !data.candidates.some(item => item && typeof item === 'object' &&
           !Array.isArray(item) && item.room === room)) fail('jessica_pending_request_mismatch');
     },
