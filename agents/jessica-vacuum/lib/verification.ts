@@ -165,8 +165,9 @@ function profileRevisionsMatch(active: Active, evidence: DeviceSnapshot, step?: 
     const live = evidence.profile?.fields[index]?.updatedAt;
     if (!time(revision) || !time(live)) return false;
     if (step?.kind === 'command' && (field.key === 'route' || field.key === 'frequency' ||
-        field.key === 'mode' && field.segment === null && field.value === 'mopping_after_sweeping') &&
-        evidence.lockedProfileSelectors?.includes(field.key))
+        field.key === 'mode' && (field.segment !== null || field.value === 'mopping_after_sweeping') ||
+        field.key === 'repeats' && field.segment !== null) &&
+        evidence.lockedProfileSelectors?.some(lock => lock.key === field.key && lock.segment === field.segment))
       return evidence.status.state === 'cleaning' && time(active.dispatchStartedAt) && Date.parse(live) >= Date.parse(active.dispatchStartedAt);
     return live === revision;
   });
@@ -203,13 +204,12 @@ export function verifyStep(active: Active, step: DeviceStep, evidence: DeviceSna
     try { assertFreshMap(registry, evidence.map, now); } catch { return { kind: 'mismatch', observation: after }; }
   }
   if (active.plan.profile) {
-    if (evidence.error || !evidence.profile || !profileMatches(active.plan.profile, evidence.profile, active.stepIndex + (step.kind === 'setting' ? 1 : 0))) return pending;
-    // Only live verification can establish ownership for subsequent writes.
+    if (evidence.error || !evidence.profile) return pending;
+    // A changed revision outside the current write cannot be recovered by waiting for the requested value.
+    if (purpose === 'live' && !profileRevisionsMatch(active, evidence, step)) return { kind: 'mismatch', observation: after };
+    if (!profileMatches(active.plan.profile, evidence.profile, active.stepIndex + (step.kind === 'setting' ? 1 : 0))) return pending;
     // A stopped cycle independently proves restoration and keeps its original failure.
-    if (purpose === 'live') {
-      if (!profileRevisionsMatch(active, evidence, step)) return { kind: 'mismatch', observation: after };
-      after.profileUpdatedAt = evidence.profile.fields.map(field => field.updatedAt);
-    }
+    if (purpose === 'live') after.profileUpdatedAt = evidence.profile.fields.map(field => field.updatedAt);
   }
   if (step.kind === 'setting') {
     if (step.name === 'profile') {

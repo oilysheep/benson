@@ -16,7 +16,8 @@ export const SettingsSchema = object({ suction: Type.Optional(SuctionSchema), mo
 export type Settings = Static<typeof SettingsSchema>;
 const RoomReference = Type.String({ minLength: 1, maxLength: 80 });
 const RepeatSchema = Type.Integer({ minimum: 1, maximum: 3 });
-const RoomProfileSchema = object({ ...SettingsSchema.properties, repeats: Type.Optional(RepeatSchema) });
+export const RoomRoute = Type.Enum(['standard','intensive','deep']);
+const RoomProfileSchema = object({ ...SettingsSchema.properties, repeats: Type.Optional(RepeatSchema), roomRoute: Type.Optional(RoomRoute) });
 export type RoomProfile = Static<typeof RoomProfileSchema>;
 export const PreferencesSchema = object({
   ...RoomProfileSchema.properties, lifetime: Type.Enum(['temporary', 'persistent']),
@@ -28,7 +29,7 @@ export const PreferencesSchema = object({
 export type Preferences = Static<typeof PreferencesSchema>;
 // Only semantic device fields cross the operation boundary. No service names or HA entity IDs.
 export const ProfileValue = Type.Union([Nonempty, SafeInteger, Type.Array(Positive, { minItems: 1, uniqueItems: true })]);
-export const FieldSchema = object({ key: Type.Enum(['mode','suction','wetness','route','repeats','sequence','frequency','area','time']),
+export const FieldSchema = object({ key: Type.Enum(['mode','suction','wetness','route','roomRoute','repeats','sequence','frequency','area','time']),
   segment: nullable(Positive), value: ProfileValue });
 export type Field = Static<typeof FieldSchema>;
 export const ProfileSchema = object({ version: Type.Literal('1'), preferences: PreferencesSchema,

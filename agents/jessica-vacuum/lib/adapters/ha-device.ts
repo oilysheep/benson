@@ -1,4 +1,5 @@
 import Type from 'typebox';
+import { assertRestorationScope } from '../domain-core.js';
 import { assertFreshMap, type Registry } from '../registry.js';
 import { profileMatches, changedFields, freshRead, READBACK_MS, SETTING_READS, waitForReadback } from '../verification.js';
 import type { ExecutePlan } from '../schemas.js';
@@ -6,8 +7,8 @@ import type { MutationGuard } from '../ports.js';
 import { isDeepStrictEqual } from 'node:util';
 import { object, decode, TimestampSchema } from '../../../../integrations/openclaw/benson-routing/core/value.js';
 import { deny } from '../errors.js';
-import { VACUUM_ENTITY, deviceWarningsAt, projectStatus, projectMap } from '../ha-read.js';
-import { Nonempty, SafeInteger, Positive, SuctionSchema, ModeSchema, ProfileSchema, PreferencesSchema, type Profile, type Preferences, type Field, type Settings } from '../schemas.js';
+import { VACUUM_ENTITY, profileFields as fields, profileEntityId as entityFor, deviceWarningsAt, projectStatus, projectMap } from '../ha-read.js';
+import { Nonempty, SafeInteger, Positive, SuctionSchema, ModeSchema, ProfileSchema, PreferencesSchema, RoomRoute, type Profile, type Preferences, type Field, type Settings } from '../schemas.js';
 import { DeviceStepSchema, type JessicaDevice, type InvocationAuthority, type DeviceSnapshot } from '../ports.js';
 import { createHaReader, type HaTransport } from './ha-transport.js';
 
@@ -22,13 +23,6 @@ const Geometry = object({ availability: Type.Literal('available'), sha256: Type.
   no_mop_count: Type.Integer({ minimum: 0 }), virtual_wall_count: Type.Integer({ minimum: 0 }) });
 const validIds = (ids: readonly number[]) => ids.length > 0 && new Set(ids).size === ids.length && ids.every(id => Number.isSafeInteger(id) && id > 0);
 const sameIds = (a: readonly number[], b: readonly number[]) => a.length === b.length && new Set(a).size === a.length && a.every(id => b.includes(id));
-const fields = { mode: 'cleaning_mode', suction: 'suction_level', wetness: 'wetness_level', route: 'cleaning_route',
-  repeats: 'cleaning_times', frequency: 'self_clean_frequency', area: 'self_clean_area', time: 'self_clean_time' } as const;
-function entityFor(key: keyof typeof fields, segment: number | null) {
-  if (segment !== null && !['suction','mode','wetness','repeats'].includes(key)) throw new Error('Invalid room profile field');
-  const domain = ['wetness','area','time'].includes(key) ? 'number' : 'select';
-  return domain + '.jesica_' + (segment === null ? '' : 'room_' + segment + '_') + fields[key];
-}
 const profileEntity = Type.Object({ ...EntitySignal.properties, last_changed: Type.Optional(Nonempty), attributes: Type.Object({
   options: Type.Optional(Type.Array(Nonempty)), min: Type.Optional(SafeInteger),
   max: Type.Optional(SafeInteger), step: Type.Optional(Positive) }) });
@@ -41,7 +35,8 @@ const DeviceSettings = object({ ...sample, ...cleaning, customized:Type.Boolean(
   frequency:Type.Enum(['by_room','by_time','by_area']), interval:Type.Integer({minimum:0,maximum:50}) });
 const RoomSettings = object({ ...sample, map_id:Positive,
   sequence:Type.Optional(Type.Array(Positive,{minItems:1,uniqueItems:true})),
-  rooms:Type.Optional(Type.Array(object({id:Positive,...cleaning,repeats:Type.Enum(['1x','2x','3x'])}),{minItems:1})) });
+  rooms:Type.Optional(Type.Array(object({id:Positive,...cleaning,repeats:Type.Enum(['1x','2x','3x']),
+    roomRoute:Type.Optional(RoomRoute)}),{minItems:1})) });
 function observedSettings(state: { attributes:Record<string,unknown>; last_updated?:string }, now:Date, prefs?:Preferences) {
   try {
     const values = decode(DeviceSettings, state.attributes.settings_device_observation, 'settings_device_invalid');
@@ -62,13 +57,16 @@ async function readProfile(transport: HaTransport, authority: InvocationAuthorit
   const profile: Profile = { version: '1', preferences: prefs, fields: [] };
   const {values, map, settingsReadAt} = observedSettings(state, now, prefs);
   const lockedProfileSelectors: NonNullable<DeviceSnapshot['lockedProfileSelectors']> = [];
-  const get = async (id: string, expected: string | number | undefined) => {
+  const get = async (id: string, expected: string | number | undefined, roomLock = false) => {
     const item = { ...decode(profileEntity, await transport.get('/api/states/' + id, authority), 'profile_entity_invalid') };
     // Dreame locks these controls at launch. Only the active vacuum's own
     // reported values can stand in for them, never a requested or cached value.
     const locked = item.state === 'unavailable' && state.state === 'cleaning' && !scope.restoring;
     if (locked) {
       const a = state.attributes;
+      // b24 disables room mode and repeat count at launch. The only
+      // substitute is this segment's independently sampled map row.
+      if (roomLock && values.customized && typeof expected === 'string') item.state = expected;
       if (id === 'switch.jesica_customized_cleaning' && typeof a.customized_cleaning === 'boolean')
         item.state = a.customized_cleaning ? 'on' : 'off';
       if (id === 'select.jesica_cleangenius' && a.cleangenius === 'Off' && a.cleangenius_cleaning === false)
@@ -90,13 +88,14 @@ async function readProfile(transport: HaTransport, authority: InvocationAuthorit
   function confirmed(key:keyof typeof fields, segment:number|null) {
     if (segment !== null) {
       const room = map?.rooms?.find(r=>r.id === segment);
-      return key === 'mode' || key === 'suction' || key === 'wetness' || key === 'repeats' ? room?.[key] : undefined;
+      return key === 'mode' || key === 'suction' || key === 'wetness' || key === 'repeats' || key === 'roomRoute' ? room?.[key] : undefined;
     }
     if (key === 'area' || key === 'time') return values.frequency === 'by_' + key ? values.interval : undefined;
-    return key === 'repeats' ? undefined : values[key];
+    return key === 'repeats' || key === 'roomRoute' ? undefined : values[key];
   }
   const add = async (key: keyof typeof fields, value: string | number, segment: number | null = null) => {
-    const item = await get(entityFor(key, segment), confirmed(key, segment)), a = item.attributes;
+    const item = await get(entityFor(key, segment), confirmed(key, segment),
+      segment !== null && (key === 'mode' || key === 'repeats')), a = item.attributes;
     const previous = typeof value === 'number' ? Number(item.state) : item.state;
     const allowed = (n: string | number) => typeof n === 'number' ?
       a.min !== undefined && a.max !== undefined && !!a.step && Number.isSafeInteger(n) && n >= a.min && n <= a.max &&
@@ -108,7 +107,7 @@ async function readProfile(transport: HaTransport, authority: InvocationAuthorit
     if (segment === null && ['suction','mode','wetness'].includes(key) &&
         String(state.attributes[fields[key]]).toLowerCase().replaceAll(' ', '_') !== String(previous))
       unsupported('Device and setting disagree: ' + key);
-    if (item.locked && (key === 'route' || key === 'frequency' || key === 'mode')) lockedProfileSelectors.push(key);
+    if (item.locked) lockedProfileSelectors.push({key,segment});
     // Dreame changes the global mode's options when a task starts and ends.
     // Only a state change advances this selector's value revision.
     const updatedAt = key === 'mode' && segment === null ? item.last_changed : item.last_updated;
@@ -165,23 +164,31 @@ async function readProfile(transport: HaTransport, authority: InvocationAuthorit
       if (typeof interval !== 'number' || interval < 10 || interval > 20) unsupported('Wetness may change the wash interval');
     }
   }
-  if (prefs.route) await add('route', prefs.route);
   const customizedRooms = customized === 'on';
   if (customizedRooms && scope.home) unsupported('Saved room settings override global home settings');
-  if (prefs.profiles && !customizedRooms) unsupported('Room profiles require available customized cleaning settings');
+  if ((prefs.profiles || prefs.roomRoute) && !customizedRooms) unsupported('Room profiles require available customized cleaning settings');
+  if (prefs.route && customizedRooms) unsupported('Global route unavailable with room settings');
+  if (prefs.route) await add('route', prefs.route);
   if (!customizedRooms && prefs.repeats) {
     if (prefs.lifetime === 'persistent') unsupported('Saved repeats require room profiles');
     profile.repeats = scope.segments.map(() => prefs.repeats!);
   }
   for (const [index, segment] of (customizedRooms ? scope.segments : [null]).entries()) {
     const overrides = prefs.profiles?.find(p => p.room === scope.slugs?.[index])?.settings;
+    if (overrides && Object.entries(overrides).some(([key,value]) => Object.hasOwn(prefs,key) && prefs[key as keyof Preferences] !== value))
+      unsupported('Conflicting global and room settings');
     const settings = { ...prefs, ...overrides };
-    if (!settings.mode && !settings.wetness && !settings.suction && !settings.repeats && !prefs.wash) continue;
-    const mode = settings.mode ?? (await get(entityFor('mode', segment), confirmed('mode', segment))).state;
+    if (!settings.mode && !settings.wetness && !settings.suction && !settings.repeats && !settings.roomRoute && !prefs.wash) continue;
+    const mode = settings.mode ?? (await get(entityFor('mode', segment), confirmed('mode', segment), segment !== null)).state;
     if (!['sweeping','mopping','sweeping_and_mopping','mopping_after_sweeping'].includes(mode) ||
         mode === 'sweeping' && (settings.wetness || prefs.wash) || mode === 'mopping' && settings.suction ||
         segment !== null && mode === 'mopping_after_sweeping') unsupported('Incompatible cleaning mode');
     if (settings.mode) await add('mode', settings.mode, segment);
+    if (settings.roomRoute) {
+      // A disabled selector cannot supply a reversible baseline before a mode change.
+      if (mode !== 'mopping' || confirmed('mode', segment) !== 'mopping') unsupported('Room route requires active mop-only settings');
+      await add('roomRoute', settings.roomRoute, segment);
+    }
     if (settings.suction) await add('suction', settings.suction, segment);
     if (settings.wetness) await add('wetness', settings.wetness, segment);
     if (settings.repeats && customizedRooms) await add('repeats', settings.repeats + 'x', segment);
@@ -209,9 +216,7 @@ function profileCommand({ key, segment, value }: Field) {
 export async function restoreProfile(transport: HaTransport, registry: Registry, plan: ExecutePlan, revisions: () => readonly (string | null)[],
   guard: MutationGuard & { capture(sequence: boolean): () => void },
   clock = () => new Date()) {
-  const profile = plan.profile;
-  if (!profile || profile.preferences.lifetime !== 'temporary' || registry.mapFingerprint !== plan.mapFingerprint ||
-      registry.mapBinding.generation !== plan.mapGeneration) throw new Error('Invalid restoration scope');
+  const profile = assertRestorationScope(registry, plan, clock());
   const scope = { home: plan.targetKind === 'home', segments: plan.rooms.map(r => r.segmentId), slugs: plan.rooms.map(r => r.slug),
     preferences: profile.preferences, restoring: profile };
   const changes = changedFields(profile);

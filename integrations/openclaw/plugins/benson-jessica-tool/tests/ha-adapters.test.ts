@@ -570,6 +570,45 @@ for (const locks of [false, true]) test('cleaning profile reads live options and
     await assert.rejects(createHaDevice(transport,{...scope,preferences},f.clock).read(f.authority), {code:'SETTING_UNSUPPORTED'});
 });
 
+test('room routes require customized mop-only settings, live options and independent room evidence', async () => {
+  const { f, registry, transport, selectors, effects, observed } = profileFixture();
+  const id = 'select.jesica_room_12_cleaning_route';
+  const options = ['standard','intensive','deep'];
+  const mode = 'select.jesica_room_12_cleaning_mode';
+  selectors[mode] = ['mopping', { options:['sweeping','mopping','sweeping_and_mopping'] }];
+  selectors[id] = ['standard',{options}];
+  const read = (text: string) => {
+    const { request, rooms } = resolveJessicaRoomAction(registry,text);
+    return createHaDevice(transport, {segments:rooms.map(r=>r.segmentId),slugs:rooms.map(r=>r.slug),
+      preferences:request.preferences!},f.clock).read(f.authority);
+  };
+  const deep = 'Clean kitchen with deep mopping';
+  const rejected = { code:'SETTING_UNSUPPORTED' };
+  await assert.rejects(read(deep),rejected);
+  selectors['switch.jesica_customized_cleaning']![0] = 'on';
+  for (const text of ['Mop kitchen: vacuum','Mop kitchen with quick route','Vacuum kitchen with deep room route'])
+    await assert.rejects(read(text),rejected);
+  for (const [text,expected] of [[deep,'deep'],['שטפי מטבח במסלול אינטנסיבי','intensive'],
+    ['Clean kitchen: standard room route','standard']] as const) {
+    const profile = (await read(text)).profile!;
+    const field = profile.fields.find(item => item.key === 'roomRoute');
+    assert.equal(field?.segment,12);
+    assert.equal(field?.value,expected);
+    assert.equal(profile.fields.some(item=>item.key==='route'),false);
+  }
+  selectors[mode][0] = 'sweeping_and_mopping';
+  await assert.rejects(read(deep),rejected);
+  selectors[mode][0] = 'mopping';
+  selectors[id][1] = {options:['standard','intensive']};
+  await assert.rejects(read(deep),rejected);
+  selectors[id][1] = {options};
+  const row = { id:12,mode:'mopping',wetness:12,suction:'standard',repeats:'1x' };
+  for (const room of [row,{...row,roomRoute:'deep'}]) {
+    observed.rooms.rooms = [room];
+    await assert.rejects(read(deep),rejected);
+  }
+  assert.deepEqual(effects,[]);
+});
 test('an exact mixed profile changes and restores only its own room selectors', async () => {
   const { f, registry, transport, selectors, attrs, original, starts, effects } = profileFixture();
   selectors['switch.jesica_customized_cleaning']![0] = 'on';

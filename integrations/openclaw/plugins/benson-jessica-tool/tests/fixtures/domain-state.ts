@@ -79,6 +79,7 @@ export function profileFixture(locks = false, f = fixture(), advance = f.tick) {
   const effects: string[] = [];
   const starts: unknown[] = [];
   const timestamps = new Map<string,string>(), initial = f.clock().toISOString();
+  const roomLock = /^select\.jesica_room_\d+_cleaning_(mode|times)$/u;
   const observed = { settings: {} as Record<string, unknown>, rooms: {} as Record<string, unknown> };
   const transport = {
     async get(path: string) {
@@ -89,6 +90,7 @@ export function profileFixture(locks = false, f = fixture(), advance = f.tick) {
           rooms:map.rooms.map(({id}) => ({ id, mode:selectors['select.jesica_room_'+id+'_cleaning_mode']?.[0] ?? 'sweeping_and_mopping',
             suction:selectors['select.jesica_room_'+id+'_suction_level']?.[0] ?? 'standard',
             wetness:Number(selectors['number.jesica_room_'+id+'_wetness_level']?.[0] ?? 12),
+            ...selectors['select.jesica_room_'+id+'_cleaning_route'] && {roomRoute:selectors['select.jesica_room_'+id+'_cleaning_route']![0]},
             repeats:selectors['select.jesica_room_'+id+'_cleaning_times']?.[0] ?? '1x'})), ...observed.rooms},
         settings_device_observation: {version:1,source_read_at:last_updated,
           mode:selectors['select.jesica_cleaning_mode']![0],suction:selectors['select.jesica_suction_level']![0],
@@ -101,6 +103,8 @@ export function profileFixture(locks = false, f = fixture(), advance = f.tick) {
         ...(cleaning ? { ...activeOptions, current_segment:attrs.active_segments[0] } : {}) }, state: cleaning ? 'cleaning' : 'docked' };
       if (entity_id === 'sensor.jesica_task_status') return { entity_id, last_updated, state: cleaning ? 'room_cleaning' : 'completed' };
       const [state, attributes] = selectors[entity_id]!;
+      if (cleaning && roomLock.test(entity_id))
+        return {entity_id,state:'unavailable',attributes,last_updated:timestamps.get(entity_id)!};
       if (entity_id === 'select.jesica_cleaning_mode') {
         const last_changed = timestamps.get(entity_id) ?? initial;
         if (cleaning && state === 'mopping_after_sweeping')
@@ -122,6 +126,7 @@ export function profileFixture(locks = false, f = fixture(), advance = f.tick) {
       if (path.endsWith('vacuum_clean_segment')) {
         starts.push(input);
         attrs.active_segments = [body.segments].flat();
+        for (const id of Object.keys(selectors)) if (roomLock.test(id)) timestamps.set(id, f.clock().toISOString());
         if (selectors['select.jesica_cleaning_mode']![0] === 'mopping_after_sweeping')
           timestamps.set('select.jesica_cleaning_mode', f.clock().toISOString());
       } else if (path.endsWith('vacuum_set_cleaning_sequence')) attrs.cleaning_sequence = body.cleaning_sequence;
