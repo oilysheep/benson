@@ -1,4 +1,4 @@
-import Type from 'typebox';
+import Type, { type TSchema } from 'typebox';
 import type { JessicaAction } from '../../../../../agents/jessica-vacuum/lib/task.js';
 import type { createJessicaExecutor } from '../../../../../agents/jessica-vacuum/lib/executor.js';
 import { createHash } from 'node:crypto';
@@ -10,7 +10,7 @@ import { authorize, type loadPolicy } from '../../../../../agents/jessica-vacuum
 import { DOMAIN_RESULT_OUTPUT_SCHEMA, DOMAIN_RESULT_V3_OUTPUT_SCHEMA, validateDomainResultEnvelope, createCompletionDomainResult, createCompletionDomainResultV3 } from '../../../benson-routing/core/domain-result.js';
 import type { TaskEnvelope, Effects, AnyDomainResult } from '../../../benson-routing/core/contracts.js';
 import { assertInvocationCurrent } from '../../../benson-routing/core/invocation.js';
-import { boundedCopy, synchronous, fail } from '../../../benson-routing/core/value.js';
+import { boundedCopy, synchronous, fail, object } from '../../../benson-routing/core/value.js';
 import { createCurrentRequestContext, type CurrentRequestEvidence, type CurrentRequestProjection } from '../../../benson-routing/core/conversation-context.js';
 import { validateCompletion, type CompletionAuthority } from '../../../benson-routing/core/completion.js';
 import type { ExecutionContext } from '../../../../../agents/jessica-vacuum/lib/executor.js';
@@ -111,7 +111,27 @@ export function createJessicaReadToolFactory(options: {
   const operations = ['status', 'rooms', 'capabilities', 'maintenance', 'statistics', 'operation_status']
     .filter(operation => registry.capabilities.some(capability => capability.name === `read_${operation}` && capability.support !== 'disabled'));
   if (!operations.length) throw new Error('Jessica read scope is unavailable');
-  const parameters = { allOf: [READ_REQUEST_SCHEMA, { type: 'object', properties: { operation: { enum: operations } } }] };
+  // Advertise only projections with their own verified registry capability.
+  // Execution still enforces authorization and all read preconditions.
+  const availableRequests = Type.Union(READ_REQUEST_SCHEMA.anyOf.flatMap(variant => {
+    const { operation, ...fields } = variant.properties;
+    const names = 'const' in operation ? [operation.const] : operation.enum;
+    const projection = 'detail' in variant.properties ? { key: 'detail', schema: variant.properties.detail }
+      : 'window' in variant.properties ? { key: 'window', schema: variant.properties.window } : null;
+    return names.filter(name => operations.includes(name)).map(name => {
+      const properties: Record<string, TSchema> = { operation: Type.Literal(name), ...fields };
+      if (projection) {
+        const { key, schema } = projection;
+        const values = 'const' in schema ? [schema.const] : schema.enum;
+        const allowed = values.filter(value => registry.capabilities.some(capability =>
+          capability.name === `read_${name}_${value}` && capability.support === 'verified'));
+        if (allowed.length) properties[key] = Type.Optional(Type.Enum(allowed));
+        else delete properties[key];
+      }
+      return object(properties);
+    });
+  }));
+  const parameters = { allOf: [availableRequests, { type: 'object', properties: { operation: { enum: operations } } }] };
   return context => {
     if (context.agentId !== 'jessica-vacuum' || typeof context.assertInvocationCurrent !== 'function') return null;
     return { name: 'jessica_read', label: 'Jessica read', catalogMode: 'direct-only',

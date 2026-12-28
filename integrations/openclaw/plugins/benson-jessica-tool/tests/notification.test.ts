@@ -70,7 +70,7 @@ type Fields = Record<string, unknown>;
 type ReadView = { schemaVersion: number; facts: Fields };
 type ChildReply = { read: string; window?: 'today'|'recent'; receiptWindow?: 'today'|'recent';
   detail?: 'location'|'map'|'backups'|'schedules'; receiptDetail?: 'location'|'map';
-  report: Fields | ((view: ReadView) => unknown); extraRead?: string };
+  report: Fields | ((view: ReadView) => unknown); extraRead?: string; deniedDetails?: readonly string[] };
 function finalReport(facts: Fields) {
   return { schemaVersion:6, kind:'domain-task', facts,
     userResponse:{state:'unavailable',reason:{code:'DOMAIN_RENDERING_REQUIRED',detail:'Render verified domain facts.'}} };
@@ -221,9 +221,14 @@ async function setup(t: TestContext, { station, readProjections, warnings, allow
         ...childReply.window ? {window:childReply.window} : {},
         ...childReply.detail ? {detail:childReply.detail} : {}}];
       if (childReply.extraRead) requests.push({operation:childReply.extraRead});
+      const readTool = tools.get(name).create(ctx);
+      for (const detail of childReply.deniedDetails ?? []) {
+        assert(!Check(readTool.parameters, { operation: childReply.read, detail }), `Unavailable ${detail} detail was advertised`);
+      }
       for (const [index,request] of requests.entries()) {
         const callId = 'read-'+runId+'-'+index;
-        const value = await tools.get(name).create(ctx).execute(callId,request,lifetime.signal);
+        assert(Check(readTool.parameters, request));
+        const value = await readTool.execute(callId,request,lifetime.signal);
         calls.push({tool:{callId,name},after:{value}});
       }
       const { receiptWindow, receiptDetail } = childReply;
@@ -2194,6 +2199,17 @@ test('bounded statistics survive direct and semantic private responses without d
   assert.doesNotMatch(empty.text,/0 מ״ר|סך הכול|חלקית/);
   assert.equal(f.statusReads,5);
   assert.deepEqual(f.dispatched,[]);
+});
+
+test('private Jessica room discovery advertises only available room reads and completes without dispatch', async t => {
+  const f = await setup(t);
+  f.controls.dockFields = profileFixture().attrs;
+  f.child({ read:'rooms', deniedDetails:['map','location','backups'], report:readAnswer });
+  const reply = await f.reply('rooms-live-shape','אפשר לקבל את שמות החדרים שג׳סיקה מכירה במפה?', 'verified');
+  assert.match(reply.text,/החדרים המאושרים במפה הם .*שירותי אורחים/u);
+  assert.deepEqual(f.taskResult.facts.verificationScope,['rooms_read']);
+  assert.deepEqual(f.dispatched,[]);
+  assert.equal(f.messages.length,1);
 });
 
 test('private Jessica location and map reads bind the requested detail through completion without dispatch', async t => {
