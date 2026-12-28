@@ -12,9 +12,11 @@ Oren closed family production acceptance on December 17, 2026. The [standing cap
 
 Oren reopened household reliability and isolated FC development on December 19. PR #94 deployed [notification recovery](#december-21-2026--notification-recovery) and K19. PR #95 deployed the [verified-end rule](#december-23-2026--interrupted-room-cleaning). Generation 31 was reconciled with coverage and original delivery still unknown. PRs #96–98 are deployed. The [December 26 live regression](#december-26-2026--semantic-reports) passed through automatic release of generation 32. Supervised windows are closed.
 
-### Consolidated essential release in preparation
+### Consolidated essential release
 
 The narrow V1 activation is held. Pair the reviewed cleaning-profile and room candidate with the pinned HA driver and the approved directional station service. Preserve the five existing private family identities, unchanged ordinary cleaning and deterministic lifecycle feedback. Confirm the effective profiles, repeats and actual room sequence, reversible settings and independent release in supervised production. Use the current one-shot, requester-bound canaries for unaccepted settings and station actions. Keep their standing capability gates at `reported` until the evidence and permitted scope support activation. Broad promotion would include actions outside this release; any narrower standing grant that the current contract cannot express needs separate authorization. Keep the other FC stages gated, including standalone settings saves, extended map and history reads, schedules and optional hardware. This release does not change their acceptance requirements.
+
+On December 28, PR #110 deployed and passed live private WhatsApp checks for a captionless image and current status. Room discovery stopped acceptance before any physical canary. The detached Jessica Run returned a failed `rooms` read and native collection rejected it. The original optional arguments were ephemeral. A GET-only probe returned all 13 rooms and rejected the unapproved detail reads before HA access. Generation 33 remained free and all 160 device operation records matched preflight. The focused repair derives the child tool's advertised projections from the existing registry. Resume with the room-list check and the remaining approved canaries under a fresh bounded window after the repair is accepted and deployed. Evidence and recovery are in `.checkpoints/jessica-essential-99981b8-X5oE0u0l/activation-20261228-QekJ3QEp/`.
 
 ### Long-term capability inventory
 
